@@ -100,7 +100,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_order_snapshot_and_idempotency(self):
         order=await self.shop.create_order(101,1,'stars')
-        self.assertEqual(order['amount_stars'],125)
+        self.assertEqual(order['amount_stars'],99)
         self.assertEqual(len(order['id']),32)
         self.assertEqual((await self.shop.order(order['id']))['status'],'pending')
         self.assertTrue(await self.shop.settle(order['id'],'stars',charge_id='charge-123'))
@@ -148,10 +148,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         await self.db.execute("INSERT INTO promos(code,discount,max_uses) VALUES('WELCOME',100,1)")
         await self.shop.activate_promo(101,'welcome')
         o=await self.shop.create_order(101,1,'stars')
-        self.assertEqual((o['amount_rub'],o['amount_stars'],o['promo_code']),(140,73,'WELCOME'))
+        self.assertEqual((o['amount_rub'],o['amount_stars'],o['promo_code']),(90,47,'WELCOME'))
         await self.shop.settle(o['id'],'stars',charge_id='promocharge')
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), o['id']))
         again=await self.shop.create_order(101,1,'stars')
-        self.assertEqual(again['amount_stars'],125)
+        self.assertEqual(again['amount_stars'],99)
         with self.assertRaises(ShopError):
             await self.shop.activate_promo(101,'WELCOME')
         self.assertEqual((await self.db.read("SELECT used FROM promos WHERE code='WELCOME'"))['used'],1)
@@ -176,21 +177,21 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_refund_before_receipt_does_not_reopen_access(self):
         order = await self.shop.create_order(101, 1, 'stars')
-        self.assertTrue(await self.shop.refund_stars('charge', 125, order_id=order['id'], user_id=101))
-        self.assertFalse(await self.shop.settle_stars(order['id'], 101, 125, 'charge'))
+        self.assertTrue(await self.shop.refund_stars('charge', 99, order_id=order['id'], user_id=101))
+        self.assertFalse(await self.shop.settle_stars(order['id'], 101, 99, 'charge'))
         self.assertEqual(await self.shop.purchases(101), [])
 
     async def test_hidden_and_changed_tariff_rejects_old_invoice_but_honors_accepted_payment(self):
         order = await self.shop.create_order(101, 1, 'stars')
         await self.db.execute('UPDATE tariffs SET active=0 WHERE id=1')
-        self.assertFalse(await self.shop.authorize_stars(order['id'], 101, 125, 'hidden'))
+        self.assertFalse(await self.shop.authorize_stars(order['id'], 101, 99, 'hidden'))
         await self.db.execute("UPDATE tariffs SET active=1,channel_ids='-100333' WHERE id=1")
-        self.assertFalse(await self.shop.authorize_stars(order['id'], 101, 125, 'changed'))
+        self.assertFalse(await self.shop.authorize_stars(order['id'], 101, 99, 'changed'))
         fresh = await self.shop.create_order(101, 1, 'stars')
         self.assertNotEqual(fresh['id'], order['id'])
-        self.assertTrue(await self.shop.authorize_stars(fresh['id'], 101, 125, 'accepted'))
+        self.assertTrue(await self.shop.authorize_stars(fresh['id'], 101, 99, 'accepted'))
         await self.db.execute('UPDATE tariffs SET active=0 WHERE id=1')
-        self.assertTrue(await self.shop.settle_stars(fresh['id'], 101, 125, 'charge'))
+        self.assertTrue(await self.shop.settle_stars(fresh['id'], 101, 99, 'charge'))
 
     async def test_repeated_purchase_reuses_order_and_only_claims_one_send(self):
         orders = await asyncio.gather(*(self.shop.create_order(101, 1, 'stars') for _ in range(4)))

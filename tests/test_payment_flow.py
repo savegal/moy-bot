@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
@@ -11,20 +12,28 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import StarTransactions, Update
+from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
+from aiogram.types import BufferedInputFile, CopyTextButton, InlineKeyboardButton, ReplyKeyboardMarkup, StarTransactions, Update
 
 from aurora_bot.access import AccessManager
-from aurora_bot.analytics import campaign_delivered, campaign_summary, funnel_summary, prepare_campaign, product_sales, record_engagement
+from aurora_bot.alerts import dispatch_cold_start_nudges
+from aurora_bot.analytics import (
+    acquisition_summary, campaign_delivered, campaign_summary, funnel_summary, payment_breakdown,
+    prepare_campaign, product_sales, record_engagement, record_invoice_failure, storefront_conversion_summary,
+)
 from aurora_bot.config import Config
-from aurora_bot.db import Database, in_seconds
+from aurora_bot.db import Database, in_seconds, now
 from aurora_bot.handlers_admin import router as admin_router
-from aurora_bot.handlers_user import router as user_router
-from aurora_bot.payments import Payments
+from aurora_bot.handlers_user import project_menu_settings, router as user_router
+from aurora_bot.owner_reports import experiment_results, owner_sales_funnel, traffic_revenue
+from aurora_bot.payments import BankInvoice, BankWebhook, BankWebhookUnauthorized, GatewayUnavailable, Payments
 from aurora_bot.pushes import push_settings, send_promo_push_to_user, send_review_push_to_user
 from aurora_bot.server import make_app
 from aurora_bot.service import Shop
-from aurora_bot.ui import MENU_HELP, MENU_HELP_SIMPLE, MENU_INFO, MENU_PROFILE, MENU_STATS_PREFIX, cb, kb
+from aurora_bot.storefront import INLINE_LAYOUT, LAYOUT_SETTING, POST_LAYOUT
+from aurora_bot.ui import MENU_CATALOG, MENU_HELP, MENU_HELP_SIMPLE, MENU_HOME, MENU_INFO, MENU_PROFILE, cb, embed_post_buttons, kb, link
 from aurora_bot.workers import maintain_access, reconcile_external, reconcile_stars
 
 
@@ -33,10 +42,20 @@ class OfflineTelegram(AiohttpSession):
         super().__init__()
         self.calls = []
         self.ledger = StarTransactions(transactions=[])
+        self.rich_supported = False
+        self.rich_drafts_supported = False
 
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
         match method.__api_method__:
+            case 'sendRichMessage':
+                if not self.rich_supported:
+                    raise TelegramNotFound(method=method, message='Method not found')
+                return True
+            case 'sendRichMessageDraft':
+                if not self.rich_drafts_supported:
+                    raise TelegramNotFound(method=method, message='Method not found')
+                return True
             case 'getMe':
                 return SimpleNamespace(username='test_store_bot')
             case 'getChat':
@@ -87,17 +106,73 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
     async def feed(self, **data):
         await self.dp.feed_update(self.bot, Update.model_validate({'update_id': 1, **data}))
 
-    async def click(self, uid, callback_data):
+    async def click(self, uid, callback_data, *, native=False):
+        if native:
+            message = self.message(uid, rich_message={'blocks': [
+                {'type': 'buttons', 'buttons': [{'text': 'Открыть', 'callback_data': callback_data}]},
+            ]})
+            message['from'] = {**self.user(123), 'is_bot': True}
+        else:
+            message = self.message(uid, text='menu')
         await self.feed(callback_query={'id': 'callback', 'from': self.user(uid), 'chat_instance': 'test',
-                                        'message': self.message(uid, text='menu'), 'data': callback_data})
+                                        'message': message, 'data': callback_data})
 
-    async def join(self, uid, chat_id, invite=None, *, creator_id=123):
+    async def join(self, uid, chat_id, invite=None, *, creator_id=123, invite_label=None):
         data = {'chat': {'id': chat_id, 'type': 'channel', 'title': 'Test'}, 'from': self.user(uid),
                 'user_chat_id': uid, 'date': self.request_time}
         if invite:
             data['invite_link'] = {'invite_link': invite, 'creator': {**self.user(creator_id), 'is_bot': creator_id == 123},
                                    'creates_join_request': True, 'is_primary': False, 'is_revoked': False}
+            if invite_label is not None:
+                data['invite_link']['name'] = invite_label
         await self.feed(chat_join_request=data)
+
+    async def test_first_visit_from_channel_greeting_opens_catalog_and_keeps_attribution(self):
+        self.start_dispatcher()
+        await self.db.set_setting('greeting_enabled', '1')
+        await self.db.set_setting('greeting_auto_new', '1')
+        await self.db.set_setting('reviews_visible', '1')
+        await self.db.execute('INSERT INTO reviews(media_id,created_at) VALUES(?,?)', ('member-review', now()))
+        await self.join(202, -100900)
+        link = self.session.for_method('sendPhoto')[-1].reply_markup.inline_keyboard[0][0].url
+        start = link.split('start=')[1]
+        self.assertIsNone(await self.db.read('SELECT 1 FROM users WHERE user_id=202'))
+        before = len(self.session.for_method('sendMessage'))
+        await self.feed(message=self.message(202, text=f'/start {start}'))
+        messages = self.session.for_method('sendMessage')[before:]
+        self.assertEqual(len(messages), 1)
+        callbacks = [button.callback_data for row in messages[0].reply_markup.inline_keyboard for button in row]
+        self.assertIn('tariff:1', callbacks)
+        reviews_button = messages[0].reply_markup.inline_keyboard[-1][0]
+        self.assertEqual(reviews_button.text, '⭐ Отзывы участников')
+        self.assertEqual(reviews_button.callback_data, 'contact:reviews:catalog')
+        await self.click(202, reviews_button.callback_data)
+        review = self.session.for_method('sendPhoto')[-1]
+        self.assertEqual(review.photo, 'member-review')
+        self.assertEqual(review.reply_markup.inline_keyboard[-1][0].callback_data, 'catalog')
+        event = await self.db.read('SELECT bot_started_at FROM greeting_events WHERE id=?', (start[2:],))
+        self.assertIsNotNone(event['bot_started_at'])
+        await self.db.set_setting('reviews_visible', '0')
+        await self.click(202, 'catalog')
+        cat_btns = [b.callback_data for row in self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard
+                    for b in row]
+        self.assertIn('help_menu', cat_btns)
+        self.assertIn('info', cat_btns)
+        callbacks = cat_btns
+        self.assertNotIn(reviews_button.callback_data, callbacks)
+
+    async def test_premium_cold_nudge_opens_card_before_checkout(self):
+        self.start_dispatcher()
+        await self.db.register(202, 'test', 'Tester', via_start=True, is_premium=True)
+        await self.db.execute('UPDATE users SET first_start_at=? WHERE user_id=202', (in_seconds(-1500),))
+        await self.db.execute("UPDATE tariffs SET channel_ids='-1001',rub=900 WHERE id=5")
+        self.assertEqual(await dispatch_cold_start_nudges(self.bot, self.db, self.shop), 1)
+        offer = self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard[0][0]
+        await self.click(202, offer.callback_data)
+        self.assertFalse(self.session.for_method('createInvoiceLink'))
+        self.assertIsNone(await self.db.read('SELECT 1 FROM orders WHERE user_id=202'))
+        card = self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard
+        self.assertIn('pay_options:5', [button.callback_data for row in card for button in row])
 
     async def membership(self, chat_id, *, administrator):
         bot = {**self.user(123), 'is_bot': True}
@@ -130,6 +205,77 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
                   'chat': {'id': chat_id, 'type': 'channel', 'title': 'Forwarded channel'}}
         photo = [{'file_id': 'file', 'file_unique_id': 'unique', 'height': 100, 'width': 100}]
         await self.feed(message=self.message(99, forward_origin=origin, photo=photo))
+
+    async def test_bank_adapter_checkout_reuses_invoice_and_validates_webhook_against_api(self):
+        async def create(order):
+            return BankInvoice(order['id'], 'bank-id', order['amount_rub'] * 100, 'RUB', 'pending',
+                               'https://pay.example/checkout', in_seconds(900))
+
+        adapter = SimpleNamespace(provider='test_bank', checkout_enabled=True, retries_creation=True,
+                                  create_invoice=AsyncMock(side_effect=create), lookup_invoice=AsyncMock())
+        self.payments = Payments(self.config, self.shop, bank_adapter=adapter)
+        self.start_dispatcher()
+        await self.click(202, 'pay_options:1')
+        buttons = self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard
+        self.assertEqual(buttons[0][0].callback_data, 'ext_pay:test_bank:1')
+        self.assertIn('Карта РФ / СБП', buttons[0][0].text)
+        self.assertTrue(buttons[1][0].url)
+        for _ in range(2):
+            await self.click(202, 'ext_pay:test_bank:1')
+            markup = self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard
+            self.assertEqual(markup[0][0].url, 'https://pay.example/checkout')
+        adapter.create_invoice.assert_awaited_once()
+        order = await self.db.read("SELECT * FROM orders WHERE provider='test_bank'")
+        paid = replace(await create(order), status='paid')
+
+        def authenticate(body, headers):
+            if headers.get('X-Test-Auth') != 'verified':
+                raise BankWebhookUnauthorized()
+            return BankWebhook(order['id'], 'bank-id', 'paid')
+
+        adapter.authenticate_webhook = authenticate
+        async with TestClient(TestServer(make_app(self.config, self.shop, self.payments))) as client:
+            route = '/webhooks/payments/test_bank'
+            self.assertEqual((await client.post(route)).status, 401)
+            adapter.lookup_invoice.assert_not_awaited()
+            headers = {'X-Test-Auth': 'verified'}
+            for mismatch in (replace(paid, amount_minor=paid.amount_minor - 1), replace(paid, external_id='other')):
+                adapter.lookup_invoice.return_value = mismatch
+                self.assertEqual((await client.post(route, headers=headers)).status, 503)
+                self.assertEqual((await self.shop.order(order['id']))['status'], 'pending')
+            adapter.lookup_invoice.return_value = paid
+            for _ in range(2):
+                self.assertEqual((await client.post(route, headers=headers)).status, 200)
+        self.assertEqual(len(await self.shop.purchases(202)), 1)
+        self.assertEqual((await self.shop.order(order['id']))['status'], 'paid')
+
+    async def test_bank_adapter_worker_recovers_unbound_payment_and_revokes_refund(self):
+        adapter = SimpleNamespace(provider='test_bank', checkout_enabled=True, retries_creation=True,
+                                  create_invoice=AsyncMock(side_effect=GatewayUnavailable()),
+                                  lookup_invoice=AsyncMock())
+        self.payments = Payments(self.config, self.shop, bank_adapter=adapter)
+        await self.db.register(202)
+        order = await self.shop.create_order(202, 1, adapter.provider)
+        with self.assertRaises(GatewayUnavailable):
+            await self.payments.create_external(order)
+        recorded = await self.shop.order(order['id'])
+        self.assertTrue(recorded['invoice_sending_at'])
+        self.assertEqual(recorded['external_id'], '')
+
+        adapter.checkout_enabled = False
+        paid = BankInvoice(order['id'], 'bank-recovered', order['amount_rub'] * 100, 'RUB', 'paid')
+        adapter.lookup_invoice.return_value = paid
+        await reconcile_external(self.config, self.db, self.payments)
+        self.assertEqual((await self.shop.order(order['id']))['status'], 'paid')
+        purchase = (await self.shop.purchases(202))[0]
+        self.assertEqual(len(await self.shop.purchase_grants(purchase['id'])), 4)
+
+        adapter.lookup_invoice.return_value = replace(paid, status='refunded')
+        await self.db.execute('UPDATE orders SET reconcile_at=NULL WHERE id=?', (order['id'],))
+        await reconcile_external(self.config, self.db, self.payments)
+        self.assertEqual((await self.shop.order(order['id']))['status'], 'refunded')
+        expired = await self.db.read('SELECT expires_at FROM purchases WHERE id=?', (purchase['id'],))
+        self.assertLessEqual(expired['expires_at'], now())
 
     async def test_forwarded_channel_binding_and_join_with_shared_link(self):
         self.start_dispatcher()
@@ -215,7 +361,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         help_markup = str(self.session.for_method('sendMessage')[-1].reply_markup)
         self.assertNotIn('hiddensupport', help_markup)
         self.assertNotIn('partnership', help_markup)
-        self.assertIn('contact:reviews', help_markup)
+        self.assertNotIn('contact:reviews', help_markup)
         await self.click(202, 'partnership')
         self.assertTrue(self.session.for_method('answerCallbackQuery')[-1].show_alert)
 
@@ -250,39 +396,62 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.shop.refund_stars('no-channel', amount)
         self.assertEqual((await campaign_summary(self.db, 7))[0]['buyers'], 0)
 
+        external_id = (await self.shop.create_order(202, 1, '2328'))['id']
+        await self.db.execute(
+            'INSERT INTO campaign_orders(order_id,touch_id,clicked_at) VALUES(?,?,?)', (external_id, touch_id, now()),
+        )
+        await self.db.execute("UPDATE orders SET status='paid',paid_at=?,amount_rub=190 WHERE id=?", (now(), external_id))
+        external_report = (await campaign_summary(self.db, 7))[0]
+        self.assertEqual((external_report['buyers'], external_report['orders'], external_report['rub']), (1, 1, 190))
+
     async def test_start_menu_promo_and_repeat_tariff_view(self):
         self.start_dispatcher()
         await self.db.set_setting('project_name', 'Test & Club')
         await self.db.set_setting('reviews_visible', '1')
+        await self.db.execute("UPDATE tariffs SET description='Тариф в {project_name}' WHERE id=5")
         for uid, command in ((301, '/start'), (302, '/start g_test')):
             with self.subTest(command=command):
                 await self.feed(message=self.message(uid, text=command))
-                welcome, catalog = self.session.for_method('sendMessage')[-2:]
-                self.assertEqual(welcome.reply_markup.keyboard[0][0].text, '📂 Каталог фуллов')
-                self.assertEqual(catalog.reply_markup.inline_keyboard[4][0].callback_data, 'tariff:5')
+                if command == '/start':
+                    home = self.session.for_method('sendMessage')[-1].reply_markup
+                    self.assertEqual(home.inline_keyboard[0][0].callback_data, 'catalog')
+                    await self.click(uid, 'catalog')
+                catalog = self.session.for_method('sendMessage')[-1]
+                self.assertEqual(catalog.reply_markup.inline_keyboard[0][0].callback_data, 'tariff:5')
                 await self.db.execute(
                     'UPDATE users SET view_reminder_sent=1, view_reminder_sent_at=? WHERE user_id=?',
                     (in_seconds(-60), uid),
                 )
                 count = len(self.session.for_method('sendMessage'))
                 await self.click(uid, 'tariff:5')
-                messages = self.session.for_method('sendMessage')[count:]
+                messages = [msg for msg in self.session.for_method('sendMessage')[count:]
+                            if msg.text != 'Меню обновлено.']
                 self.assertEqual(len(messages), 1)
                 self.assertIn('Test &amp; Club', messages[0].text)
                 self.assertNotIn('{project_name}', messages[0].text)
                 self.assertEqual((await self.shop.profile(uid))['view_reminder_sent'], 1)
 
-        await self.feed(message=self.message(301, text='🔞 Каталог фуллов'))
+        await self.feed(message=self.message(301, text=MENU_CATALOG))
         self.assertEqual(self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard[0][0].callback_data,
-                         'tariff:1')
+                         'tariff:5')
         await self.feed(message=self.message(301, text='💬 Помощь / Отзывы'))
         markup = self.session.for_method('sendMessage')[-1].reply_markup
-        self.assertEqual([row[0].callback_data for row in markup.inline_keyboard[:2]], ['promo', 'profile'])
+        self.assertIn(['promo', 'profile'], [[button.callback_data for button in row] for row in markup.inline_keyboard])
         await self.click(301, 'promo')
         self.assertIn('Активация промокода', self.session.for_method('sendMessage')[-1].text)
+        message_count = len(self.session.for_method('sendMessage'))
+        callback_count = len(self.session.for_method('answerCallbackQuery'))
+        premium_message = self.message(301, text='/promo')
+        premium_message['from']['is_premium'] = True
+        await self.feed(message=premium_message)
+        self.assertEqual(len(self.session.for_method('sendMessage')), message_count + 1)
+        self.assertEqual(len(self.session.for_method('answerCallbackQuery')), callback_count)
+        self.assertEqual((await self.shop.profile(301))['is_premium'], 1)
+        await self.feed(message=self.message(301, text='/profile'))
+        self.assertEqual((await self.shop.profile(301))['is_premium'], 0)
         await self.feed(message=self.message(301, text='⭐ Отзывы и обновления'))
-        self.assertEqual(self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard[0][0].callback_data,
-                         'contact:reviews')
+        markup = self.session.for_method('sendMessage')[-1].reply_markup
+        self.assertEqual([[button.callback_data for button in row] for row in markup.inline_keyboard], [['catalog']])
 
     async def test_paid_channel_greeting_explains_access_before_decline(self):
         self.start_dispatcher()
@@ -299,20 +468,19 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.db.set_setting('reviews_url', reviews_url)
         self.assertEqual((await self.db.setting('reviews_visible'))['value'], '0')
         await self.feed(message=self.message(202, text='/start'))
-        self.assertEqual(self.session.for_method('sendMessage')[-2].reply_markup.keyboard[1][0].text, MENU_HELP_SIMPLE)
         await self.click(202, 'help_menu')
         self.assertNotIn(reviews_url, str(self.session.for_method('sendMessage')[-1].reply_markup))
         await self.feed(message=self.message(202, text=MENU_INFO))
-        self.assertIsNone(self.session.for_method('sendMessage')[-1].reply_markup)
+        markup = self.session.for_method('sendMessage')[-1].reply_markup
+        self.assertEqual([[button.callback_data for button in row] for row in markup.inline_keyboard], [['catalog']])
         await self.feed(message=self.message(202, text='/start terms'))
         self.assertNotIn('Отзывы', self.session.for_method('sendMessage')[-1].text)
 
         await self.click(202, 'adm:reviews:1')
         self.assertEqual((await self.db.setting('reviews_visible'))['value'], '0')
         await self.click(99, 'adm:reviews:1')
-        await self.feed(message=self.message(202, text=MENU_HELP_SIMPLE))
-        menu_update, help_page = self.session.for_method('sendMessage')[-2:]
-        self.assertEqual(menu_update.reply_markup.keyboard[1][0].text, MENU_HELP)
+        await self.feed(message=self.message(202, text=MENU_HELP))
+        help_page = self.session.for_method('sendMessage')[-1]
         self.assertIn(reviews_url, str(help_page.reply_markup))
         await self.feed(message=self.message(202, text=MENU_INFO))
         self.assertIn(reviews_url, str(self.session.for_method('sendMessage')[-1].reply_markup))
@@ -321,8 +489,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
 
         await self.click(99, 'adm:reviews:0')
         await self.feed(message=self.message(202, text=MENU_HELP))
-        menu_update, help_page = self.session.for_method('sendMessage')[-2:]
-        self.assertEqual(menu_update.reply_markup.keyboard[1][0].text, MENU_HELP_SIMPLE)
+        help_page = self.session.for_method('sendMessage')[-1]
         self.assertNotIn(reviews_url, str(help_page.reply_markup))
         for previous_button in ('contact:reviews', 'review_view:0'):
             await self.click(202, previous_button)
@@ -330,17 +497,54 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.click(99, 'adm:rpush:blastgo:0:all')
         self.assertTrue(self.session.for_method('answerCallbackQuery')[-1].show_alert)
 
+    async def test_main_menu_only_uses_the_persistent_text_button(self):
+        self.start_dispatcher()
+        await self.feed(message=self.message(202, text='/profile'))
+        keyboard_message, profile = self.session.for_method('sendMessage')
+        self.assertIsInstance(keyboard_message.reply_markup, ReplyKeyboardMarkup)
+        self.assertTrue(keyboard_message.reply_markup.is_persistent)
+        [[home_button]] = keyboard_message.reply_markup.keyboard
+        self.assertEqual(home_button.model_dump(exclude_none=True), {'text': MENU_HOME})
+        self.assertIn('accesses', str(profile.reply_markup))
+        self.assertNotIn(MENU_HOME, str(profile.reply_markup))
+
+        await self.feed(message=self.message(202, text=home_button.text))
+        home = self.session.for_method('sendMessage')[-1]
+        self.assertEqual(home.reply_markup.inline_keyboard[0][0].callback_data, 'catalog')
+        await self.feed(message=self.message(202, text='/start'))
+        self.assertTrue(self.session.for_method('sendMessage')[-2].reply_markup.is_persistent)
+
+        await self.db.set_setting('reviews_visible', '1')
+        await self.db.set_setting('reviews_url', 'https://t.me/test_reviews')
+        routes = ((202, 'catalog', 'help_menu', 'info', 'stats', 'contact:reviews'),
+                  (99, 'adm:stats', 'adm:orders', 'adm:settings', 'adm:media', 'adm:audit', 'adm:lookuporder'))
+        for uid, *callbacks in routes:
+            for callback in callbacks:
+                with self.subTest(callback=callback):
+                    await self.click(uid, callback)
+                    markup = self.session.for_method('sendMessage')[-1].reply_markup
+                    buttons = [button for row in markup.inline_keyboard for button in row] if markup else []
+                    self.assertNotIn('home', [button.callback_data for button in buttons])
+                    self.assertNotIn('adm:home', [button.callback_data for button in buttons])
+
     async def test_help_visibility_toggle_from_admin_updates_menus_and_routes(self):
         self.start_dispatcher()
         await self.db.set_setting('partnership_contact', '@help_mgr')
         self.assertEqual((await self.db.setting('help_visible'))['value'], '1')
 
-        # Initial /start shows Help button in row 1
+        # Initial /start sends the home card. The first navigation installs the bottom menu.
         await self.feed(message=self.message(202, text='/start'))
-        self.assertEqual(
-            [btn.text for btn in self.session.for_method('sendMessage')[-2].reply_markup.keyboard[1]],
-            [MENU_HELP_SIMPLE, MENU_INFO],
-        )
+        home, = self.session.for_method('sendMessage')
+        rows = home.reply_markup.inline_keyboard
+        self.assertEqual([[button.callback_data for button in row] for row in rows],
+                         [['catalog'], ['profile', 'help_menu'], ['info'], ['stats']])
+        self.assertEqual(rows[0][0].text, '📱 Посмотреть архивы')
+        self.assertEqual(rows[0][0].style, 'primary')
+        self.assertTrue(all(button.style is None for row in rows[2:] for button in row))
+        await self.click(202, 'catalog')
+        menu_message = self.session.for_method('sendMessage')[-2]
+        self.assertIsInstance(menu_message.reply_markup, ReplyKeyboardMarkup)
+        self.assertEqual([[b.text for b in row] for row in menu_message.reply_markup.keyboard], [[MENU_HOME]])
 
         # Admin screens reflect open state and expose hide buttons in both settings and section card
         await self.click(99, 'adm:home')
@@ -372,9 +576,10 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertIn('Частые вопросы', self.session.for_method('sendMessage')[-1].text)
 
         # Cached user tapping old Help button receives updated menu (no Help) + hidden notice
-        await self.feed(message=self.message(202, text=MENU_HELP_SIMPLE))
+        await self.feed(message=self.message(202, text=MENU_HELP))
         menu_update, hidden_notice = self.session.for_method('sendMessage')[-2:]
-        self.assertEqual([btn.text for btn in menu_update.reply_markup.keyboard[1]], [MENU_INFO])
+        self.assertEqual([btn.text for btn in menu_update.reply_markup.keyboard[0]], [MENU_HOME])
+        self.assertEqual(len(menu_update.reply_markup.keyboard), 1)
         self.assertIn('временно скрыт', hidden_notice.text)
 
         # Old inline help_menu callback is rejected with alert
@@ -395,10 +600,8 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
 
         # New /start also omits Help button while hidden
         await self.feed(message=self.message(303, text='/start'))
-        self.assertEqual(
-            [btn.text for btn in self.session.for_method('sendMessage')[-2].reply_markup.keyboard[1]],
-            [MENU_INFO],
-        )
+        settings_303 = await project_menu_settings(self.db, 303)
+        self.assertFalse(settings_303['show_help'])
 
         # Admin re-opens Help from the help section card
         await self.click(99, 'adm:section_help:1')
@@ -411,12 +614,563 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.feed(message=self.message(202, text=MENU_HELP_SIMPLE))
         menu_restored, help_page = self.session.for_method('sendMessage')[-2:]
         self.assertEqual(
-            [btn.text for btn in menu_restored.reply_markup.keyboard[1]],
-            [MENU_HELP_SIMPLE, MENU_INFO],
+            [btn.text for btn in menu_restored.reply_markup.keyboard[0]],
+            [MENU_HOME],
         )
         self.assertIn('Частые вопросы', help_page.text)
         await self.feed(message=self.message(202, text='/terms'))
         self.assertIn('help_menu', str(self.session.for_method('sendMessage')[-1].reply_markup))
+
+    async def test_owner_experiment_invite_and_full_funnel_use_live_dispatcher_routes(self):
+        self.start_dispatcher()
+        await self.db.set_setting('greeting_enabled', '1')
+        await self.db.execute("""INSERT INTO welcome_channels(chat_id,title,owner_type,is_admin,can_invite,enabled)
+            VALUES(-100900,'Owner channel','owner',1,1,1)""")
+        await self.feed(message=self.message(404, text='/start'))
+        await self.click(202, 'adm:experiment:layout:start')
+        self.assertIsNone(await self.db.read('SELECT id FROM sales_experiments'))
+        await self.click(99, 'adm:experiment:layout:start')
+        await self.click(99, 'adm:experiment:layout:start')
+        experiment = await self.db.read("SELECT * FROM sales_experiments WHERE kind='layout'")
+        await self.click(99, 'adm:trafficinvite:7:-100900')
+        await self.feed(message=self.message(99, text='Campaign A'))
+        invite, = self.session.for_method('createChatInviteLink')
+        self.assertEqual((invite.chat_id, invite.name, invite.creates_join_request), (-100900, 'Campaign A', True))
+        await self.join(202, -100900, 'https://t.me/+test--100900', invite_label='Campaign A')
+        event = await self.db.read('SELECT * FROM greeting_events WHERE user_id=202')
+        self.assertRegex(event['invite_source'], r'^[a-f0-9]{24}$')
+        self.assertEqual((event['invite_label'], event['is_paid_entry']), ('Campaign A', 0))
+        await self.feed(message=self.message(202, text=f"/start g_{event['id']}"))
+        await self.feed(message=self.message(404, text='/start'))
+        assignment, = await self.db.read('SELECT * FROM sales_experiment_members', many=True)
+        self.assertEqual(assignment['user_id'], 202)
+        self.assertIsNotNone(assignment['exposed_at'])
+        await self.click(202, 'tariff:1')
+        await self.click(202, 'pay_options:1')
+        order = await self.db.read('SELECT * FROM orders WHERE user_id=202')
+        self.assertEqual((order['storefront_layout'], order['storefront_experiment_id']),
+                         (assignment['variant'], experiment['id']))
+        self.assertIsNotNone(order['invoice_shown_at'])
+        await self.click(99, f"adm:experiment:layout:stop:{experiment['id']}")
+        self.assertTrue(await self.shop.settle_stars(order['id'], 202, order['amount_stars'], 'layout-test'))
+        await maintain_access(self.bot, self.db, self.access)
+        self.assertEqual((await owner_sales_funnel(self.db, 7))['delivered'], 1)
+        [traffic] = await traffic_revenue(self.db, 7, chat_id=-100900, invite_source=event['invite_source'])
+        self.assertEqual((traffic['requests'], traffic['buyers']), (1, 1))
+        self.assertEqual((await experiment_results(self.db, experiment))[0]['measured'], 0)
+        with patch('aurora_bot.owner_reports.now', return_value=in_seconds(8 * 86400)):
+            [measured] = await experiment_results(self.db, experiment)
+        self.assertEqual((measured['measured'], measured['buyers']), (1, 1))
+        other_layout = POST_LAYOUT if assignment['variant'] == INLINE_LAYOUT else INLINE_LAYOUT
+        await self.db.execute('''INSERT INTO sales_experiment_members(experiment_id,user_id,variant,assigned_at,exposed_at)
+            VALUES(?,?,?,?,?)''', (experiment['id'], 505, other_layout, assignment['assigned_at'], assignment['exposed_at']))
+        with patch('aurora_bot.owner_reports.now', return_value=in_seconds(8 * 86400)):
+            await self.click(99, f"adm:experiment:layout:{experiment['id']}")
+        self.assertIn('100,0 п. п.', self.session.for_method('sendMessage')[-1].text)
+        await self.click(99, 'adm:salesflow:7')
+        self.assertIn('Получили доступ · <b>1 · 100,0%</b>', self.session.for_method('sendMessage')[-1].text)
+        await self.click(99, f"adm:traffic:7:-100900:{event['invite_source']}:0")
+        self.assertIn('Campaign A', self.session.for_method('sendMessage')[-1].text)
+        await self.click(99, 'adm:issues')
+        self.assertIn('Что проверить', self.session.for_method('sendMessage')[-1].text)
+        failed = await self.shop.create_order(404, 1, '2328')
+        await record_invoice_failure(self.db, failed['id'], 'rejected')
+        await self.click(99, 'adm:issues:invoice:0')
+        queue = self.session.for_method('sendMessage')[-1]
+        self.assertIn(f"adm:order:{failed['id']}", str(queue.reply_markup))
+        await self.click(99, f"adm:order:{failed['id']}")
+        self.assertIn('Создание отклонено', self.session.for_method('sendMessage')[-1].text)
+
+    async def test_switch_storefront_preserves_native_tables_colors_and_order_attribution(self):
+        self.start_dispatcher()
+        self.session.middleware(embed_post_buttons)
+        self.session.rich_supported = True
+        self.session.rich_drafts_supported = True
+        await self.db.set_setting('catalog', media_id='catalog-cover', media_type='photo')
+
+        await self.click(202, 'adm:layout:post')
+        self.assertEqual((await self.db.setting(LAYOUT_SETTING))['value'], INLINE_LAYOUT)
+        await self.click(202, 'catalog')
+        catalog = self.session.for_method('sendRichMessage')[-1]
+        self.assertEqual(catalog.rich_message.media[0].media.media, 'catalog-cover')
+        self.assertNotIn('<tg-button', catalog.rich_message.html)
+        self.assertEqual(catalog.reply_markup.inline_keyboard[0][0].style, 'primary')
+        self.assertEqual(catalog.reply_markup.inline_keyboard[0][0].callback_data, 'tariff:5')
+
+        await self.click(202, 'tariff:1')
+        card = self.session.for_method('sendRichMessage')[-1]
+        self.assertIn('<table bordered compact>', card.rich_message.html)
+        self.assertIn('<blockquote>', card.rich_message.html)
+        self.assertNotIn('<tg-button', card.rich_message.html)
+        self.assertEqual(card.reply_markup.inline_keyboard[0][0].style, 'success')
+
+        await self.click(202, 'pay_options:1')
+        inline_order = await self.db.read('SELECT * FROM orders WHERE user_id=202')
+        checkout = self.session.for_method('sendRichMessage')[-1]
+        self.assertEqual(inline_order['storefront_layout'], INLINE_LAYOUT)
+        self.assertIn('<table bordered compact>', checkout.rich_message.html)
+        self.assertNotIn('<tg-button', checkout.rich_message.html)
+        self.assertFalse(self.session.for_method('sendRichMessageDraft'))
+        buttons = [button for row in checkout.reply_markup.inline_keyboard for button in row]
+        self.assertTrue(any(button.url and button.style == 'success' for button in buttons))
+
+        await self.click(99, 'adm:layout:post', native=True)
+        admin = self.session.for_method('editMessageText')[-1]
+        self.assertIsNone(admin.reply_markup)
+        self.assertIn('Активно · <b>Кнопки в посте</b>', admin.rich_message.html)
+        await self.click(303, 'catalog')
+        post_catalog = self.session.for_method('sendRichMessage')[-1]
+        self.assertIn('data="home"', post_catalog.rich_message.html)
+        self.assertIsNone(post_catalog.reply_markup)
+        await self.click(303, 'pay_options:1')
+        post_order = await self.db.read('SELECT * FROM orders WHERE user_id=303')
+        self.assertEqual(post_order['storefront_layout'], POST_LAYOUT)
+
+        for order in (inline_order, post_order):
+            await self.shop.settle_stars(order['id'], order['user_id'], order['amount_stars'], order['id'])
+        summary = await storefront_conversion_summary(self.db, 7)
+        for layout in (INLINE_LAYOUT, POST_LAYOUT):
+            self.assertEqual((summary[layout]['visitors'], summary[layout]['visitor_buyers'],
+                              summary[layout]['checkout_buyers'], summary[layout]['paid_orders']), (1, 1, 1, 1))
+        await self.click(99, 'adm:layoutstats:7:all', native=True)
+        report = self.session.for_method('editMessageText')[-1].rich_message.html
+        self.assertIn('Классические инлайн-кнопки', report)
+        self.assertIn('Кнопки в посте', report)
+        self.assertIn('100,0%', report)
+        self.assertIn('<p>Весь трафик</p>', report)
+        self.assertIn('data="adm:layoutstats:7:all" style="primary">Весь</tg-button>', report)
+        period_rows = [re.findall(r'data="adm:layoutstats:(1|7|30|all):all"', row)
+                       for row in report.split('<tg-button-row>')]
+        self.assertIn(['1', '7'], period_rows)
+        self.assertIn(['30', 'all'], period_rows)
+
+        await self.click(99, 'adm:layout:inline', native=True)
+        self.session.rich_supported = False
+        await self.click(202, 'catalog')
+        fallback = self.session.for_method('sendPhoto')[-1]
+        self.assertEqual(fallback.photo, 'catalog-cover')
+        self.assertEqual(fallback.reply_markup.inline_keyboard[0], catalog.reply_markup.inline_keyboard[0])
+
+    async def test_inline_storefront_falls_back_to_table_and_offers_exit_from_empty_catalog(self):
+        self.start_dispatcher()
+        self.session.rich_supported = True
+        await self.db.execute("UPDATE tariffs SET media_id='missing-cover', media_type='photo' WHERE id=1")
+        make_request = self.session.make_request
+
+        async def missing_cover(bot, method, timeout=None):
+            if (method.__api_method__ == 'sendRichMessage' and method.rich_message.media
+                    or method.__api_method__ == 'sendPhoto' and method.photo == 'missing-cover'):
+                raise TelegramBadRequest(method=method, message='wrong file identifier')
+            return await make_request(bot, method, timeout=timeout)
+
+        with patch.object(self.session, 'make_request', side_effect=missing_cover):
+            await self.click(202, 'tariff:1')
+        card = self.session.for_method('sendRichMessage')[-1]
+        self.assertIsNone(card.rich_message.media)
+        self.assertIn('<td>Стоимость</td>', card.rich_message.html)
+        [checkout] = card.reply_markup.inline_keyboard[0]
+        self.assertEqual((checkout.callback_data, checkout.style), ('pay_options:1', 'success'))
+
+        await self.db.execute('UPDATE tariffs SET active=0')
+        await self.click(202, 'catalog')
+        empty = self.session.for_method('sendRichMessage')[-1]
+        self.assertIn('Каталог временно пуст', empty.rich_message.html)
+        [[home]] = empty.reply_markup.inline_keyboard
+        self.assertEqual(home.callback_data, 'home')
+
+    async def test_native_cards_review_carousel_and_admin_media_upload(self):
+        import asyncio
+        from aurora_bot import handlers_admin as admin
+
+        self.start_dispatcher()
+        await self.db.set_setting(LAYOUT_SETTING, POST_LAYOUT)
+        self.session.rich_supported = True
+        self.bot.default = DefaultBotProperties(parse_mode='HTML', protect_content=True)
+        self.session.middleware(embed_post_buttons)
+        await self.click(99, 'adm:media')
+        await self.click(99, 'adm:media:screens')
+        await self.click(99, 'adm:media:sf:catalog:media')
+        await self.feed(message=self.message(99, photo=[
+            {'file_id': 'catalog-cover', 'file_unique_id': 'cover', 'width': 600, 'height': 200},
+        ]))
+        self.assertEqual((await self.db.setting('catalog'))['media_id'], 'catalog-cover')
+        await self.click(99, 'adm:spreview:catalog:media')
+        admin_catalog = self.session.for_method('sendRichMessage')[-1]
+        self.assertEqual(admin_catalog.rich_message.media[0].media.media, 'catalog-cover')
+        self.assertIn('data="adm:media:screens"', admin_catalog.rich_message.html)
+        self.assertIsNone(admin_catalog.reply_markup)
+        await self.click(99, 'adm:media:tariff:1')
+        await self.click(99, 'adm:media:tpm:1')
+        await self.feed(message=self.message(99, photo=[
+            {'file_id': 'preview-cover', 'file_unique_id': 'preview', 'width': 600, 'height': 200},
+        ]))
+        self.assertEqual((await self.shop.get_tariff(1))['preview_media_id'], 'preview-cover')
+        await self.click(99, 'adm:tpreview:1:details:media')
+        admin_preview = self.session.for_method('sendRichMessage')[-1]
+        self.assertIn('data="adm:media:tariff:1"', admin_preview.rich_message.html)
+        await self.click(99, 'adm:spreview:profile')
+        self.assertIsNone(await self.shop.profile(99))
+        await self.click(99, 'adm:spreview:payment')
+        self.assertFalse(self.session.for_method('createInvoiceLink'))
+        await self.feed(message=self.message(202, text='/start'))
+        home = self.session.for_method('sendRichMessage')[-1]
+        self.assertIn('data="catalog" style="primary"', home.rich_message.html)
+        self.assertNotIn('data="contact:reviews"', home.rich_message.html)
+        await self.click(202, 'catalog')
+        catalog = self.session.for_method('sendRichMessage')[-1]
+        self.assertEqual(catalog.rich_message.media[0].media.media, 'catalog-cover')
+        self.assertIn('Каталог', catalog.rich_message.html)
+        await self.click(202, 'preview:1')
+        preview = self.session.for_method('sendRichMessage')[-1]
+        self.assertEqual(preview.rich_message.media[0].media.media, 'preview-cover')
+        self.assertIn('<h2>Что внутри</h2>', preview.rich_message.html)
+        self.assertEqual(preview.rich_message.html.split('<tg-button-row>')[0],
+                         admin_preview.rich_message.html.split('<tg-button-row>')[0])
+        await self.click(202, 'profile')
+        profile = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('<table bordered compact>', profile)
+        self.assertIn('data="home">‹ Назад', profile)
+        await self.click(202, 'help_menu')
+        help_html = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('<details><summary>', help_html)
+        self.assertIn('data="home">‹ Назад', help_html)
+
+        await self.click(99, 'adm:rpush:add')
+        finish_album = asyncio.Event()
+        receipt = admin._review_album_receipt
+
+        async def wait_for_album(*args):
+            await finish_album.wait()
+            await receipt(*args)
+
+        with patch.object(admin, '_review_album_receipt', wait_for_album):
+            for n in (1, 2):
+                if n == 2:
+                    await self.click(99, 'adm:rpush:done')
+                    self.assertTrue(self.session.for_method('answerCallbackQuery')[-1].show_alert)
+                await self.feed(message=self.message(
+                    99, message_id=10+n, media_group_id='reviews-test', caption=f'Отзыв {n}', photo=[
+                        {'file_id': f'review-{n}', 'file_unique_id': str(n), 'width': 600, 'height': 800},
+                    ]))
+            finish_album.set()
+            await asyncio.wait_for(admin._REVIEW_ALBUM_NOTICES[(99, 'reviews-test')][1], timeout=8)
+        self.assertIn('Альбом сохранён · <b>2</b>', self.session.for_method('sendRichMessage')[-1].rich_message.html)
+        await self.click(99, 'adm:rpush:done')
+        for n, group in ((3, 'reviews-test'), (4, 'unrelated-album')):
+            await self.feed(message=self.message(99, message_id=10+n, media_group_id=group, photo=[
+                {'file_id': f'review-{n}', 'file_unique_id': str(n), 'width': 600, 'height': 800},
+            ]))
+        await asyncio.wait_for(admin._REVIEW_ALBUM_NOTICES[(99, 'reviews-test')][1], timeout=8)
+        stored_reviews = await self.db.read('SELECT media_id FROM reviews ORDER BY id', many=True)
+        self.assertEqual([item['media_id'] for item in stored_reviews], ['review-1', 'review-2', 'review-3'])
+        await self.click(99, 'adm:rpush:gallery:0')
+        self.assertIn('<tg-slideshow>', self.session.for_method('sendRichMessage')[-1].rich_message.html)
+        self.assertEqual((await self.db.setting('reviews_visible'))['value'], '0')
+        await self.click(99, 'adm:rpush:publish:1')
+        await self.click(202, 'contact:reviews')
+        gallery = self.session.for_method('sendRichMessage')[-1]
+        self.assertIn('<tg-slideshow>', gallery.rich_message.html)
+        self.assertIn('<h2>⭐ Отзывы · ', gallery.rich_message.html)
+        self.assertIn('Скриншоты отзывов о проекте.', gallery.rich_message.html)
+        self.assertIn('Комментарии к скриншотам', gallery.rich_message.html)
+        self.assertNotIn('Листай отзывы свайпом', gallery.rich_message.html)
+        self.assertEqual([item.media.media for item in gallery.rich_message.media], ['review-1', 'review-2', 'review-3'])
+        self.assertIn('data="review_view:0"', gallery.rich_message.html)
+        self.assertIsNone(gallery.reply_markup)
+        for n in range(4, 8):
+            await self.db.execute("INSERT INTO reviews(media_id,media_type,caption,active,created_at) "
+                                  "VALUES(?,'photo','',1,?)", (f'review-{n}', in_seconds(0)))
+        await self.click(202, 'review_gallery:1', native=True)
+        last_page = self.session.for_method('editMessageText')[-1]
+        self.assertIn('Подборка 2/2', last_page.rich_message.html)
+        self.assertNotIn('Комментарии к скриншотам', last_page.rich_message.html)
+        self.assertIn('data="review_gallery:0"', last_page.rich_message.html)
+        self.assertEqual([item.media.media for item in last_page.rich_message.media], ['review-7'])
+
+        await self.click(99, 'adm:stats:7', native=True)
+        analytics = self.session.for_method('editMessageText')[-1].rich_message.html
+        self.assertIn('Открывали товар или оплату</td><td><b>1 · 100,0%', analytics)
+
+    async def test_checkout_streams_details_before_publishing_payment_buttons(self):
+        self.start_dispatcher()
+        await self.db.set_setting(LAYOUT_SETTING, POST_LAYOUT)
+        self.session.rich_supported = True
+        self.session.rich_drafts_supported = True
+        self.bot.default = DefaultBotProperties(parse_mode='HTML', protect_content=True)
+        url = 'https://t.me/CryptoBot?start=test-invoice'
+
+        for callback, price_label in (('pay_options:1', 'К оплате'), ('ext_pay:cryptopay:1', 'Сумма к оплате')):
+            with self.subTest(callback=callback), patch.object(type(self.payments), 'crypto_enabled', True), \
+                 patch.object(self.payments, 'create_external', new=AsyncMock(return_value=('crypto-1', url))):
+                start = len(self.session.calls)
+                await self.click(202, callback, native=True)
+                posts = [method for method in self.session.calls[start:] if method.__api_method__ in (
+                    'sendRichMessageDraft', 'sendRichMessage', 'editMessageText',
+                )]
+                first, second, final = posts
+                self.assertEqual([p.__api_method__ for p in posts], [
+                    'sendRichMessageDraft', 'sendRichMessageDraft', 'sendRichMessage',
+                ])
+                self.assertEqual(first.draft_id, second.draft_id)
+                self.assertGreater(first.draft_id, 0)
+                self.assertNotIn(price_label, first.rich_message.html)
+                self.assertIn(price_label, second.rich_message.html)
+                self.assertNotIn('<tg-button', first.rich_message.html + second.rich_message.html)
+                self.assertIn('<tg-button-row>', final.rich_message.html)
+                self.assertEqual(self.session.prepare_value(final.protect_content, self.bot, {}), 'true')
+                if callback.startswith('ext_pay:'):
+                    self.assertIn(url, final.rich_message.html)
+                    self.assertIn('data="check:', final.rich_message.html)
+                else:
+                    invoice = self.session.for_method('createInvoiceLink')[-1]
+                    self.assertIn(f'https://t.me/$invoice-{invoice.payload}', final.rich_message.html)
+
+        self.session.rich_drafts_supported = False
+        await self.click(202, 'pay_options:1', native=True)
+        self.assertEqual(self.session.calls[-1].__api_method__, 'editMessageText')
+        self.assertIn('<tg-button-row>', self.session.calls[-1].rich_message.html)
+        self.assertEqual(len(self.session.for_method('createInvoiceLink')), 1)
+
+    async def test_catalog_uses_configured_order_and_shows_the_description_above_prices(self):
+        self.start_dispatcher()
+        await self.db.set_setting(LAYOUT_SETTING, POST_LAYOUT)
+        self.session.rich_supported = True
+        await self.db.set_setting('catalog_order', '5,4,1,2,3')
+        await self.db.execute(
+            "UPDATE tariffs SET rub=900,stars=450,description='Четыре раздела',channel_ids='-1005' WHERE id=5"
+        )
+        await self.feed(message=self.message(202, text='/start'))
+        await self.click(202, 'catalog')
+        catalog_message = self.session.for_method('sendRichMessage')[-1]
+        catalog = catalog_message.rich_message.html
+        self.assertEqual(re.findall(r'data="tariff:(\d+)"', catalog), ['5', '4', '1', '2', '3'])
+        self.assertIn('data="tariff:5" style="primary"', catalog)
+        self.assertNotIn('₽', catalog)
+        self.assertNotIn('450 ⭐', catalog)
+        self.assertIsNone(catalog_message.reply_markup)
+        self.assertTrue(catalog.endswith(
+            '<tg-button-row><tg-button type="callback_data" data="home">‹ Назад</tg-button></tg-button-row>'
+        ))
+        await self.click(202, 'home')
+        home = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('data="catalog" style="primary">📱 Посмотреть архивы', home)
+
+        await self.click(202, 'tariff:5')
+        card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('<p>Четыре раздела</p>', card)
+        self.assertNotIn('<details', card)
+        self.assertIn('data="pay_options:5" style="success">💳 Получить доступ', card)
+        self.assertLess(card.index('Четыре раздела'), card.index('<table'))
+        self.assertIn('900 ₽', card)
+        self.assertIn('450 ⭐', card)
+
+        order = await self.shop.create_order(202, 1, 'stars')
+        self.assertTrue(await self.shop.settle_stars(order['id'], 202, order['amount_stars'], 'catalog-upgrade'))
+        await self.click(202, 'catalog')
+        buyer_catalog = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertRegex(buyer_catalog, r'data="tariff:5"[^>]*>⚡ Апгрейд до ')
+        self.assertNotIn('₽', buyer_catalog)
+        self.assertNotIn('up_pay_options:', buyer_catalog)
+
+        await self.click(202, 'tariff:5')
+        upgrade_card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('up_pay_options:5', upgrade_card)
+        self.assertIn('710 ₽', upgrade_card)
+
+        await self.db.execute("UPDATE tariffs SET rub=600,stars=300 WHERE id=1")
+        await self.click(303, 'tariff:1')
+        comparison_card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        body, buttons = comparison_card.split('<tg-button-row>', 1)
+        self.assertNotIn('+300 ₽', body)
+        self.assertNotIn('900 ₽', body)
+        self.assertRegex(buttons, r'^<tg-button[^>]*data="pay_options:1"')
+        self.assertIn('data="tariff:5">👑 ВСЁ СРАЗУ · +300 ₽</tg-button>', buttons)
+        self.assertLess(buttons.index('data="preview:1"'), buttons.index('data="tariff:5"'))
+
+        await self.click(303, 'preview:1')
+        preview_card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('data="tariff:5">👑 ВСЁ СРАЗУ · +300 ₽</tg-button>', preview_card)
+
+        await self.db.execute("UPDATE tariffs SET rub=750,stars=375,channel_ids='-100999' WHERE id=2")
+        await self.click(202, 'tariff:2')
+        cheaper_card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        _, cheaper_btns = cheaper_card.split('<tg-button-row>', 1)
+        self.assertIn('data="tariff:5">🔥 ВСЁ СРАЗУ за 710 ₽ (выгоднее)</tg-button>', cheaper_btns)
+        self.assertNotIn('−40 ₽', cheaper_btns)
+        self.assertLess(cheaper_btns.index('data="tariff:5"'), cheaper_btns.index('data="preview:2"'))
+
+        await self.db.execute("INSERT INTO promos(code,discount,discount_percent,max_uses,enabled) "
+                              "VALUES('BUNDLE20',0,20,1,1)")
+        await self.shop.activate_promo(303, 'BUNDLE20')
+        await self.click(303, 'tariff:1')
+        discounted_card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        body, buttons = discounted_card.split('<tg-button-row>', 1)
+        self.assertIn('480 ₽', body)
+        self.assertNotIn('720 ₽', body)
+        self.assertNotIn('+240 ₽', body)
+        self.assertIn('data="tariff:5">👑 ВСЁ СРАЗУ · +240 ₽</tg-button>', buttons)
+
+        self.session.rich_supported = False
+        await self.click(303, 'tariff:1')
+        fallback = self.session.for_method('sendMessage')[-1]
+        self.assertNotIn('+240 ₽', fallback.text)
+        self.assertEqual(fallback.reply_markup.inline_keyboard[1][0].callback_data, 'preview:1')
+        self.assertEqual(fallback.reply_markup.inline_keyboard[2][0].text, '👑 ВСЁ СРАЗУ · +240 ₽')
+
+    async def test_pending_card_invoice_has_a_blue_button(self):
+        self.start_dispatcher()
+        await self.db.register(202)
+        order = await self.shop.create_order(202, 1, '2328')
+        url = 'https://example.com/card-invoice'
+        await self.db.execute('UPDATE orders SET payment_url=? WHERE id=?', (url, order['id']))
+        with patch.object(self.payments, 'reconcile', new=AsyncMock()):
+            await self.click(202, f"check:{order['id']}")
+        markup = self.session.for_method('sendMessage')[-1].reply_markup
+        [[check_button], [invoice_button]] = markup.inline_keyboard
+        self.assertEqual(check_button.callback_data, f"check:{order['id']}")
+        self.assertEqual((invoice_button.url, invoice_button.style), (url, 'primary'))
+
+    async def test_native_post_transport_preserves_actions_media_and_protection(self):
+        self.bot.default = DefaultBotProperties(parse_mode='HTML', protect_content=True)
+        self.session.middleware(embed_post_buttons)
+        self.session.rich_supported = True
+        markup = kb((cb('Тариф <A>', 'tariff:1', style='primary'),),
+                    (link('Открыть', 'https://example.com/?a=1&b=2'),
+                     InlineKeyboardButton(text='Копировать', copy_text=CopyTextButton(text='a&b'))))
+        await self.bot.send_photo(202, BufferedInputFile(b'file', 'test.jpg'), caption='<b>Фото</b>', reply_markup=markup)
+        rich = self.session.for_method('sendRichMessage')[-1]
+        self.assertTrue(rich.rich_message.html.startswith('<img '))
+        self.assertIn('<b>Фото</b>', rich.rich_message.html)
+        self.assertIn('data="tariff:1" style="primary">Тариф &lt;A&gt;', rich.rich_message.html)
+        self.assertIn('url="https://example.com/?a=1&amp;b=2"', rich.rich_message.html)
+        self.assertIn('type="copy_text" text="a&amp;b"', rich.rich_message.html)
+        self.assertIsNone(rich.reply_markup)
+        files = {}
+        form = self.session.prepare_value(rich.rich_message, self.bot, files)
+        self.assertIn('attach://', form)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(self.session.prepare_value(rich.protect_content, self.bot, {}), 'true')
+
+        await self.bot.edit_message_text('Готово', chat_id=202, message_id=42, reply_markup=markup)
+        edit = self.session.for_method('editMessageText')[-1]
+        self.assertIn('data="tariff:1"', edit.rich_message.html)
+        self.assertIsNone(edit.reply_markup)
+
+        self.session.rich_supported = False
+        await self.bot.send_message(202, 'Готово', reply_markup=markup)
+        self.assertEqual(self.session.for_method('sendMessage')[-1].reply_markup, markup)
+
+    async def test_public_stats_keeps_demo_feed_and_includes_real_sales(self):
+        self.start_dispatcher()
+        await self.db.set_setting(LAYOUT_SETTING, POST_LAYOUT)
+        self.session.rich_supported = True
+        await self.feed(message=self.message(401, text='/start'))
+        home = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('data="catalog" style="primary">📱 Посмотреть архивы', home)
+        self.assertIn('data="info" style="link"', home)
+        self.assertIn('data="stats" style="link"', home)
+        await self.db.execute("INSERT INTO simulated_sales(title,timestamp) VALUES('Несуществующая покупка',?)",
+                              (int(time()),))
+        await self.db.set_setting('project_started_at', in_seconds(-90 * 86400 - 60))
+
+        await self.click(401, 'stats')
+        report = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertNotIn('Демо', report)
+        self.assertNotIn('🧪', report)
+        self.assertEqual(report.count('✅ '), 5)
+        self.assertIn('Лента покупок', report)
+        self.assertIn('Проект работает</td><td><b>90 дн.', report)
+        bundle = await self.shop.get_tariff(5)
+        self.assertIn(f"Популярный раздел</td><td><b>{bundle['title']}</b>", report)
+        self.assertNotIn('Несуществующая покупка', report)
+
+        order = await self.shop.create_order(401, 1, 'stars')
+        await self.shop.settle_stars(order['id'], 401, order['amount_stars'], 'stats-purchase')
+        await self.db.execute("UPDATE orders SET title='Реальный заказ' WHERE id=?", (order['id'],))
+        await self.click(401, 'refresh_stats')
+        report = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertNotIn('Демо', report)
+        self.assertNotIn('🧪', report)
+        self.assertEqual(report.count('✅ '), 5)
+        self.assertIn('✅ Реальный заказ', report)
+        self.assertNotIn('Оплачено за 30 дней', report)
+        self.assertNotIn('Подтверждённые покупки', report)
+
+        await self.click(401, 'tariff:1')
+        card = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertNotIn('Покупатели', card)
+        self.assertIn('Вы уже приобрели этот товар', card)
+
+        await self.shop.refund_stars('stats-purchase', order['amount_stars'], user_id=401)
+        self.session.rich_supported = False
+        await self.click(401, 'refresh_stats')
+        report = self.session.for_method('sendMessage')[-1].text
+        self.assertNotIn('Демо', report)
+        self.assertNotIn('🧪', report)
+        self.assertEqual(report.count('✅ '), 5)
+        self.assertNotIn('Реальный заказ', report)
+        self.assertNotIn('Подтверждённые покупки', report)
+        self.assertNotIn('Оплачено за 30 дней', report)
+
+    async def test_acquisition_and_payment_reports_use_real_starts_and_payment_history(self):
+        self.start_dispatcher()
+        self.assertEqual(await payment_breakdown(self.db, 7), [])
+        await self.db.register(401)
+        old = await self.shop.create_order(401, 1, 'stars')
+        sixty_days_ago = datetime.now(timezone.utc) - timedelta(days=60)
+        await self.shop.settle_stars(old['id'], 401, old['amount_stars'], 'old-payment', paid_at=sixty_days_ago)
+        await self.shop.refund_stars('old-payment', old['amount_stars'], user_id=401)
+
+        for uid in (401, 402, 403):
+            await self.join(uid, -100901)
+        for uid in (401, 402):
+            await self.feed(message=self.message(uid, text='/start'))
+            await self.click(uid, 'pay_options:1')
+            invoice = self.session.for_method('createInvoiceLink')[-1]
+            await self.shop.settle_stars(invoice.payload, uid, invoice.prices[0].amount, f'new-{uid}')
+        await self.click(403, 'catalog')
+        await self.db.register(404)
+        gift = await self.shop.create_order(404, 1, 'admin')
+        await self.shop.settle(gift['id'], 'admin')
+
+        report = await acquisition_summary(self.db, 7, -100901)
+        self.assertEqual(report, {'requests': 3, 'applicants': 3, 'delivered': 0, 'started': 2,
+                                  'issued': 2, 'buyers': 2, 'first_buyers': 1,
+                                  'repeat_buyers': 1, 'repeat_payments': 1})
+        by_stage = {row['stage']: row for row in await payment_breakdown(self.db, 7)}
+        expected = {'payments': 1, 'buyers': 1, 'stars': old['amount_stars'], 'rub': 0}
+        self.assertEqual(by_stage['first'], {'stage': 'first', **expected})
+        self.assertEqual(by_stage['repeat'], {'stage': 'repeat', **expected})
+        await self.click(99, 'adm:payreport:7')
+        self.assertIn('Повторные оплаты', self.session.for_method('sendMessage')[-1].text)
+        await self.click(99, 'adm:funnel:7:-100901')
+        self.assertIn('Нажали /start · <b>2', self.session.for_method('sendMessage')[-1].text)
+
+    async def test_stars_payment_screen_is_eligible_for_cart_without_pre_checkout(self):
+        from aurora_bot.alerts import dispatch_abandoned_cart_reminders, dispatch_tariff_view_reminders
+
+        self.start_dispatcher()
+        await self.click(202, 'tariff:1')
+        aged = in_seconds(-25 * 60)
+        await self.db.execute('UPDATE users SET last_viewed_at=? WHERE user_id=202', (aged,))
+        await self.click(202, 'pay_options:1')
+        user = await self.shop.profile(202)
+        self.assertGreater(user['last_viewed_at'], aged)
+        order = await self.db.read("SELECT * FROM orders WHERE user_id=202 AND provider='stars'")
+        self.assertEqual(order['checkout_id'], '')
+        self.assertTrue(order['payment_url'])
+        self.assertTrue(order['checkout_shown_at'])
+        self.assertEqual(await dispatch_tariff_view_reminders(self.bot, self.db, self.shop), 0)
+
+        await self.db.execute('UPDATE users SET last_viewed_at=? WHERE user_id=202', (aged,))
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 0)
+        await self.db.execute('UPDATE orders SET checkout_shown_at=? WHERE id=?', (aged, order['id']))
+        self.assertEqual(await dispatch_tariff_view_reminders(self.bot, self.db, self.shop), 0)
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 1)
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 0)
+        self.assertEqual(await dispatch_tariff_view_reminders(self.bot, self.db, self.shop), 0)
+        touch = await self.db.read('SELECT campaign FROM campaign_touches WHERE user_id=202 AND sent_at IS NOT NULL')
+        self.assertEqual(touch['campaign'], 'cart')
 
     async def test_one_tap_discount_and_upgrade_paths_across_funnel(self):
         from aurora_bot.alerts import dispatch_abandoned_cart_reminders, dispatch_tariff_view_reminders
@@ -432,7 +1186,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         )
         await self.db.execute(
             "UPDATE users SET promo_push_code='PASS_TEST20', last_viewed_tariff_id=1, last_viewed_at=? WHERE user_id=202",
-            (in_seconds(-10 * 60),),
+            (in_seconds(-15 * 60),),
         )
 
         # 1) View reminder + promo push offer 1-tap discounted tariff jump with campaign tracking
@@ -444,7 +1198,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
 
         await dispatch_tariff_view_reminders(self.bot, self.db, self.shop)
         view_msg = self.session.for_method('sendMessage')[-1]
-        self.assertIn('claim_tariff:1:PASS_TEST20', str(view_msg.reply_markup))
+        self.assertIn('claim_pay:1:PASS_TEST20', str(view_msg.reply_markup))
 
         # 2) Catalog, tariff card, and checkout surface 1-tap promo recovery while unapplied
         await self.click(202, 'catalog')
@@ -456,8 +1210,17 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertIn('claim_pay:1:PASS_TEST20', checkout_markup)
 
         # 3) Abandoned cart reminder prioritizes 1-tap promo checkout without competing full-price CTA
-        await self.db.execute("UPDATE orders SET created_at=? WHERE user_id=202", (in_seconds(-15 * 60),))
-        await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop)
+        await self.db.execute('UPDATE orders SET created_at=?,invoice_sent_at=? WHERE user_id=202',
+                              (in_seconds(-20 * 60), in_seconds(-20 * 60)))
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 0)
+        order = await self.db.read("SELECT * FROM orders WHERE user_id=202 AND provider='stars' AND status='pending'")
+        self.assertTrue(await self.shop.authorize_stars(order['id'], 202, order['amount_stars'], 'cart-intent'))
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 0)
+        await self.db.execute('UPDATE orders SET checkout_until=? WHERE id=?', (in_seconds(-60), order['id']))
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 0)
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=202 AND campaign='view'",
+                              (in_seconds(-121 * 60),))
+        self.assertEqual(await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop), 1)
         cart_markup = self.session.for_method('sendMessage')[-1].reply_markup
         cart_cbs = [b.callback_data for row in cart_markup.inline_keyboard for b in row if b.callback_data]
         self.assertFalse(any(':pay_options:1' in c for c in cart_cbs))
@@ -465,8 +1228,10 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
 
         # Abandoned cart WITHOUT quick promo includes direct checkout CTA (:pay_options:1)
         await self.db.register(404, 'plain', 'Plain', via_start=True)
-        await self.shop.create_order(404, 1, 'stars')
-        await self.db.execute("UPDATE orders SET created_at=? WHERE user_id=404", (in_seconds(-15 * 60),))
+        plain_order = await self.shop.create_order(404, 1, 'stars')
+        await self.shop.mark_invoice_sent(plain_order['id'], 'https://t.me/test_invoice')
+        self.assertTrue(await self.shop.authorize_stars(plain_order['id'], 404, plain_order['amount_stars'], 'plain-cart'))
+        await self.db.execute('UPDATE orders SET checkout_until=? WHERE id=?', (in_seconds(-60), plain_order['id']))
         await dispatch_abandoned_cart_reminders(self.bot, self.db, self.shop)
         plain_cart_cbs = [
             b.callback_data
@@ -475,17 +1240,17 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         ]
         self.assertTrue(any(':pay_options:1' in c for c in plain_cart_cbs))
 
-        # 4) Tapping tracked claim_pay activates promo and immediately renders discounted checkout (100 Stars / 192 RUB)
+        # 4) Tapping tracked claim_pay activates promo and immediately renders discounted checkout (79 Stars / 152 RUB)
         await self.click(202, tracked_claim_pay)
         discounted_checkout = self.session.for_method('sendMessage')[-1]
         self.assertIn('PASS_TEST20', discounted_checkout.text)
-        self.assertIn('100 Stars', discounted_checkout.text)
+        self.assertIn('79 Stars', discounted_checkout.text)
         self.assertEqual((await self.shop.profile(202))['active_promo'], 'PASS_TEST20')
         latest_order = await self.db.read(
             "SELECT amount_rub, amount_stars, promo_code FROM orders WHERE user_id=202 ORDER BY rowid DESC LIMIT 1"
         )
         self.assertEqual((latest_order['amount_rub'], latest_order['amount_stars'], latest_order['promo_code']),
-                         (192, 100, 'PASS_TEST20'))
+                         (152, 79, 'PASS_TEST20'))
 
         # 4b) Pending check_payment returns retry + invoice link buttons instead of a dead end
         pending_ext = await self.shop.create_order(404, 1, 'cryptopay')
@@ -500,12 +1265,17 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertIn(f"check:{pending_ext['id']}", [b.callback_data for b in pending_btns])
         self.assertIn('https://t.me/CryptoBot?start=inv-pending', [b.url for b in pending_btns])
 
-        # 5) After buying #1, opening catalog surfaces instant Trade-In upgrade CTA
+        # 5) The catalog upgrade shortcut opens the product card before checkout.
         paid_order = await self.shop.create_order(202, 1, 'stars')
         await self.shop.settle_stars(paid_order['id'], 202, paid_order['amount_stars'], 'chg-conv-1')
         await self.click(202, 'catalog')
-        cat_after = str(self.session.for_method('sendMessage')[-1].reply_markup)
-        self.assertIn('up_pay_options:5', cat_after)
+        catalog_markup = self.session.for_method('sendMessage')[-1].reply_markup
+        upgrade_button = next(button for row in catalog_markup.inline_keyboard for button in row
+                              if button.text.startswith('⚡ Апгрейд до '))
+        self.assertEqual(upgrade_button.callback_data, 'tariff:5')
+        self.assertNotIn('₽', upgrade_button.text)
+        await self.click(202, upgrade_button.callback_data)
+        self.assertIn('up_pay_options:5', str(self.session.for_method('sendMessage')[-1].reply_markup))
 
         # 6) Second user claiming straight on tariff card via claim_tariff refreshes card with reduced price
         await self.db.register(303, 'viewer', 'Viewer', via_start=True)
@@ -513,7 +1283,14 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.click(303, 'claim_tariff:1:LUXURYNEW')
         card_after_claim = self.session.for_method('sendMessage')[-1]
         self.assertIn('LUXURYNEW', card_after_claim.text)
-        self.assertIn('90 ₽', str(card_after_claim.reply_markup))
+        self.assertIn('40 ₽', card_after_claim.text)
+        buttons_by_callback = {
+            button.callback_data: button.text
+            for row in card_after_claim.reply_markup.inline_keyboard for button in row
+        }
+        self.assertEqual(buttons_by_callback['pay_options:1'], '💳 Получить доступ')
+        self.assertEqual(buttons_by_callback['tariff:5'], '👑 ВСЁ СРАЗУ · +800 ₽')
+        self.assertNotIn('+800 ₽', card_after_claim.text)
 
         # 7) Personal promo expiry reminder fires once inside the final 60 minutes under promo_exp campaign
         from aurora_bot.pushes import dispatch_promo_expiry_reminders
@@ -533,10 +1310,10 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertEqual(await dispatch_promo_expiry_reminders(self.bot, self.db, self.shop), 1)
         self.assertEqual(await dispatch_promo_expiry_reminders(self.bot, self.db, self.shop), 0)
         exp_msg = self.session.for_method('sendMessage')[-1]
-        self.assertIn('EXP505', exp_msg.text)
+        self.assertIn('20%', exp_msg.text)
         exp_cbs = [b.callback_data or '' for row in exp_msg.reply_markup.inline_keyboard for b in row]
         self.assertTrue(any('claim_pay:1:EXP505' in c for c in exp_cbs))
-        self.assertTrue(any('claim_tariff:1:EXP505' in c for c in exp_cbs))
+        self.assertTrue(any('claim_promo:EXP505' in c for c in exp_cbs))
         exp_touch = await self.db.read("SELECT campaign, sent_at FROM campaign_touches WHERE user_id=505")
         self.assertEqual(exp_touch['campaign'], 'promo_exp')
         self.assertIsNotNone(exp_touch['sent_at'])
@@ -545,7 +1322,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         from aurora_bot.alerts import dispatch_cold_start_nudges
 
         await self.db.register(606, 'silent', 'SilentLead', via_start=True)
-        await self.db.execute("UPDATE users SET first_start_at=? WHERE user_id=606", (in_seconds(-10 * 60),))
+        await self.db.execute("UPDATE users SET first_start_at=? WHERE user_id=606", (in_seconds(-25 * 60),))
         self.assertEqual(await dispatch_cold_start_nudges(self.bot, self.db, self.shop), 1)
         self.assertEqual(await dispatch_cold_start_nudges(self.bot, self.db, self.shop), 0)
         nudge_cbs = [
@@ -553,7 +1330,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             for row in self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard
             for b in row
         ]
-        self.assertTrue(any(':pay_options:1' in c or ':claim_pay:1:' in c for c in nudge_cbs))
+        self.assertTrue(any(c.endswith(':tariff:1') for c in nudge_cbs))
         nudge_touch = await self.db.read("SELECT campaign, sent_at FROM campaign_touches WHERE user_id=606")
         self.assertEqual(nudge_touch['campaign'], 'cold_nudge')
         self.assertIsNotNone(nudge_touch['sent_at'])
@@ -571,15 +1348,15 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.db.execute(
             "UPDATE users SET promo_push_sent=1, promo_push_code='OLD707', promo_push_sent_at=?, "
             "last_viewed_tariff_id=5 WHERE user_id=707",
-            (in_seconds(-26 * 3600),),
+            (in_seconds(-30 * 3600),),
         )
         self.assertEqual(await dispatch_winback_pushes(self.bot, self.db, self.shop), 1)
         self.assertEqual(await dispatch_winback_pushes(self.bot, self.db, self.shop), 0)
         wb_msg = self.session.for_method('sendMessage')[-1]
-        self.assertIn('40%', wb_msg.text)
+        self.assertIn('30%', wb_msg.text)
         wb_user = await self.shop.profile(707)
         wb_code = wb_user['promo_push_code']
-        self.assertTrue(wb_code.startswith('LAST_'))
+        self.assertTrue(wb_code.startswith('WIN_'))
         wb_cbs = [b.callback_data or '' for row in wb_msg.reply_markup.inline_keyboard for b in row]
         tracked_wb_entry = next(c for c in wb_cbs if f':claim_pay:1:{wb_code}' in c)
         self.assertTrue(any(f':claim_pay:5:{wb_code}' in c for c in wb_cbs))
@@ -587,13 +1364,13 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertEqual(wb_touch['campaign'], 'winback')
         self.assertIsNotNone(wb_touch['sent_at'])
 
-        # Clicking the winback 1-tap button immediately opens 40%-discounted checkout (144 RUB / 75 Stars)
+        # Clicking the winback 1-tap button immediately opens 30%-discounted checkout (133 RUB / 69 Stars)
         await self.click(707, tracked_wb_entry)
         wb_order = await self.db.read(
             "SELECT amount_rub, amount_stars, promo_code FROM orders WHERE user_id=707 ORDER BY rowid DESC LIMIT 1"
         )
         self.assertEqual((wb_order['amount_rub'], wb_order['amount_stars'], wb_order['promo_code']),
-                         (144, 75, wb_code))
+                         (133, 69, wb_code))
 
         # 8) Deactivated tariff on claim_tariff reports unavailable without raising double callback answer
         await self.db.execute("UPDATE tariffs SET active=0 WHERE id=1")
@@ -614,16 +1391,13 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             VALUES('feedback','photo','Old &amp; Club · @LuxuryHub',?)""", (in_seconds(-1),))
         old_push_settings = await push_settings(self.db)
         await self.feed(message=self.message(202, text='/start'))
-        self.assertEqual(self.session.for_method('sendMessage')[-2].reply_markup.keyboard[2][0].text,
-                         f'{MENU_STATS_PREFIX} Old & Club')
+        self.assertIn('Old &amp; Club', self.session.for_method('sendMessage')[-1].text)
 
         await self.click(99, 'adm:setting:project_name')
         await self.feed(message=self.message(99, text='New <Club>'))
         self.assertEqual(await self.db.project_name(), 'New <Club>')
-        await self.feed(message=self.message(202, text=f'{MENU_STATS_PREFIX} Old & Club'))
-        keyboard, stats = self.session.for_method('sendMessage')[-2:]
-        self.assertEqual(keyboard.reply_markup.keyboard[2][0].text, f'{MENU_STATS_PREFIX} New <Club>')
-        self.assertIn('New &lt;Club&gt;', stats.text)
+        await self.feed(message=self.message(202, text=MENU_HELP))
+        self.assertIn('New &lt;Club&gt;', self.session.for_method('sendMessage')[-1].text)
 
         count = len(self.session.for_method('sendMessage'))
         await self.feed(message=self.message(202, text=MENU_PROFILE))
@@ -638,6 +1412,8 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertEqual(await send_promo_push_to_user(self.bot, self.db, user, old_push_settings), 'sent')
         self.assertIn('New &lt;Club&gt;', self.session.for_method('sendMessage')[-1].text)
         review = await self.db.read("SELECT * FROM reviews WHERE media_id='feedback'")
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=202 AND campaign='promo'",
+                              (in_seconds(-121 * 60),))
         self.assertEqual(await send_review_push_to_user(
             self.bot, self.db, self.shop, user, old_push_settings, review=review,
         ), 'sent')
@@ -646,8 +1422,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         await self.click(99, 'adm:setting:project_name')
         await self.feed(message=self.message(99, text='Final Club'))
         await self.click(202, 'catalog')
-        keyboard, catalog = self.session.for_method('sendMessage')[-2:]
-        self.assertEqual(keyboard.reply_markup.keyboard[2][0].text, f'{MENU_STATS_PREFIX} Final Club')
+        catalog = self.session.for_method('sendMessage')[-1]
         self.assertIn('<a href="https://t.me/LuxuryHub">Final Club</a>', catalog.text)
 
     async def test_dispatcher_stars_and_access_lifecycle(self):
@@ -671,10 +1446,10 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             photo = self.session.for_method('sendPhoto')[-1]
             start = photo.reply_markup.inline_keyboard[0][0].url.split('start=')[1]
             self.assertRegex(start, r'^g_[a-f0-9]{32}$')
-            self.assertEqual(photo.reply_markup.inline_keyboard[0][0].text, '🔞 Открыть каталог фуллов')
+            self.assertEqual(photo.reply_markup.inline_keyboard[0][0].text, '🔞 Открыть фулл →')
             self.assertEqual(photo.reply_markup.inline_keyboard[0][0].style, 'success')
-            self.assertIn('собраны все фуллы', photo.caption)
-            self.assertIn('Приветствую, Tester!', photo.caption)
+            self.assertIn('оригинал со звуком уже в резерве', photo.caption)
+            self.assertIn('Tester', photo.caption)
             self.assertNotIn('Доступные тарифы', photo.caption)
             self.assertEqual(self.session.for_method('approveChatJoinRequest'), [])
             await self.join(202, -100900)
@@ -703,29 +1478,19 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             self.assertIsNone(await self.db.read('SELECT * FROM users WHERE user_id=202'))
             await self.feed(message=self.message(202, text=f'/start {start}'))
             self.assertIsNotNone(await self.db.read('SELECT * FROM users WHERE user_id=202'))
-            sent_after_start = self.session.for_method('sendMessage')
-            welcome_reply = sent_after_start[-2]
-            self.assertEqual(welcome_reply.reply_markup.keyboard[0][0].text, '🔞 Каталог фуллов')
-            auto_catalog_btns = [row[0] for row in sent_after_start[-1].reply_markup.inline_keyboard]
-            self.assertIn('tariff:1', [b.callback_data for b in auto_catalog_btns])
-            self.assertFalse(any('₽' in b.text for b in auto_catalog_btns))
-            await self.feed(message=self.message(202, text='🔞 Каталог фуллов'))
+            opened_catalog = self.session.for_method('sendMessage')[-1].reply_markup
+            self.assertIn('tariff:1', [button.callback_data for row in opened_catalog.inline_keyboard for button in row])
+            await self.feed(message=self.message(202, text=MENU_CATALOG))
             catalog = self.session.for_method('sendMessage')[-1].reply_markup
             buttons = [row[0] for row in catalog.inline_keyboard]
             self.assertIn('tariff:1', [b.callback_data for b in buttons])
-            self.assertEqual([button.style for button in buttons], [None, None, None, None, 'primary', None, None])
-            frozen_msk = datetime(2026, 11, 11, 15, 0, tzinfo=timezone(timedelta(hours=3)))
-            def _parse_buyers(card_text: str) -> int:
-                m = re.search(r'Уже приобрели: <b>([\d\s\u00a0]+)</b>', card_text)
-                self.assertIsNotNone(m, card_text)
-                return int(m.group(1).replace('\u00a0', '').replace(' ', ''))
-
-            with patch('aurora_bot.live_stats._now_msk', return_value=frozen_msk):
-                await self.click(202, 'tariff:1')
+            self.assertEqual([button.style for button in buttons if button.callback_data.startswith('tariff:')],
+                             ['primary', None, None, None, None])
+            self.assertNotIn('home', [button.callback_data for button in buttons])
+            await self.click(202, 'tariff:1')
             old_card = self.session.for_method('sendMessage')[-1].text
-            self.assertIn('<b>30 дн.</b>', old_card)
-            buyers_1_before = _parse_buyers(old_card)
-            self.assertGreater(buyers_1_before, 0)
+            self.assertIn('<b>на 30 дн.</b>', old_card)
+            self.assertNotIn('Покупатели', old_card)
             await self.click(202, 'pay_options:1')
             await self.click(202, 'pay_options:1')
             self.assertEqual(len(self.session.for_method('sendInvoice')), 0)
@@ -762,9 +1527,8 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             await maintain_access(self.bot, self.db, self.access)
             self.assertEqual(len(await self.shop.purchases(202)), 1)
             self.assertEqual(await self.shop.tariff_buyers_count(1), 1)
-            with patch('aurora_bot.live_stats._now_msk', return_value=frozen_msk):
-                await self.click(202, 'tariff:1')
-            self.assertEqual(_parse_buyers(self.session.for_method('sendMessage')[-1].text), buyers_1_before + 1)
+            await self.click(202, 'tariff:1')
+            self.assertNotIn('Покупатели', self.session.for_method('sendMessage')[-1].text)
             self.assertEqual(await funnel_summary(self.db, 7, -100900), {
                 'requested': 3, 'delivered': 2, 'engaged': 1, 'bought': 1, 'engaged_bought': 1,
             })
@@ -782,9 +1546,8 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             await maintain_access(self.bot, self.db, self.access)
             self.assertEqual((await self.shop.order(invoice.payload))['status'], 'refunded')
             self.assertEqual(await self.shop.tariff_buyers_count(1), 0)
-            with patch('aurora_bot.live_stats._now_msk', return_value=frozen_msk):
-                await self.click(202, 'tariff:1')
-            self.assertEqual(_parse_buyers(self.session.for_method('sendMessage')[-1].text), buyers_1_before)
+            await self.click(202, 'tariff:1')
+            self.assertNotIn('Покупатели', self.session.for_method('sendMessage')[-1].text)
             self.assertEqual(len(self.session.for_method('banChatMember')), 4)
             self.assertEqual((await funnel_summary(self.db, 7, -100900))['bought'], 0)
 
@@ -840,15 +1603,13 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             self.assertIn('сначала скройте товар', self.session.for_method('sendMessage')[-1].text)
 
             await self.feed(message=self.message(212, text='/start'))
-            with patch('aurora_bot.live_stats._now_msk', return_value=frozen_msk):
-                await self.click(212, f'tariff:{tid}')
+            await self.click(212, f'tariff:{tid}')
             card = self.session.for_method('sendPhoto')[-1]
             self.assertEqual(card.photo, 'product-photo')
             self.assertIn('Access by Telegram invitation', card.caption)
-            self.assertIn('<b>НАВСЕГДА</b>', card.caption)
-            self.assertIn('<b>250 Stars</b>', card.caption)
-            link_buyers_before = _parse_buyers(card.caption)
-            self.assertGreater(link_buyers_before, 0)
+            self.assertIn('<b>навсегда</b>', card.caption)
+            self.assertIn('250 ⭐', card.caption)
+            self.assertNotIn('Покупатели', card.caption)
             self.assertEqual(card.reply_markup.inline_keyboard[0][0].style, 'success')
             self.assertNotIn(invite, card.caption)
 
@@ -856,7 +1617,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             preview = self.session.for_method('sendPhoto')[-1]
             self.assertEqual(preview.photo, 'inside-photo')
             self.assertIn('<blockquote>Inside &lt;the channel&gt;</blockquote>', preview.caption)
-            self.assertIn('<b>250 Stars</b>', preview.caption)
+            self.assertIn('250 ⭐', preview.caption)
             self.assertNotIn(invite, preview.caption)
 
             await self.click(212, f'pay_options:{tid}')
@@ -876,9 +1637,8 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
             self.assertEqual(delivery.chat_id, 212)
             self.assertEqual(delivery.reply_markup.inline_keyboard[0][0].url, invite)
             self.assertEqual(len(self.session.for_method('createChatInviteLink')), 4)
-            with patch('aurora_bot.live_stats._now_msk', return_value=frozen_msk):
-                await self.click(212, f'tariff:{tid}')
-            self.assertEqual(_parse_buyers(self.session.for_method('sendPhoto')[-1].caption), link_buyers_before + 1)
+            await self.click(212, f'tariff:{tid}')
+            self.assertNotIn('Покупатели', self.session.for_method('sendPhoto')[-1].caption)
             purchase = (await self.shop.purchases(212))[0]
             replacement = 'https://t.me/+NewPrivateInvite'
             await self.click(99, f"adm:fixlinks:{purchase['id']}")

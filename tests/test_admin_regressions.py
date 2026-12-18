@@ -10,16 +10,18 @@ from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods import SendMediaGroup, SendPhoto
 from aiogram.types import Update
 
 from aurora_bot import handlers_admin as admin
 from aurora_bot import handlers_user as public
 from aurora_bot.access import AccessManager
 from aurora_bot.config import Config
-from aurora_bot.db import Database, now
+from aurora_bot.db import Database, now, in_seconds
 from aurora_bot.payments import CryptoPay, GatewayError, Payments
 from aurora_bot.service import Shop
 
@@ -72,6 +74,34 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(await self.state.get_state())
                 self.assertIn('текстом', message.answer.call_args.args[0])
 
+    async def test_upgrade_settings_accept_fixed_amount_and_disable_offers(self):
+        with patch.object(admin, 'screen', new_callable=AsyncMock) as screen:
+            await admin.settings_start(self.call('adm:setting:upgrade_fixed_rub'), self.state, self.db)
+            self.assertIn('Введите 0', screen.await_args.args[1])
+            await admin.settings_save(self.message('-100'), self.state, self.db)
+            self.assertEqual((await self.db.setting('upgrade_fixed_rub'))['value'], '0')
+            saved = self.message('275')
+            await admin.settings_save(saved, self.state, self.db)
+            self.assertEqual((await self.db.setting('upgrade_fixed_rub'))['value'], '275')
+            self.assertIsNone(await self.state.get_state())
+            self.assertIn('ниже обычной цены', saved.answer.await_args.args[0])
+
+            await admin.settings(self.call('adm:upgrade:0'), self.db)
+            self.assertEqual((await self.db.setting('upgrade_enabled'))['value'], '0')
+            self.assertIn('275 ₽', screen.await_args.args[1])
+            buttons = [button.callback_data for row in screen.await_args.kwargs['reply_markup'].inline_keyboard
+                       for button in row]
+            self.assertIn('adm:upgrade:1', buttons)
+
+            await admin.settings_start(self.call('adm:setting:upgrade_credit_pct'), self.state, self.db)
+            await admin.settings_save(self.message('120'), self.state, self.db)
+            self.assertEqual((await self.db.setting('upgrade_credit_pct'))['value'], '100')
+            await admin.settings_save(self.message('60'), self.state, self.db)
+            self.assertEqual((await self.db.setting('upgrade_credit_pct'))['value'], '60')
+            await admin.settings_start(self.call('adm:setting:upgrade_credit_pct'), self.state, self.db)
+            await admin.settings_save(self.message('-'), self.state, self.db)
+            self.assertEqual((await self.db.setting('upgrade_credit_pct'))['value'], '100')
+
     async def test_dispatcher_enforces_admin_and_private_chat_guards(self):
         order, purchase = await self.paid()
         original_title = (await self.shop.get_tariff(1))['title']
@@ -113,7 +143,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await feed(message=message(uid, chat_id, '/admin'))
                     for data in ('adm:home', 'adm:tset:1:0', 'adm:tf:1:title', 'adm:grant:new',
                                  'adm:give:101', 'adm:payments', 'adm:crypto:token:0',
-                                 'adm:crypto:enable:1', f"adm:refundok:{order['id']}",
+                                 'adm:crypto:enable:1', 'adm:media:export', f"adm:refundok:{order['id']}",
                                  f"adm:revokeok:{purchase['id']}"):
                         await click(uid, chat_id, data)
                         self.assertIsNone(await context.get_state())
@@ -137,6 +167,12 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.shop.get_tariff(1))['title'], 'Updated product')
             self.assertIsNone(await context.get_state())
             self.assertFalse(any(call.__api_method__ == 'refundStarPayment' for call in session.calls))
+
+            await click(99, 99, 'adm:media')
+            self.assertIn('adm:media:export', [
+                button.callback_data for row in session.calls[-1].reply_markup.inline_keyboard for button in row])
+            await click(99, 99, 'adm:media:export')
+            self.assertIn('пока нет загруженных медиа', session.calls[-1].text)
 
             await click(99, 99, 'adm:payments')
             panel = session.calls[-1]
@@ -175,6 +211,71 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
                     parent.sub_routers.insert(index, router)
             await dispatcher.fsm.close()
             await bot.session.close()
+
+    async def test_media_export_reads_current_images_and_keeps_captions(self):
+        await self.db.set_setting('catalog', 'Текст каталога', 'old-banner', 'photo')
+        await self.db.set_setting('catalog', media_id='catalog-banner', media_type='photo')
+        await self.db.set_setting('promo_push_text', 'Текст акции', 'promo-banner', 'photo')
+        await self.db.execute("""UPDATE tariffs SET title='Товар & бонус', description='Описание товара',
+            preview_description='Отдельное превью', media_id='cover', media_type='photo',
+            preview_media_id='preview', preview_media_type='video', active=0 WHERE id=1""")
+        long_caption = '💜' * 1100
+        for i in range(8):
+            await self.db.execute('''INSERT INTO reviews(media_id, media_type, caption, active, created_at)
+                VALUES(?,?,?,0,?)''', (f'review-{i}', 'photo', long_caption if i == 0 else '<b>Отзыв</b>', now()))
+        await self.db.execute('''INSERT INTO reviews(media_id, media_type, caption, created_at)
+            VALUES('animated-review', 'animation', 'GIF с подписью', ?)''', (now(),))
+
+        async def send_album(chat_id, *, media, protect_content):
+            self.assertEqual(chat_id, 99)
+            self.assertFalse(protect_content)
+            return [NS(message_id=i) for i in range(1, len(media) + 1)]
+
+        call = self.call('adm:media:export')
+        call.bot = NS(send_media_group=AsyncMock(side_effect=send_album), send_message=AsyncMock(),
+                      send_animation=AsyncMock(), send_photo=AsyncMock(), send_video=AsyncMock())
+        await admin.media_export(call, self.db)
+
+        albums = [request.kwargs['media'] for request in call.bot.send_media_group.await_args_list]
+        self.assertEqual([len(album) for album in albums], [10, 2])
+        exported = {media.media: media for album in albums for media in album}
+        self.assertNotIn('old-banner', exported)
+        self.assertIn('Текст каталога', exported['catalog-banner'].caption)
+        self.assertIn('Текст акции', exported['promo-banner'].caption)
+        self.assertIn('Товар &amp; бонус', exported['cover'].caption)
+        self.assertIn('Описание товара', exported['cover'].caption)
+        self.assertIn('Что внутри?', exported['preview'].caption)
+        self.assertIn('Отдельное превью', exported['preview'].caption)
+        self.assertEqual(exported['preview'].type, 'video')
+        self.assertIn('<b>Отзыв</b>', exported['review-7'].caption)
+        self.assertIn('Полная подпись', exported['review-0'].caption)
+        reply, summary = call.bot.send_message.await_args_list
+        self.assertIn(long_caption, reply.args[1])
+        self.assertEqual(reply.kwargs['reply_parameters'].message_id, 5)
+        self.assertIn('13 из 13', summary.args[1])
+        self.assertEqual(call.bot.send_animation.await_args.args, (99, 'animated-review'))
+        self.assertIn('GIF с подписью', call.bot.send_animation.await_args.kwargs['caption'])
+
+    async def test_media_export_resends_valid_files_when_album_is_rejected(self):
+        await self.db.set_setting('welcome', 'Приветствие', 'valid-photo', 'photo')
+        await self.db.set_setting('catalog', 'Каталог', 'expired-photo', 'photo')
+
+        async def send_photo(chat_id, photo, **kwargs):
+            if photo == 'expired-photo':
+                raise TelegramBadRequest(SendPhoto(chat_id=chat_id, photo=photo), 'wrong file identifier')
+            return NS(message_id=1)
+
+        call = self.call('adm:media:export')
+        call.bot = NS(send_media_group=AsyncMock(side_effect=TelegramBadRequest(
+            SendMediaGroup(chat_id=99, media=[]), 'wrong file identifier')),
+            send_photo=AsyncMock(side_effect=send_photo), send_video=AsyncMock(),
+            send_animation=AsyncMock(), send_message=AsyncMock())
+        await admin.media_export(call, self.db)
+
+        self.assertIn((99, 'valid-photo'), [request.args for request in call.bot.send_photo.await_args_list])
+        summary = call.bot.send_message.await_args.args[1]
+        self.assertIn('1 из 2', summary)
+        self.assertIn('Не удалось отправить:\n1. Баннер · Каталог', summary)
 
     async def test_failed_crypto_check_preserves_active_credentials(self):
         config = Config('123:offline', frozenset({99}), cryptopay_token='configured-token',
@@ -293,6 +394,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(admin, 'order_details', new_callable=AsyncMock) as details:
             await admin.approve_manual(self.call(f"adm:approve:{order['id']}"), self.shop, self.db)
             self.assertEqual(details.call_args.args[2]['status'], 'paid')
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), order['id']))
         second = await self.shop.create_order(101, 1, 'manual')
         await self.shop.manual_review(second['id'], 101)
         with patch.object(admin, 'order_details', new_callable=AsyncMock) as details:
@@ -305,18 +407,67 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         message.answer.return_value = NS(message_id=333)
         bot = NS(copy_message=AsyncMock(return_value=NS(message_id=222)))
         await self.state.set_state(admin.AdminState.broadcast)
+        await self.state.update_data(broadcast_segment='all')
         await admin.broadcast_preview(message, self.state, self.db, bot)
         self.assertEqual((await self.state.get_data())['broadcast_msg_id'], 222)
         call = self.call('adm:sendbroadcast')
         call.message.message_id = 333
-        progress = NS(edit_text=AsyncMock())
+        progress = NS(message_id=999, edit_text=AsyncMock())
         call.message.answer.return_value = progress
         bot.copy_message.reset_mock()
         with patch.object(admin.asyncio, 'sleep', new_callable=AsyncMock):
             await admin.broadcast_send(call, self.state, self.db, bot)
             await asyncio.gather(*(t for t, _ in list(admin._ACTIVE_BROADCASTS.values())))
-        bot.copy_message.assert_awaited_once_with(101, 99, 222)
+        bot.copy_message.assert_awaited_once_with(101, 99, 222, protect_content=True)
         self.assertIsNone(await self.state.get_state())
+
+    async def test_broadcast_does_not_send_when_the_draft_has_no_segment(self):
+        call = self.call('adm:sendbroadcast')
+        call.message.message_id = 333
+        bot = NS(copy_message=AsyncMock())
+        await self.state.set_state(admin.AdminState.broadcast_confirm)
+        await self.state.update_data(broadcast_confirmation_id=333)
+
+        await admin.broadcast_send(call, self.state, self.db, bot)
+
+        self.assertTrue(call.answer.await_args.kwargs['show_alert'])
+        self.assertIsNone(await self.state.get_state())
+        call.message.answer.assert_not_awaited()
+        bot.copy_message.assert_not_awaited()
+
+    async def test_second_admin_cannot_start_a_broadcast_while_first_is_starting(self):
+        first = self.call('adm:sendbroadcast')
+        second = self.call('adm:ppush:blastgo')
+        second.from_user.id = 100
+        started = asyncio.Event()
+        continue_starting = asyncio.Event()
+
+        async def show_progress(*args, **kwargs):
+            started.set()
+            await continue_starting.wait()
+            return NS(message_id=999, edit_text=AsyncMock())
+
+        first.message.answer.side_effect = show_progress
+        state = NS(get_data=AsyncMock(return_value={
+            'broadcast_confirmation_id': first.message.message_id,
+            'broadcast_segment': 'all',
+            'broadcast_chat_id': 99,
+            'broadcast_msg_id': 222,
+        }), clear=AsyncMock())
+        bot = NS(copy_message=AsyncMock())
+        worker = AsyncMock()
+        with patch.object(admin, '_run_broadcast', worker), patch.object(admin, '_ACTIVE_BROADCASTS', {}):
+            starting = asyncio.create_task(admin.broadcast_send(first, state, self.db, bot))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await admin.promo_push_blast_go(second, self.db, bot)
+                self.assertTrue(second.answer.await_args.kwargs['show_alert'])
+                second.message.answer.assert_not_awaited()
+            finally:
+                continue_starting.set()
+                await starting
+                await asyncio.gather(*(task for task, _ in admin._ACTIVE_BROADCASTS.values()))
+        worker.assert_awaited_once()
 
     async def test_invalid_section_html_is_rejected_before_saving(self):
         await self.db.set_setting('info', '<b>Original</b>')
@@ -386,7 +537,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
             await admin.broadcast_preview(msg, self.state, self.db, bcast_bot)
             confirm = self.call('adm:sendbroadcast')
             confirm.message.message_id = 888
-            confirm.message.answer.return_value = NS(edit_text=AsyncMock())
+            confirm.message.answer.return_value = NS(message_id=999, edit_text=AsyncMock())
             with patch.object(admin.asyncio, 'sleep', new_callable=AsyncMock):
                 await admin.broadcast_send(confirm, self.state, self.db, bcast_bot)
                 await asyncio.gather(*(t for t, _ in list(admin._ACTIVE_BROADCASTS.values())))
@@ -429,7 +580,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         first_sent = asyncio.Event()
         release_sleep = asyncio.Event()
 
-        async def slow_copy(*args):
+        async def slow_copy(*args, **kwargs):
             first_sent.set()
             return True
 
@@ -439,7 +590,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         bcast_bot.copy_message.side_effect = slow_copy
         confirm = self.call('adm:sendbroadcast')
         confirm.message.message_id = 901
-        progress = NS(edit_text=AsyncMock())
+        progress = NS(message_id=999, edit_text=AsyncMock())
         confirm.message.answer.return_value = progress
 
         with patch.object(admin.asyncio, 'sleep', side_effect=gated_sleep):
@@ -447,7 +598,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(99, admin._ACTIVE_BROADCASTS)
             await asyncio.wait_for(first_sent.wait(), timeout=2)
             stop_call = self.call('adm:bcast:stop')
-            await admin.broadcast_stop(stop_call)
+            await admin.broadcast_stop(stop_call, self.db)
             release_sleep.set()
             await asyncio.gather(*(t for t, _ in list(admin._ACTIVE_BROADCASTS.values())))
 
@@ -661,7 +812,7 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
             await admin.tariff_media_save(bad_msg, self.state, self.db, self.shop)
             self.assertNotIn('удалить', bad_msg.answer.await_args.args[0])
 
-        await self.db.execute('UPDATE tariffs SET description=? WHERE id=?', ('D' * 750, tid))
+        await self.db.execute('UPDATE tariffs SET description=? WHERE id=?', ('D' * 900, tid))
         with patch.object(admin, 'screen', new_callable=AsyncMock) as screen:
             await admin.tariff_details(self.call(f'adm:t:{tid}'), self.shop)
         self.assertIn('Превышен лимит подписи с медиа', screen.await_args.args[1])
@@ -678,18 +829,152 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
             await admin.review_push_home(self.call('adm:rpush'), self.db)
         self.assertIn('Показ отзывов скрыт в настройках — авто-пуши сейчас на паузе', screen.await_args.args[1])
 
-    async def test_admin_tariff_rate_warning_for_stars_mismatch(self):
-        await self.db.execute("UPDATE tariffs SET rub=240, stars=350 WHERE id=1")
+    async def test_admin_saves_stars_and_ruble_prices_independently(self):
+        await self.db.execute('UPDATE tariffs SET rub=240, stars=125 WHERE id=1')
         with patch.object(admin, 'screen', new_callable=AsyncMock) as screen:
-            await admin.tariff_details(self.call('adm:t:1'), self.shop)
-        warn_text = screen.await_args.args[1]
-        self.assertIn('Перекос цены в Stars', warn_text)
-        self.assertIn('125 ⭐', warn_text)
+            await admin.edit_field_start(self.call('adm:tf:1:stars'), self.state, self.shop)
+            self.assertNotIn('курсу', screen.await_args.args[1])
+            await admin.edit_field_save(self.message('370'), self.state, self.db, NS(), self.shop)
+            tariff = await self.shop.get_tariff(1)
+            self.assertEqual((tariff['stars'], tariff['rub']), (370, 240))
+            self.assertNotIn('Перекос цены', screen.await_args.args[1])
+            await admin.edit_field_start(self.call('adm:tf:1:rub'), self.state, self.shop)
+            await admin.edit_field_save(self.message('900'), self.state, self.db, NS(), self.shop)
+            self.assertIn('370 ⭐', screen.await_args.args[1])
+            self.assertIn('900 ₽', screen.await_args.args[1])
 
-        await self.db.execute("UPDATE tariffs SET rub=240, stars=125 WHERE id=1")
+        stars_order = await self.shop.create_order(101, 1, 'stars')
+        rub_order = await self.shop.create_order(101, 1, 'cryptopay')
+        self.assertEqual((stars_order['amount_stars'], rub_order['amount_rub']), (370, 900))
+
+    async def test_greetings_panel_hides_product_channels_and_paginates_cleanly(self):
+        _, purchase = await self.paid()
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111, -100112\n-100113' WHERE id=1")
+        await self.db.execute(
+            'INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)',
+            (purchase['id'], 101, -100114),
+        )
+        await self.db.execute(
+            "INSERT INTO product_channel_links(chat_id,url) VALUES(-100115,'https://t.me/+p115')",
+        )
+        await self.db.execute(
+            """INSERT INTO orders(id,user_id,title,amount_rub,amount_stars,duration_days,channels,provider,status,created_at,expires_at)
+               VALUES('ord-116',101,'Paid Ch',100,50,30,'[-100116]','stars','paid',?,?)""",
+            (now(), in_seconds(3600)),
+        )
+        await self.db.register(501, 'partner_501', 'Partner')
+        await self.db.execute(
+            "INSERT INTO partners(user_id,project_name,share_pct,created_at) VALUES(501,'Partner Project',50,?)",
+            (now(),),
+        )
+
+        paid_rows = [
+            (-100111, 'A Paid Tariff 1', 1, 1, 0, None),
+            (-100112, 'B Paid Tariff 2', 1, 1, 0, None),
+            (-100113, 'C Paid Tariff 3', 1, 1, 0, None),
+            (-100114, 'D Paid Grant', 1, 1, 0, None),
+            (-100115, 'E Paid Link', 1, 1, 0, None),
+            (-100116, 'F Paid Order', 1, 1, 0, None),
+            (-100199, 'G Partner Channel', 1, 1, 0, 501),
+        ]
+        funnel_rows = [
+            (-100200 - idx, f'F{idx:02d} Funnel Channel', 1, 1, idx % 2, None)
+            for idx in range(10)
+        ]
+        for chat_id, title, is_admin, can_invite, enabled, partner_id in paid_rows + funnel_rows:
+            await self.db.execute(
+                """INSERT INTO welcome_channels(chat_id,title,is_admin,can_invite,enabled,partner_id)
+                   VALUES(?,?,?,?,?,?)""",
+                (chat_id, title, is_admin, can_invite, enabled, partner_id),
+            )
+
         with patch.object(admin, 'screen', new_callable=AsyncMock) as screen:
-            await admin.tariff_details(self.call('adm:t:1'), self.shop)
-        self.assertNotIn('Перекос цены в Stars', screen.await_args.args[1])
+            await admin.greetings_menu(self.call('adm:greetings'), self.db, self.state)
+            page0_text = screen.await_args.args[1]
+            page0_buttons = [b for row in screen.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
+            page0_callbacks = [b.callback_data for b in page0_buttons]
+
+            await admin.greetings_menu(self.call('adm:greetings:1'), self.db, self.state)
+            page1_buttons = [b for row in screen.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
+            page1_callbacks = [b.callback_data for b in page1_buttons]
+
+        self.assertNotIn('Платные каналы отмечены', page0_text)
+        self.assertFalse(any('🔒' in b.text for b in page0_buttons + page1_buttons))
+
+        page0_channels = [c for c in page0_callbacks if c.startswith('adm:greet:')]
+        page1_channels = [c for c in page1_callbacks if c.startswith('adm:greet:')]
+        self.assertEqual(len(page0_channels), 8)
+        self.assertEqual(len(page1_channels), 2)
+        self.assertEqual(set(page0_channels + page1_channels), {f'adm:greet:{-100200 - idx}' for idx in range(10)})
+        for hidden_id in (-100111, -100112, -100113, -100114, -100115, -100116, -100199):
+            self.assertNotIn(f'adm:greet:{hidden_id}', page0_callbacks)
+            self.assertNotIn(f'adm:greet:{hidden_id}', page1_callbacks)
+
+        self.assertIn('adm:greetings:1', page0_callbacks)
+        self.assertNotIn('adm:greetings:0', page0_callbacks)
+        self.assertIn('adm:greetings:0', page1_callbacks)
+        self.assertNotIn('adm:greetings:2', page1_callbacks)
+
+        # Hidden product channels must still automatically greet non-paying join applicants.
+        from datetime import datetime, timezone
+        from aurora_bot.greetings import greet_request
+
+        await self.db.set_setting('greeting_enabled', '1')
+        bot = NS(
+            id=123,
+            me=AsyncMock(return_value=NS(username='test_bot')),
+            send_message=AsyncMock(),
+            send_photo=AsyncMock(),
+            send_video=AsyncMock(),
+        )
+        req = NS(
+            chat=NS(id=-100111, type='channel', title='A Paid Tariff 1'),
+            from_user=NS(id=302, is_bot=False, full_name='Bob'),
+            user_chat_id=302,
+            date=datetime.now(timezone.utc),
+            invite_link=None,
+            decline=AsyncMock(),
+            approve=AsyncMock(),
+        )
+        outcome = await self.access.on_join_request(
+            req,
+            greet=lambda: greet_request(bot, self.db, req, paid_channel=True, update_id=9001),
+        )
+        self.assertEqual(outcome, 'denied')
+        bot.send_message.assert_awaited_once()
+        self.assertIn('выдаётся после оплаты', bot.send_message.await_args.args[1])
+        req.decline.assert_awaited_once()
+
+    async def test_purchase_alerts_setting_toggle_and_immediate_manual_approval_notice(self):
+        with patch.object(admin, 'screen', new_callable=AsyncMock) as scr:
+            await admin.settings(self.call('adm:settings'), self.db)
+            self.assertIn('Уведомления о покупках · <b>включены</b>', scr.await_args.args[1])
+            rm = scr.await_args.kwargs['rich_markup']
+            self.assertLessEqual(len(rm.inline_keyboard), 10)
+            cbs = [b.callback_data for row in rm.inline_keyboard for b in row]
+            self.assertIn('adm:purchase_alerts:0', cbs)
+
+            await admin.settings(self.call('adm:purchase_alerts:0'), self.db)
+            self.assertEqual((await self.db.setting('purchase_alerts_enabled'))['value'], '0')
+            self.assertIn('Уведомления о покупках · <b>выключены</b>', scr.await_args.args[1])
+
+            await admin.settings(self.call('adm:purchase_alerts:1'), self.db)
+            self.assertEqual((await self.db.setting('purchase_alerts_enabled'))['value'], '1')
+            self.assertIn('Уведомления о покупках · <b>включены</b>', scr.await_args.args[1])
+
+        cfg = Config('123:mock', frozenset({99}))
+        manual_order = await self.shop.create_order(101, 1, 'manual')
+        await self.shop.manual_review(manual_order['id'], 101)
+        bot = NS(send_message=AsyncMock())
+        with patch.object(admin, 'order_details', new_callable=AsyncMock):
+            await admin.approve_manual(
+                self.call(f"adm:approve:{manual_order['id']}"),
+                self.shop, self.db, bot=bot, config=cfg,
+            )
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.args[0], 99)
+        self.assertIn('НОВАЯ ПОКУПКА', bot.send_message.await_args.args[1])
+        self.assertIn('Ручной перевод', bot.send_message.await_args.args[1])
 
 
 if __name__ == '__main__':

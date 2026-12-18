@@ -15,11 +15,10 @@ from aurora_bot.alerts import (
     dispatch_abandoned_cart_reminders,
     dispatch_tariff_view_reminders,
     dispatch_trial_upsell_touchpoints,
-    dispatch_whale_alerts,
     send_expiry_upsell_if_needed,
 )
 from aurora_bot.config import Config
-from aurora_bot.db import Database, SEED_TARIFFS, in_seconds
+from aurora_bot.db import Database, SEED_TARIFFS, in_seconds, now
 from aurora_bot.handlers_admin import (
     _render_section_card,
     admin_stars_receipt,
@@ -27,15 +26,13 @@ from aurora_bot.handlers_admin import (
 )
 from aurora_bot.handlers_user import (
     _render_tariff_view,
-    check_payment,
-    my_accesses,
-    successful_stars,
+    access_card, my_accesses,
     welcome,
 )
-from aurora_bot.live_stats import get_live_recent_purchases, get_live_tariff_buyers
+from aurora_bot.live_stats import get_live_recent_purchases
 from aurora_bot.payments import CryptoPay, GatewayError, Payments
 from aurora_bot.service import Shop
-from aurora_bot.ui import _utf16_len, product_text, validate_section_html
+from aurora_bot.ui import _utf16_len, esc, product_text, validate_section_html
 from aurora_bot.workers import reconcile_external, recover_crypto_invoices
 
 
@@ -70,13 +67,13 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         for idx, (title, desc, rub, stars, days, prev) in enumerate(SEED_TARIFFS, 1):
             row = {'id': idx, 'title': title, 'description': desc, 'preview_description': prev,
                    'rub': rub, 'stars': stars, 'duration_days': days}
-            for b in (1200, None):
-                rendered = product_text(row, max(stars - 75, 1), buyers=b, promo='LUXURYNEW', rub=max(rub - 150, 1))
+            for details in (False, True):
+                rendered = product_text(row, max(stars - 75, 1), details=details, promo='LUXURYNEW', rub=max(rub - 150, 1))
                 validate_section_html(rendered)
                 self.assertLessEqual(len(rendered.encode('utf-16-le')) // 2, 950)
                 if idx in (5, 6):
                     up_rendered = product_text(
-                        row, max(stars - 75, 1), buyers=b, promo='LUXURYNEW', rub=max(rub - 150, 1),
+                        row, max(stars - 75, 1), details=details, promo='LUXURYNEW', rub=max(rub - 150, 1),
                         upgrade={'rub': max(rub - 240, 1), 'stars': max(stars - 125, 1), 'credit_rub': 240, 'saved_rub': 240},
                     )
                     validate_section_html(up_rendered)
@@ -89,25 +86,25 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         await self.shop.activate_promo(101, 'MEGA500')
 
         call = NS(
-            data='tariff:3',
+            data='tariff:5',
             from_user=NS(id=101, username='alice', full_name='Alice'),
             answer=AsyncMock(),
             message=NS(),
         )
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
-            await _render_tariff_view(call, self.shop, 3, is_preview=False)
+            await _render_tariff_view(call, self.shop, 5, is_preview=False)
             rows = sender.await_args.kwargs['markup'].inline_keyboard
-            self.assertEqual(rows[0][0].callback_data, 'pay_options:3')
+            self.assertEqual(rows[0][0].callback_data, 'pay_options:5')
             self.assertIn('MEGA500', sender.await_args.args[1]['value'])
 
         # With smaller promo (e.g. 150 -> 840 RUB > 800 RUB upgrade), upgrade uses base tariff 990 RUB crossed out
         await self.db.execute("INSERT INTO promos(code, discount, max_uses, enabled) VALUES('SMALL150', 150, 10, 1)")
         await self.shop.activate_promo(101, 'SMALL150')
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
-            await _render_tariff_view(call, self.shop, 3, is_preview=False)
+            await _render_tariff_view(call, self.shop, 5, is_preview=False)
             rows = sender.await_args.kwargs['markup'].inline_keyboard
-            self.assertEqual(rows[0][0].callback_data, 'up_pay_options:3')
-            self.assertIn('<s>499 Stars (~990 ₽)</s>', sender.await_args.args[1]['value'])
+            self.assertEqual(rows[0][0].callback_data, 'up_pay_options:5')
+            self.assertIn('<s>990 ₽ или 499 ⭐</s>', sender.await_args.args[1]['value'])
 
     async def test_bug4_revoked_credit_excluded(self):
         o1 = await self.shop.create_order(101, 1, 'stars')
@@ -190,7 +187,22 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         )
         bot.send_message.reset_mock()
         self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 1)
-        self.assertIn('3 часа', bot.send_message.await_args.args[1])
+        self.assertRegex(bot.send_message.await_args.args[1], r'истекает через [0-9]+ (ч|мин)\.')
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+
+        await self.db.execute("UPDATE tariffs SET duration_days=30, channel_ids='-100112' WHERE id=3")
+        month_order = await self.shop.create_order(303, 3, 'stars')
+        await self.shop.settle(month_order['id'], 'stars', charge_id='chg-timed-30d')
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?',
+                              (in_seconds(25 * 3600), month_order['id']))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?',
+                              (in_seconds(20 * 3600), month_order['id']))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=303 AND campaign='pre_expiry'",
+                              (in_seconds(-121 * 60),))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 1)
+        self.assertIn(esc(month_order['title']), bot.send_message.await_args.args[1])
         self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
 
     async def test_v16_migration_backfills_historical_purchases(self):
@@ -234,7 +246,7 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
 
             migrated = Database(legacy_path)
             await migrated.init()
-            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 35)
             p = await migrated.read("SELECT * FROM purchases WHERE order_id='ord-old'")
             self.assertEqual((p['revoked_by_admin'], p['post_join_upsell_sent'], p['pre_expiry_upsell_sent']), (0, 1, 1))
 
@@ -255,7 +267,9 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             message=NS(answer=AsyncMock()),
         )
         await my_accesses(call, self.shop)
-        rendered = '\n'.join(c.args[0] for c in call.message.answer.await_args_list)
+        call.data = call.message.answer.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
+        await access_card(call, self.shop)
+        rendered = call.message.answer.await_args.args[0]
         self.assertIn('Отозван', rendered)
         self.assertNotIn('Активен', rendered)
 
@@ -300,42 +314,50 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(rendered.encode('utf-16-le')) // 2, 4096)
         self.assertIn('…показана часть шаблона', rendered)
 
-    async def test_v19_conversion_traps_decoy_buttons_catalog_prices_and_v18_migration(self):
+    async def test_v19_conversion_traps_decoy_buttons_price_free_catalog_and_v18_migration(self):
         from aurora_bot.db import DEFAULT_SETTINGS, V18_SEED_UPGRADES
         from aurora_bot.handlers_user import show_catalog
 
-        # 1) Catalog buttons omit prices to reduce upfront friction; titles reveal all 7 tiers
+        # Product buttons show titles, with the main menu handled by the chat keyboard.
         call_cat = NS(from_user=NS(id=101, full_name='Alice'), message=NS())
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await show_catalog(call_cat, self.shop, self.db)
-            btn_texts = [row[0].text for row in sender.await_args.args[2].inline_keyboard]
-            self.assertTrue(all('₽' in txt or '⭐' in txt for txt in btn_texts))
+            keyboard = sender.await_args.args[2].inline_keyboard
+            btn_texts = [button.text for row in keyboard for button in row
+                         if (button.callback_data or '').startswith('tariff:')]
+            self.assertTrue(btn_texts)
+            self.assertFalse(any('₽' in txt for txt in btn_texts), btn_texts)
+            self.assertNotIn('home', [button.callback_data for row in keyboard for button in row])
             self.assertTrue(any('TikTok' in txt for txt in btn_texts))
             self.assertTrue(any('ВСЁ СРАЗУ' in txt for txt in btn_texts))
-            self.assertTrue(any('VIP MAX' in txt for txt in btn_texts))
+            self.assertTrue(any('OnlyFans' in txt for txt in btn_texts))
 
-        # 2) Decoy +400 RUB upsell button shows inside 590 RUB card when Ultra VIP is deliverable, and hides otherwise
+        # 2) Decoy upsell button shows inside tariff 2 card when Ultra VIP is deliverable, and hides otherwise
         call = NS(data='tariff:2', from_user=NS(id=101, username='alice', full_name='Alice'),
                   answer=AsyncMock(), message=NS())
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await _render_tariff_view(call, self.shop, 2, is_preview=False)
             decoy_btns = [b for row in sender.await_args.kwargs['markup'].inline_keyboard for b in row]
-            self.assertTrue(any('+400 ₽' in b.text and b.callback_data == 'tariff:3' for b in decoy_btns))
+            self.assertTrue(any(b.callback_data == 'tariff:5' for b in decoy_btns))
 
-        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls='[]' WHERE id=3")
+        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls='[]' WHERE id=5")
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await _render_tariff_view(call, self.shop, 2, is_preview=False)
             no_decoy_cbs = [b.callback_data for row in sender.await_args.kwargs['markup'].inline_keyboard for b in row]
-            self.assertNotIn('tariff:3', no_decoy_cbs)
+            self.assertNotIn('tariff:5', no_decoy_cbs)
 
         # 3) Static delivery_urls Base buyer (no grants rows) receives 20m post-purchase upgrade nudge
         await self.db.execute("UPDATE tariffs SET duration_days=0, channel_ids='', delivery_urls='[\"https://t.me/+BaseLink\"]' WHERE id=1")
-        await self.db.execute("UPDATE tariffs SET channel_ids='-100555' WHERE id=3")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100555' WHERE id=5")
         await self.db.register(404, 'static', 'Static')
         s_ord = await self.shop.create_order(404, 1, 'stars')
         await self.shop.settle(s_ord['id'], 'stars', charge_id='chg-static-base')
         await self.db.execute('UPDATE purchases SET started_at=? WHERE order_id=?', (in_seconds(-25 * 60), s_ord['id']))
         bot = NS(send_message=AsyncMock())
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+        await self.db.execute('UPDATE orders SET notice_sent=1,notice_sent_at=? WHERE id=?', (now(), s_ord['id']))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+        await self.db.execute('UPDATE orders SET notice_sent_at=? WHERE id=?', (in_seconds(-25 * 60), s_ord['id']))
         self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 1)
         self.assertIn('800 ₽', bot.send_message.await_args.args[1])
 
@@ -369,7 +391,7 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             await v18_db.execute('PRAGMA user_version=18')
 
             await v18_db.init()
-            self.assertEqual((await v18_db.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await v18_db.read('PRAGMA user_version'))['user_version'], 35)
             cat_row = await v18_db.setting('catalog')
             self.assertEqual(cat_row['value'], DEFAULT_SETTINGS['catalog'])
             self.assertEqual((cat_row['media_id'], cat_row['media_type']), ('cat_cover', 'photo'))
@@ -378,7 +400,7 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((migrated_tariffs[0]['rub'], migrated_tariffs[0]['stars'], migrated_tariffs[0]['duration_days']), (190, 99, 3))
             self.assertEqual((migrated_tariffs[0]['delivery_urls'], migrated_tariffs[0]['media_id']), ('["https://t.me/+LiveBase"]', 't1_pic'))
             self.assertEqual((migrated_tariffs[1]['rub'], migrated_tariffs[1]['stars']), (777, 400))
-            self.assertEqual((migrated_tariffs[4]['rub'], migrated_tariffs[6]['rub']), (1190, 4990))
+            self.assertEqual((migrated_tariffs[4]['rub'], migrated_tariffs[6]['rub']), (990, 4990))
 
     async def test_v19_conversion_audit_bugfixes_and_utf16_budgets(self):
         # 1) All 7 seeded tariffs preserve conversion nudges visibly (<= 930 UTF-16) on card & preview (normal & promo)
@@ -387,9 +409,9 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             for promo_code, disc in (('', 0), ('LUXURYNEW', 150)):
                 rub = max(10, row['rub'] - disc)
                 for is_prev in (False, True):
-                    txt = product_text(row, row['stars'], buyers=None if is_prev else 120, promo=promo_code, rub=rub)
+                    txt = product_text(row, row['stars'], details=is_prev, promo=promo_code, rub=rub)
                     self.assertLessEqual(_utf16_len(txt), 930, f'T{tid} prev={is_prev} promo={bool(promo_code)}')
-                    self.assertIn('Стоимость:', txt)
+                    self.assertIn('Стоимость ·', txt)
 
         # 2) Promo-adjusted reminders quote discounted RUB + offer Ultra contrast on mid-tier view
         await self.db.register(501, 'promo_view', 'PromoViewer')
@@ -403,12 +425,14 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await dispatch_tariff_view_reminders(bot, self.db, self.shop), 1)
         view_btns = [b.text for r in bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard for b in r]
         self.assertTrue(any('40 ₽' in t for t in view_btns))
-        self.assertTrue(any('все 4 канала' in t for t in view_btns))
+        self.assertTrue(any('ВСЁ СРАЗУ' in t for t in view_btns))
 
         # Abandoned cart reminder on base tariff #1 uses honest copy + promo-free price when no cheaper entry exists
         await self.db.register(502, 'cart_base', 'CartBase')
         o_base = await self.shop.create_order(502, 1, 'stars')
-        await self.db.execute("UPDATE orders SET created_at=? WHERE id=?", (in_seconds(-1800), o_base['id']))
+        await self.shop.mark_invoice_sent(o_base['id'], 'https://t.me/test_invoice')
+        self.assertTrue(await self.shop.authorize_stars(o_base['id'], 502, o_base['amount_stars'], 'base-cart'))
+        await self.db.execute('UPDATE orders SET checkout_until=? WHERE id=?', (in_seconds(-90), o_base['id']))
         bot_cart = NS(send_message=AsyncMock())
         self.assertEqual(await dispatch_abandoned_cart_reminders(bot_cart, self.db, self.shop), 1)
         cart_msg = bot_cart.send_message.await_args.args[1]
@@ -416,14 +440,14 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
 
         # 3) Existing Ultra owner does not get Ultra decoy button or upgrade nudge on junior tariff #2
         await self.db.register(503, 'ultra_owner', 'UltraOwner')
-        o_u = await self.shop.create_order(503, 3, 'stars')
+        o_u = await self.shop.create_order(503, 5, 'stars')
         await self.shop.settle(o_u['id'], 'stars', charge_id='chg-ultra-own')
         call_u = NS(data='tariff:2', from_user=NS(id=503, username='ultra_owner', full_name='UltraOwner'),
                     answer=AsyncMock(), message=NS())
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await _render_tariff_view(call_u, self.shop, 2, is_preview=False)
             btn_cbs = [b.callback_data for r in sender.await_args.kwargs['markup'].inline_keyboard for b in r]
-            self.assertNotIn('tariff:3', btn_cbs)
+            self.assertNotIn('tariff:5', btn_cbs)
 
         # 4) Base (#1 = 190) buyer viewing #2 (590) sees accurate Ultra upgrade price (800 RUB), not misleading +400 RUB
         await self.db.register(504, 'base_owner', 'BaseOwner')
@@ -433,18 +457,22 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
                     answer=AsyncMock(), message=NS())
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await _render_tariff_view(call_b, self.shop, 2, is_preview=False)
-            btn_texts = [b.text for r in sender.await_args.kwargs['markup'].inline_keyboard for b in r]
-            self.assertTrue(any('800 ₽' in t for t in btn_texts))
-            self.assertFalse(any('+400 ₽' in t for t in btn_texts))
+            card_text = sender.await_args.args[1]['value']
+            self.assertNotIn('800 ₽', card_text)
+            self.assertNotIn('+210 ₽', card_text)
+            bundle_button = sender.await_args.kwargs['markup'].inline_keyboard[1][0]
+            self.assertEqual(bundle_button.callback_data, 'tariff:5')
+            self.assertIn('+210 ₽', bundle_button.text)
+            self.assertNotIn('+400 ₽', bundle_button.text)
 
         # 5) Black VIP owner (4990 RUB) neither receives expiry nag for old 30d purchase nor sees upgrade bullet in my_accesses
-        await self.db.execute("UPDATE tariffs SET active=1, duration_days=0, delivery_urls='[\"https://t.me/+BlackVip\"]' WHERE id=7")
+        await self.db.execute("UPDATE tariffs SET active=1, duration_days=0, delivery_urls='[\"https://t.me/+BlackVip\"]' WHERE id=8")
         await self.db.register(505, 'black_vip', 'BlackVIP')
         o_30 = await self.shop.create_order(505, 2, 'stars')
         await self.shop.settle(o_30['id'], 'stars', charge_id='chg-30d')
         p_30 = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (o_30['id'],))
         await self.db.execute("UPDATE grants SET state='expired' WHERE purchase_id=?", (p_30['id'],))
-        o_blk = await self.shop.create_order(505, 7, 'stars')
+        o_blk = await self.shop.create_order(505, 8, 'stars')
         await self.shop.settle(o_blk['id'], 'stars', charge_id='chg-black')
         bot_exp = NS(send_message=AsyncMock())
         self.assertFalse(await send_expiry_upsell_if_needed(bot_exp, self.db, self.shop, p_30['id']))
@@ -462,14 +490,15 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         await self.db.register(506, 'promo_mid', 'PromoMid')
         await self.db.execute("INSERT INTO promos(code, discount, max_uses, enabled) VALUES('HUGE500', 500, 10, 1)")
         await self.shop.activate_promo(506, 'HUGE500')
-        o_mid = await self.shop.create_order(506, 3, 'stars')  # 990 - 500 = 490 < 1000, but tariff #3 is Ultra (rub=990)
+        o_mid = await self.shop.create_order(506, 5, 'stars')  # 990 - 500 = 490 < 1000, but tariff #5 is Ultra (rub=990)
         await self.shop.settle(o_mid['id'], 'stars', charge_id='chg-huge-promo')
         p_mid = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (o_mid['id'],))
         await self.db.execute("UPDATE grants SET state='joined', joined_at=? WHERE purchase_id=?", (in_seconds(-1800), p_mid['id']))
         bot_up = NS(send_message=AsyncMock())
         self.assertEqual(await dispatch_trial_upsell_touchpoints(bot_up, self.db, self.shop), 0)
 
-        await self.db.execute('UPDATE tariffs SET active=0 WHERE id=3')
+        await self.db.execute('UPDATE tariffs SET active=0 WHERE id IN (5, 6)')
+        await self.db.execute("UPDATE tariffs SET active=1, channel_ids='-100777' WHERE id=7")
         await self.db.register(507, 'base_diamond', 'BaseDiamond')
         o_bd = await self.shop.create_order(507, 1, 'stars')
         await self.shop.settle(o_bd['id'], 'stars', charge_id='chg-base-diam')
@@ -479,10 +508,10 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await dispatch_trial_upsell_touchpoints(bot_diam, self.db, self.shop), 1)
         diam_msg = bot_diam.send_message.await_args.args[1]
         self.assertNotIn('ещё 4 канала', diam_msg)
-        self.assertIn('VIP MAX', diam_msg)
+        self.assertTrue('Diamond' in diam_msg or 'DIAMOND' in diam_msg.upper())
 
         # 7) 2026 impulse timing works (12m view reminder, 4m cart reminder, 20m post-join)
-        await self.db.execute('UPDATE tariffs SET active=1 WHERE id=3')
+        await self.db.execute('UPDATE tariffs SET active=1 WHERE id IN (5, 6)')
         await self.db.register(508, 'fast_view', 'FastView')
         await self.db.execute(
             'UPDATE users SET last_viewed_tariff_id=4, last_viewed_at=?, view_reminder_sent=0 WHERE user_id=508',
@@ -492,7 +521,12 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await dispatch_tariff_view_reminders(bot_fast, self.db, self.shop), 1)
 
         o_fast = await self.shop.create_order(508, 4, 'stars')
-        await self.db.execute('UPDATE orders SET created_at=? WHERE id=?', (in_seconds(-5 * 60), o_fast['id']))
+        await self.shop.mark_invoice_sent(o_fast['id'], 'https://t.me/test_invoice')
+        self.assertTrue(await self.shop.authorize_stars(o_fast['id'], 508, o_fast['amount_stars'], 'fast-cart'))
+        await self.db.execute('UPDATE orders SET checkout_until=? WHERE id=?', (in_seconds(-90), o_fast['id']))
+        self.assertEqual(await dispatch_abandoned_cart_reminders(bot_fast, self.db, self.shop), 0)
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=508 AND campaign='view'",
+                              (in_seconds(-121 * 60),))
         self.assertEqual(await dispatch_abandoned_cart_reminders(bot_fast, self.db, self.shop), 1)
 
         await self.db.register(509, 'fast_buy', 'FastBuy')
@@ -540,7 +574,7 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             await v25_db.execute('PRAGMA user_version=25')
 
             await v25_db.init()
-            self.assertEqual((await v25_db.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await v25_db.read('PRAGMA user_version'))['user_version'], 35)
             self.assertEqual((await v25_db.setting('welcome'))['value'], 'Custom welcome text {name}')
             self.assertEqual((await v25_db.setting('welcome'))['media_id'], 'w_cov')
             self.assertEqual((await v25_db.setting('info'))['value'], DEFAULT_SETTINGS['info'])
@@ -589,15 +623,15 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             )
             await v26_db.execute(
                 "UPDATE tariffs SET title='🖤 Black VIP: Всё + Личный поиск', "
-                "description='<b>Максимальный ALL-IN-ONE + Личный поиск моделей 💎</b>' WHERE id=7"
+                "description='<b>Максимальный ALL-IN-ONE + Личный поиск моделей 💎</b>' WHERE id=8"
             )
             await v26_db.execute(
-                "INSERT INTO tariffs(id,title,description,rub,stars,duration_days,active) VALUES(8,'Три сестры 🐤','Описание #8',500,250,0,1)"
+                "INSERT INTO tariffs(id,title,description,rub,stars,duration_days,active) VALUES(9,'Три сестры 🐤','Описание #8',500,250,0,1)"
             )
             await v26_db.execute('PRAGMA user_version=26')
 
             await v26_db.init()
-            self.assertEqual((await v26_db.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await v26_db.read('PRAGMA user_version'))['user_version'], 35)
             self.assertIsNone(await v26_db.setting('model_url'))
             self.assertIsNone(await v26_db.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_invoices'"))
             self.assertIsNone(await v26_db.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_requests'"))
@@ -607,8 +641,10 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await v26_db.setting('help'))['value'], DEFAULT_SETTINGS['help'])
             t7 = await v26_db.read('SELECT * FROM tariffs WHERE id=7')
             t8 = await v26_db.read('SELECT * FROM tariffs WHERE id=8')
+            t9 = await v26_db.read('SELECT * FROM tariffs WHERE id=9')
             self.assertEqual(t7['title'], SEED_TARIFFS[6][0])
-            self.assertEqual(t8['title'], 'Три сестры 🐤')
+            self.assertEqual(t8['title'], SEED_TARIFFS[7][0])
+            self.assertEqual(t9['title'], 'Три сестры 🐤')
             for sec_key in ('catalog', 'help'):
                 sec_val = DEFAULT_SETTINGS[sec_key].lower()
                 self.assertNotIn('личный поиск', sec_val)
@@ -620,9 +656,9 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
 
         from aiogram.types import Message
 
-        # 3) Product card preserves Telegram Stars + -35% fake strikethrough anchor & /start sends catalog automatically
+        # The product keeps its price and /start opens the new home card.
         t1 = await self.shop.get_tariff(1)
-        card_text = product_text(t1, t1['stars'], buyers=100, rub=t1['rub'])
+        card_text = product_text(t1, t1['stars'], rub=t1['rub'])
         self.assertIn('190 ₽', card_text)
         self.assertIn('99 ⭐', card_text)
         self.assertNotIn('<s>', card_text)
@@ -635,10 +671,71 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
         })
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await welcome(start_msg, self.db, self.shop, Config('123:mock', frozenset()), NS(clear=AsyncMock()))
-        # 2026 CRO: welcome + catalog are unified into 1 clean screen
         self.assertEqual(sender.await_count, 1)
-        cat_btns = [b.text for row in sender.await_args_list[0].args[2].inline_keyboard for b in row]
-        self.assertTrue(any('190 ₽' in txt for txt in cat_btns))
+        home = sender.await_args.args[2].inline_keyboard
+        self.assertEqual(home[0][0].callback_data, 'catalog')
+        self.assertIn('profile', [button.callback_data for row in home for button in row])
+
+    async def test_funnel_upgrade_cart_view_and_unjoined_post_join_backup(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111', duration_days=0, active=1 WHERE id IN (1, 2, 5)")
+        await self.db.register(901, 'upgrader', 'Upgrader', via_start=True)
+        base_ord = await self.shop.create_order(901, 1, 'stars')
+        await self.shop.settle(base_ord['id'], 'stars', charge_id='chg-upg-base')
+        base_purchase = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (base_ord['id'],))
+        bot = NS(send_message=AsyncMock())
+
+        # Unjoined channel buyer does not receive backup before 2h, receives it after 2h notice_sent_at
+        await self.db.execute('UPDATE orders SET notice_sent=1, notice_sent_at=? WHERE id=?',
+                              (in_seconds(-30 * 60), base_ord['id']))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+        await self.db.execute('UPDATE orders SET notice_sent_at=? WHERE id=?',
+                              (in_seconds(-130 * 60), base_ord['id']))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 1)
+        backup_text = bot.send_message.await_args.args[1]
+        backup_cbs = [b.callback_data for row in bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertIn('Мои доступы', backup_text)
+        self.assertIn('accesses', backup_cbs)
+        self.assertTrue(any(':up_pay_options:5' in c for c in backup_cbs))
+        self.assertEqual(await dispatch_trial_upsell_touchpoints(bot, self.db, self.shop), 0)
+        self.assertEqual((await self.db.read('SELECT post_join_upsell_sent FROM purchases WHERE id=?',
+                                             (base_purchase['id'],)))['post_join_upsell_sent'], 1)
+
+        # Paying buyer viewing same owned tariff #1 is skipped, viewing #5 (Ultra upgrade) triggers view reminder
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=901", (in_seconds(-3 * 3600),))
+        await self.db.execute(
+            'UPDATE users SET last_viewed_tariff_id=1, last_viewed_at=?, view_reminder_sent=0 WHERE user_id=901',
+            (in_seconds(-20 * 60),),
+        )
+        bot.send_message.reset_mock()
+        self.assertEqual(await dispatch_tariff_view_reminders(bot, self.db, self.shop), 0)
+
+        await self.db.execute(
+            'UPDATE users SET last_viewed_tariff_id=5, last_viewed_at=?, view_reminder_sent=0 WHERE user_id=901',
+            (in_seconds(-20 * 60),),
+        )
+        self.assertEqual(await dispatch_tariff_view_reminders(bot, self.db, self.shop), 1)
+        view_cbs = [b.callback_data for row in bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertTrue(any(':up_pay_options:5' in c for c in view_cbs))
+        self.assertIn('800 ₽', bot.send_message.await_args.args[1])
+
+        # Paying buyer abandoning an upgrade cart to #5 triggers cart reminder with up_pay_options:5
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=901", (in_seconds(-3 * 3600),))
+        up_ord = await self.shop.create_upgrade_order(901, 5, 'stars')
+        await self.shop.mark_invoice_sent(up_ord['id'], 'https://t.me/upg_inv')
+        await self.db.execute('UPDATE orders SET checkout_shown_at=? WHERE id=?', (in_seconds(-20 * 60), up_ord['id']))
+        bot.send_message.reset_mock()
+        self.assertEqual(await dispatch_abandoned_cart_reminders(bot, self.db, self.shop), 1)
+        cart_cbs = [b.callback_data for row in bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertTrue(any(':up_pay_options:5' in c for c in cart_cbs))
+
+        # Ultra owner (#5) is excluded from view/cart reminders for regular tariffs (#2)
+        await self.shop.settle(up_ord['id'], 'stars', charge_id='chg-upg-ultra')
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=901", (in_seconds(-3 * 3600),))
+        await self.db.execute(
+            'UPDATE users SET last_viewed_tariff_id=2, last_viewed_at=?, view_reminder_sent=0 WHERE user_id=901',
+            (in_seconds(-20 * 60),),
+        )
+        self.assertEqual(await dispatch_tariff_view_reminders(bot, self.db, self.shop), 0)
 
 
 if __name__ == '__main__':

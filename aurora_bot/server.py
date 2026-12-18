@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from aiohttp import web
-from .payments import GatewayError, Payments, invoice_identifier
+from .payments import BankWebhookUnauthorized, GatewayError, Payments, invoice_identifier
 from .service import Shop, ShopError
 from .config import Config
 
@@ -17,6 +17,30 @@ def make_app(config: Config, shop: Shop, payments: Payments):
     @routes.get('/health')
     async def health(request):
         return web.json_response({'status':'ok'})
+
+    @routes.post(r'/webhooks/payments/{provider:[a-z][a-z0-9_]*}')
+    async def bank_webhook(request):
+        adapter = payments.bank_adapter
+        if adapter is None or adapter.provider != request.match_info['provider']:
+            raise web.HTTPNotFound()
+        try:
+            notice = adapter.authenticate_webhook(await request.read(), request.headers)
+        except BankWebhookUnauthorized:
+            raise web.HTTPUnauthorized() from None
+        except (ValueError, UnicodeError):
+            raise web.HTTPBadRequest() from None
+        if notice is not None:
+            order = await shop.order(notice.order_id)
+            if order and order['provider'] == adapter.provider:
+                if not notice.external_id or order['external_id'] not in ('', notice.external_id):
+                    raise web.HTTPBadRequest()
+                try:
+                    await payments.reconcile(order, expected_status=notice.status,
+                                             webhook_invoice_id=notice.external_id)
+                except Exception:
+                    log.warning('Bank payment webhook will retry for order %s', order['id'])
+                    raise web.HTTPServiceUnavailable() from None
+        return web.json_response({'ok': True})
 
     @routes.post('/webhooks/cryptopay')
     async def crypto_webhook(request):

@@ -14,8 +14,9 @@ from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
-from .analytics import latest_greeting_touch
-from .db import Database, in_seconds, now
+from .analytics import TOUCH_WINDOW_DAYS, eligible_partner_event_con, is_paying_or_refunded_con, iso_unix, latest_greeting_touch
+from .db import BUNDLE_COMPONENT_TARIFF_IDS, DEFAULT_SETTINGS, Database, UPGRADE_FLOOR_RUB, in_seconds, now
+from .storefront import INLINE_LAYOUT, LAYOUT_LABELS, LAYOUT_SETTING, POST_LAYOUT, storefront_experiment_for, storefront_layout_for
 
 
 MAX_DURATION_DAYS = 3650
@@ -73,6 +74,16 @@ def tariff_delivery(tariff: dict) -> tuple[list[int], list[str]]:
     return channels, urls
 
 
+def tariff_is_available(tariff: dict | None) -> bool:
+    if not tariff or not tariff['active']:
+        return False
+    try:
+        tariff_delivery(tariff)
+    except (ShopError, TypeError, ValueError):
+        return False
+    return True
+
+
 def matches_delivery(order, tariff, channels: list[int], urls: list[str]) -> bool:
     return (order['duration_days'] == tariff['duration_days']
             and json.loads(order['channels']) == channels
@@ -105,7 +116,6 @@ def parse_date(value: str | None):
     return datetime.fromisoformat(value) if value else None
 
 
-UPGRADE_FLOOR_RUB = 100
 
 
 def scale_stars(rub: int, stars: int, final_rub: int) -> int:
@@ -151,7 +161,10 @@ def price_with_promo(rub: int, stars: int, discount: int = 0, discount_percent: 
     return final_rub, scale_stars(rub, stars, final_rub)
 
 
-def _promo_slot_available(con: sqlite3.Connection, order, timestamp: str, *, switching_to_stars: bool = False) -> bool:
+def _promo_slot_available(con: sqlite3.Connection, order, timestamp: str, *,
+                          switching_to_stars: bool = False,
+                          replace_own_external: bool = False) -> bool:
+    del switching_to_stars
     code, user_id = order['promo_code'], order['user_id']
     promo = con.execute('SELECT * FROM promos WHERE code=? AND enabled=1', (code,)).fetchone()
     if (not promo or not promo_has_discount(promo)
@@ -159,16 +172,24 @@ def _promo_slot_available(con: sqlite3.Connection, order, timestamp: str, *, swi
             or (promo['expires_at'] and promo['expires_at'] <= timestamp)
             or con.execute('SELECT 1 FROM promo_redemptions WHERE code=? AND user_id=?', (code, user_id)).fetchone()):
         return False
+    if promo['is_personal']:
+        return promo['used'] < promo['max_uses']
 
-    include_personal_drafts = switching_to_stars and bool(promo['is_personal'])
-    holds = con.execute("""SELECT DISTINCT user_id FROM orders WHERE promo_code=? AND id!=?
+    # Transfer the caller's own idle external hold when explicitly switching external methods.
+    own_replaceable = (" AND NOT (user_id=? AND provider NOT IN ('stars','manual','admin')"
+                       " AND (invoice_sending_at IS NULL OR invoice_failure_at IS NOT NULL))"
+                       if replace_own_external else '')
+    params: list = [code, order['id'], timestamp, timestamp]
+    if replace_own_external:
+        params.append(user_id)
+    holds = con.execute(f"""SELECT DISTINCT user_id FROM orders WHERE promo_code=? AND id!=?
         AND ((provider='stars' AND status IN ('pending','expired') AND checkout_id!='')
             OR (provider='manual' AND status='review')
             OR (provider='manual' AND status='pending' AND expires_at>?)
-            OR (provider IN ('cryptopay','2328') AND expires_at>? AND status IN ('pending','expired')
-                AND ((? AND status='pending') OR
-                    external_id!='' OR payment_url!='' OR invoice_sending_at IS NOT NULL)))""",
-        (code, order['id'], timestamp, timestamp, include_personal_drafts)).fetchall()
+            OR (provider NOT IN ('stars','manual','admin') AND expires_at>? AND status IN ('pending','expired')
+                AND (external_id!='' OR payment_url!='' OR invoice_sending_at IS NOT NULL)))
+        {own_replaceable}""",
+        params).fetchall()
     return all(hold['user_id'] != user_id for hold in holds) and promo['used'] + len(holds) < promo['max_uses']
 
 
@@ -194,7 +215,7 @@ def _upgrade_credit_con(con: sqlite3.Connection, user_id: int) -> int:
     row = con.execute(
         """SELECT COALESCE(SUM(o.amount_rub), 0) FROM orders o
            WHERE o.user_id=? AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-             AND o.order_kind IN ('tariff', 'upgrade')
+             AND o.order_kind IN ('tariff', 'upgrade', 'micro_offer')
              AND NOT EXISTS (SELECT 1 FROM purchases p WHERE p.order_id=o.id AND p.revoked_by_admin=1)""",
         (user_id,),
     ).fetchone()
@@ -216,10 +237,40 @@ def tariff_tier_kind(title: str = '', tier: str = '') -> str:
     return ''
 
 
+_UPGRADE_SETTINGS_SQL = "SELECT key,value FROM settings WHERE key IN ('upgrade_enabled','upgrade_fixed_rub','upgrade_credit_pct')"
+
+
+def _parse_upgrade_config(rows) -> tuple[bool, int, int]:
+    settings = {row['key']: row['value'] for row in rows}
+    value = settings.get('upgrade_fixed_rub', '0')
+    fixed_rub = int(value) if re.fullmatch(r'[0-9]{1,7}', value) else 0
+    raw_pct = settings.get('upgrade_credit_pct', '100')
+    credit_pct = int(raw_pct) if re.fullmatch(r'[0-9]{1,3}', raw_pct) and 1 <= int(raw_pct) <= 100 else 100
+    return settings.get('upgrade_enabled', '1') == '1', fixed_rub, credit_pct
+
+
+def _parse_upgrade_settings(rows) -> tuple[bool, int]:
+    enabled, fixed_rub, _ = _parse_upgrade_config(rows)
+    return enabled, fixed_rub
+
+
+async def upgrade_settings(db: Database) -> tuple[bool, int]:
+    return _parse_upgrade_settings(await db.read(_UPGRADE_SETTINGS_SQL, many=True))
+
+
+async def upgrade_config(db: Database) -> tuple[bool, int, int]:
+    """Return (upgrade_enabled, upgrade_fixed_rub, upgrade_credit_pct)."""
+    return _parse_upgrade_config(await db.read(_UPGRADE_SETTINGS_SQL, many=True))
+
+
 def _upgrade_offers_con(con: sqlite3.Connection, user_id: int) -> list[dict]:
+    enabled, fixed_rub, credit_pct = _parse_upgrade_config(con.execute(_UPGRADE_SETTINGS_SQL))
+    if not enabled:
+        return []
     credit = _upgrade_credit_con(con, user_id)
     if credit <= 0:
         return []
+    applied_credit = (credit * credit_pct + 50) // 100 if credit_pct < 100 else credit
     unlimited_rows = con.execute(
         """SELECT p.title, p.revoked_by_admin,
                   COALESCE(t.tier, '') AS tier,
@@ -258,7 +309,8 @@ def _upgrade_offers_con(con: sqlite3.Connection, user_id: int) -> list[dict]:
             kind = 'ULTRA'
         else:
             continue
-        upgraded_rub = min(row['rub'], max(UPGRADE_FLOOR_RUB, row['rub'] - credit))
+        fixed_price = kind == 'ULTRA' and fixed_rub > 0
+        upgraded_rub = fixed_rub if fixed_price else max(UPGRADE_FLOOR_RUB, row['rub'] - applied_credit)
         if upgraded_rub >= row['rub']:
             continue
         upgraded_stars = scale_stars(row['rub'], row['stars'], upgraded_rub)
@@ -267,25 +319,105 @@ def _upgrade_offers_con(con: sqlite3.Connection, user_id: int) -> list[dict]:
             'kind': kind,
             'rub': upgraded_rub,
             'stars': upgraded_stars,
-            'credit_rub': credit,
+            'credit_rub': applied_credit,
             'saved_rub': row['rub'] - upgraded_rub,
+            'fixed_price': fixed_price,
         })
     return offers
+
+
+def _upgrade_order_is_current(con: sqlite3.Connection, order) -> bool:
+    return any(
+        offer['tariff']['id'] == order['tariff_id']
+        and offer['rub'] == order['amount_rub'] and offer['stars'] == order['amount_stars']
+        for offer in _upgrade_offers_con(con, order['user_id'])
+    )
+
+
+RENEWAL_WINDOW_SECONDS = 3600
+ALREADY_PURCHASED = 'Вы уже приобрели этот товар.'
+PAYMENT_IN_PROGRESS = 'По этому товару уже есть счёт в обработке. Дождитесь результата и откройте товар снова.'
+
+_ACTIVE_PRODUCT = """FROM purchases p JOIN orders o ON o.id=p.order_id
+    WHERE p.user_id=? AND p.tariff_id=? AND p.revoked_by_admin=0
+      AND o.status='paid' AND (p.expires_at IS NULL OR p.expires_at>?)"""
+
+
+def _product_block(con: sqlite3.Connection, user_id: int, tariff_id: int, timestamp: str) -> str:
+    row = con.execute(
+        'SELECT p.expires_at ' + _ACTIVE_PRODUCT + ' ORDER BY p.expires_at IS NOT NULL, p.expires_at DESC LIMIT 1',
+        (user_id, tariff_id, timestamp),
+    ).fetchone()
+    if row and (row['expires_at'] is None or row['expires_at'] > in_seconds(RENEWAL_WINDOW_SECONDS)):
+        return ALREADY_PURCHASED
+    return ''
+
+
+def _payment_in_progress(con: sqlite3.Connection, order, timestamp: str) -> bool:
+    return bool(con.execute("""SELECT 1 FROM orders
+        WHERE user_id=? AND tariff_id=? AND id!=? AND provider!='admin'
+          AND (status='review' OR (status IN ('pending','expired') AND (
+               (provider='stars' AND checkout_id!='' AND checkout_until>?)
+               OR (provider NOT IN ('stars','manual') AND expires_at>?
+                   AND invoice_sending_at IS NOT NULL AND invoice_failure_at IS NULL))))
+        LIMIT 1""", (order['user_id'], order['tariff_id'], order['id'], timestamp, timestamp)).fetchone())
+
+
+MICRO_NO_PURCHASE = "NOT EXISTS (SELECT 1 FROM orders paid WHERE paid.user_id=u.user_id AND paid.status IN ('paid','refunded','review'))"
+_MICRO_OFFER_SQL = f"""SELECT m.* FROM micro_offers m JOIN users u ON u.user_id=m.user_id
+    JOIN tariffs t ON t.id=m.tariff_id AND t.micro_offer=1
+    WHERE m.user_id=? AND m.touch_id=? AND m.expires_at>? AND {MICRO_NO_PURCHASE}
+      AND EXISTS (SELECT 1 FROM settings WHERE key='micro_offer_enabled' AND value='1')"""
+
+
+def _micro_offer_for_order(con: sqlite3.Connection, order, timestamp: str):
+    attribution = con.execute('SELECT touch_id FROM campaign_orders WHERE order_id=?', (order['id'],)).fetchone()
+    return (con.execute(_MICRO_OFFER_SQL, (order['user_id'], attribution['touch_id'], timestamp)).fetchone()
+            if attribution else None)
+
+
+def _resolve_order_partner_con(con: sqlite3.Connection, user_id: int, event_id: str | None, timestamp: str) -> int | None:
+    user = con.execute('SELECT first_start_at,source_kind,source_partner_id,source_locked_until FROM users WHERE user_id=?',
+                       (user_id,)).fetchone()
+    if user and user['source_kind'] == 'partner' and user['source_partner_id'] and (user['source_locked_until'] or '') > timestamp:
+        active = con.execute("SELECT 1 FROM partners WHERE user_id=? AND status='active'",
+                             (user['source_partner_id'],)).fetchone()
+        return user['source_partner_id'] if active else None
+    if user and user['source_kind'] == 'owner' and (user['source_locked_until'] or '') > timestamp:
+        return None
+    if is_paying_or_refunded_con(con, user_id):
+        return None
+    if event_id:
+        partner_id = eligible_partner_event_con(con, user_id, event_id, user['first_start_at'] if user else None)
+        if partner_id is not None:
+            con.execute(
+                "UPDATE users SET source_kind='partner', source_partner_id=?, source_locked_until=? WHERE user_id=?",
+                (partner_id, in_seconds(TOUCH_WINDOW_DAYS * 86400), user_id),
+            )
+            return partner_id
+    return None
 
 
 def _insert_order_con(con: sqlite3.Connection, *, order_id: str, user_id: int, tariff_id: int | None,
                       title: str, rub: int, stars: int, days: int, channels: list[int], urls: list[str],
                       promo_code: str, provider: str, order_kind: str = 'tariff') -> dict:
+    timestamp = now()
     expiry = in_seconds(35 * 60)
     attribution = latest_greeting_touch(con, user_id) if provider != 'admin' else None
+    event_id = attribution['id'] if attribution else None
+    partner_id = _resolve_order_partner_con(con, user_id, event_id, timestamp) if provider != 'admin' else None
+    layout = storefront_layout_for(user_id) if provider != 'admin' else POST_LAYOUT
+    if layout is None:
+        saved = con.execute('SELECT value FROM settings WHERE key=?', (LAYOUT_SETTING,)).fetchone()
+        layout = saved['value'] if saved and saved['value'] in LAYOUT_LABELS else INLINE_LAYOUT
     con.execute(
         '''INSERT INTO orders(id,user_id,tariff_id,title,amount_rub,amount_stars,
            duration_days,channels,promo_code,provider,created_at,expires_at,delivery_urls,
-           greeting_event_id,order_kind)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+           greeting_event_id,order_kind,partner_id,storefront_layout,storefront_experiment_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
         (order_id, user_id, tariff_id, title, rub, stars, days, json.dumps(channels), promo_code,
-         provider, now(), expiry, json.dumps(urls), attribution['id'] if attribution else None,
-         order_kind),
+         provider, timestamp, expiry, json.dumps(urls), event_id, order_kind, partner_id, layout,
+         storefront_experiment_for(user_id) if provider != 'admin' and partner_id is None else None),
     )
     return dict(con.execute('SELECT * FROM orders WHERE id=?', (order_id,)).fetchone())
 
@@ -295,12 +427,24 @@ class Shop:
         self.db = db
         self.entitlement_lock = asyncio.Lock()
         self.delivery_lock = asyncio.Lock()
+        self.external_providers = {'cryptopay', '2328'}
+        self.retryable_invoice_providers = {'2328'}
 
     async def catalogs(self):
         return await self.db.read('SELECT * FROM tariffs WHERE active=1 ORDER BY rub ASC, stars ASC, id ASC', many=True)
 
     async def get_tariff(self, tariff_id: int):
         return await self.db.read('SELECT * FROM tariffs WHERE id=?', (tariff_id,))
+
+    async def ultra_separate_price(self, tariff: dict) -> int | None:
+        ids = BUNDLE_COMPONENT_TARIFF_IDS
+        if tariff.get('tier') != 'ultra' or tariff['id'] in ids:
+            return None
+        placeholders = ','.join('?' for _ in ids)
+        parts = await self.db.read(f'SELECT * FROM tariffs WHERE id IN ({placeholders})', ids, many=True)
+        if len(parts) == len(ids) and all(tariff_is_available(part) for part in parts):
+            return sum(part['rub'] for part in parts)
+        return None
 
     async def profile(self, user_id: int):
         return await self.db.read('SELECT * FROM users WHERE user_id=?', (user_id,))
@@ -361,8 +505,49 @@ class Shop:
     async def upgrade_offers(self, user_id: int) -> list[dict]:
         return await self.db.atomic(lambda con: _upgrade_offers_con(con, user_id))
 
+    async def purchase_block(self, user_id: int, tariff_id: int) -> str:
+        row = await self.db.read(
+            'SELECT p.expires_at ' + _ACTIVE_PRODUCT + ' ORDER BY p.expires_at IS NOT NULL, p.expires_at DESC LIMIT 1',
+            (user_id, tariff_id, now()),
+        )
+        if row and (row['expires_at'] is None or row['expires_at'] > in_seconds(RENEWAL_WINDOW_SECONDS)):
+            return ALREADY_PURCHASED
+        return ''
+
+    async def create_micro_order(self, user_id: int, touch_id: int, provider: str) -> dict:
+        if provider not in ('stars', 'cryptopay') or (provider != 'stars' and provider not in self.external_providers):
+            raise ShopError('Этот способ оплаты недоступен.')
+
+        def txn(con):
+            timestamp = now()
+            offer = con.execute(_MICRO_OFFER_SQL, (user_id, touch_id, timestamp)).fetchone()
+            if not offer:
+                raise ShopError('Персональное предложение недоступно или уже закончилось.')
+            tariff = json.loads(offer['terms'])
+            channels, urls = tariff_delivery(tariff)
+            con.execute('UPDATE campaign_touches SET clicked_at=?,sent_at=COALESCE(sent_at,prepared_at) WHERE id=?',
+                        (timestamp, touch_id))
+            existing = con.execute("""SELECT o.* FROM orders o JOIN campaign_orders c ON c.order_id=o.id
+                WHERE c.touch_id=? AND o.provider=? AND o.status='pending' AND o.expires_at>?
+                  AND o.refund_requested_at IS NULL AND (o.checkout_id='' OR o.checkout_until>?)
+                ORDER BY o.created_at DESC,o.rowid DESC LIMIT 1""", (touch_id, provider, timestamp, timestamp)).fetchone()
+            if existing:
+                return dict(existing)
+            order = _insert_order_con(
+                con, order_id=uuid.uuid4().hex, user_id=user_id, tariff_id=offer['tariff_id'], title=tariff['title'],
+                rub=tariff['rub'], stars=tariff['stars'], days=tariff['duration_days'], channels=channels, urls=urls,
+                promo_code='', provider=provider, order_kind='micro_offer',
+            )
+            expiry = min(order['expires_at'], offer['expires_at'])
+            con.execute('UPDATE orders SET expires_at=? WHERE id=?', (expiry, order['id']))
+            con.execute('INSERT INTO campaign_orders(order_id,touch_id,clicked_at) VALUES(?,?,?)',
+                        (order['id'], touch_id, timestamp))
+            return {**order, 'expires_at': expiry}
+
+        return await self.db.atomic(txn)
+
     async def create_order(self, user_id: int, tariff_id: int, provider: str, *, duration_days: int | None = None):
-        if provider not in ('stars', 'manual', 'cryptopay', '2328', 'admin'):
+        if provider not in ('stars', 'manual', 'admin') and provider not in self.external_providers:
             raise ShopError('Неизвестный способ оплаты.')
         order_id = uuid.uuid4().hex
         def txn(con):
@@ -381,6 +566,8 @@ class Shop:
                 raise ShopError('Сначала нажми /start.')
             promo_code, discount, discount_percent = '', 0, 0
             timestamp = now()
+            if provider != 'admin' and (blocked := _product_block(con, user_id, tariff_id, timestamp)):
+                raise ShopError(blocked)
             if provider != 'admin' and user['active_promo']:
                 promo = con.execute('SELECT * FROM promos WHERE code=? AND enabled=1', (user['active_promo'],)).fetchone()
                 if (promo and promo['used'] < promo['max_uses']
@@ -392,18 +579,6 @@ class Shop:
                     discount = promo['discount']
                     discount_percent = promo['discount_percent'] if 'discount_percent' in promo.keys() else 0
                     promo_code = promo['code']
-                    if provider != 'stars' and promo['is_personal'] and con.execute(
-                        """SELECT 1 FROM orders WHERE promo_code=? AND user_id=?
-                           AND (
-                               (provider='stars' AND status IN ('pending','expired') AND checkout_id!='')
-                               OR (provider='manual' AND status='review')
-                               OR (provider='manual' AND status IN ('pending','expired') AND expires_at>?)
-                               OR (provider IN ('2328','cryptopay') AND expires_at>?
-                                   AND (status='pending' OR (status='expired' AND (external_id!='' OR payment_url!=''))))
-                           ) LIMIT 1""",
-                        (promo_code, user_id, timestamp, timestamp),
-                    ).fetchone():
-                        raise ShopError('Не удалось создать счёт. Выбери другой способ оплаты или напиши в поддержку.')
             rub, stars = price_with_promo(tariff['rub'], tariff['stars'], discount, discount_percent)
             if provider == 'stars':
                 pending = con.execute("""SELECT * FROM orders
@@ -412,10 +587,14 @@ class Shop:
                     ORDER BY checkout_id!='' DESC,created_at DESC,rowid DESC""", (user_id, tariff_id, timestamp)).fetchall()
                 for existing in pending:
                     if existing['checkout_id'] and existing['checkout_until'] > timestamp:
+                        if (existing['promo_code'] != promo_code or existing['amount_stars'] != stars
+                                or existing['amount_rub'] != rub or not matches_delivery(existing, tariff, channels, urls)):
+                            raise ShopError(PAYMENT_IN_PROGRESS)
                         return dict(existing)
                 for existing in pending:
                     if (not existing['checkout_id'] and matches_delivery(existing, tariff, channels, urls)
-                        and existing['amount_stars'] == stars and existing['promo_code'] == promo_code
+                        and existing['amount_stars'] == stars and existing['amount_rub'] == rub
+                        and existing['promo_code'] == promo_code
                         and (existing['payment_url'] or existing['invoice_sent_at'] is None)):
                         return dict(existing)
                 con.execute("""UPDATE orders SET status='expired' WHERE user_id=? AND tariff_id=?
@@ -429,7 +608,7 @@ class Shop:
         return await self.db.atomic(txn)
 
     async def create_upgrade_order(self, user_id: int, tariff_id: int, provider: str):
-        if provider not in ('stars', 'manual', 'cryptopay', '2328'):
+        if provider not in ('stars', 'manual') and provider not in self.external_providers:
             raise ShopError('Неизвестный способ оплаты.')
         order_id = uuid.uuid4().hex
         def txn(con):
@@ -440,6 +619,8 @@ class Shop:
             offer = next((item for item in offers if item['tariff']['id'] == tariff_id), None)
             if not offer:
                 raise ShopError('Предложение апгрейда для этого тарифа больше недоступно.')
+            if blocked := _product_block(con, user_id, tariff_id, now()):
+                raise ShopError(blocked)
             tariff = offer['tariff']
             channels, urls = tariff_delivery(tariff)
             title = f"Апгрейд: {tariff['title']}"[:180]
@@ -452,6 +633,9 @@ class Shop:
                     ORDER BY checkout_id!='' DESC,created_at DESC,rowid DESC""", (user_id, tariff_id, timestamp)).fetchall()
                 for existing in pending:
                     if existing['checkout_id'] and existing['checkout_until'] > timestamp:
+                        if ((existing['amount_rub'], existing['amount_stars']) != (rub, stars)
+                                or not matches_delivery(existing, tariff, channels, urls)):
+                            raise ShopError(PAYMENT_IN_PROGRESS)
                         return dict(existing)
                 for existing in pending:
                     if (not existing['checkout_id'] and matches_delivery(existing, tariff, channels, urls)
@@ -505,7 +689,11 @@ class Shop:
                 if order['checkout_id'] != checkout_id:
                     return False
                 return None if ignore_repeat else order['checkout_until'] > timestamp
-            tariff = con.execute('SELECT * FROM tariffs WHERE id=? AND active=1', (order['tariff_id'],)).fetchone()
+            if order['order_kind'] == 'micro_offer':
+                offer = _micro_offer_for_order(con, order, timestamp)
+                tariff = json.loads(offer['terms']) if offer else None
+            else:
+                tariff = con.execute('SELECT * FROM tariffs WHERE id=? AND active=1', (order['tariff_id'],)).fetchone()
             if not tariff:
                 return False
             try:
@@ -514,19 +702,21 @@ class Shop:
                     return False
             except ValueError:
                 return False
-            # Existing installs may still have several valid invoices for this product.
-            if con.execute("""SELECT 1 FROM orders WHERE user_id=? AND tariff_id=? AND order_kind=? AND id!=?
-                AND provider='stars' AND status IN ('pending','expired') AND checkout_id!='' AND checkout_until>?
-                LIMIT 1""", (user_id, order['tariff_id'], order['order_kind'], order_id, timestamp)).fetchone():
+            if _product_block(con, user_id, order['tariff_id'], timestamp) or _payment_in_progress(con, order, timestamp):
                 return False
-            if order['order_kind'] == 'upgrade':
-                offer = next((item for item in _upgrade_offers_con(con, user_id)
-                              if item['tariff']['id'] == order['tariff_id']), None)
-                if not offer or offer['stars'] > order['amount_stars']:
-                    return False
+            if order['order_kind'] == 'upgrade' and not _upgrade_order_is_current(con, order):
+                return False
             code = order['promo_code']
             if code and not _promo_slot_available(con, order, timestamp, switching_to_stars=True):
                 return False
+            if order['order_kind'] == 'tariff' and con.execute(
+                'SELECT 1 FROM purchases WHERE user_id=? AND tariff_id=? LIMIT 1', (user_id, order['tariff_id']),
+            ).fetchone():
+                promo = con.execute('SELECT discount,discount_percent FROM promos WHERE code=?', (code,)).fetchone()
+                _, stars = price_with_promo(tariff['rub'], tariff['stars'],
+                                            promo['discount'] if promo else 0, promo['discount_percent'] if promo else 0)
+                if stars != order['amount_stars']:
+                    return False
             if deadline is not None and monotonic() >= deadline:
                 return False
             checkout_until = in_seconds(15 * 60)
@@ -615,10 +805,12 @@ class Shop:
         con.execute("""UPDATE purchases SET expires_at=? WHERE order_id=?
             AND (expires_at IS NULL OR expires_at>?)""", (timestamp, order_id, timestamp))
 
-    async def refund_gateway(self, order_id: str, external_id: str) -> bool:
+    async def refund_gateway(self, order_id: str, external_id: str, *, provider: str = '2328') -> bool:
+        if provider not in self.external_providers:
+            raise ShopError('Неизвестный способ оплаты.')
         def txn(con):
-            row = con.execute("""SELECT status FROM orders WHERE id=? AND provider='2328' AND external_id=?
-                AND external_id!=''""", (order_id, external_id)).fetchone()
+            row = con.execute("""SELECT status FROM orders WHERE id=? AND provider=? AND external_id=?
+                AND external_id!=''""", (order_id, provider, external_id)).fetchone()
             if not row or row['status'] not in ('pending', 'expired', 'paid'):
                 return False
             self._finish_refund(con, order_id)
@@ -658,21 +850,34 @@ class Shop:
                 (order_id, provider, timestamp)).fetchone()
             if not order:
                 return False
-            if order['invoice_sending_at']:
-                # Only 2328 supports a repeat of the same provider request.
-                return provider == '2328'
-            if order['promo_code'] and not _promo_slot_available(con, order, timestamp):
-                con.execute("UPDATE orders SET status='expired',expires_at=? WHERE id=?", (timestamp, order_id))
+            if order['order_kind'] == 'micro_offer' and not _micro_offer_for_order(con, order, timestamp):
                 return False
+            if _product_block(con, order['user_id'], order['tariff_id'], timestamp) or _payment_in_progress(con, order, timestamp):
+                return False
+            if order['invoice_sending_at']:
+                return provider in self.retryable_invoice_providers
+            if order['order_kind'] == 'upgrade' and not _upgrade_order_is_current(con, order):
+                return False
+            if order['promo_code']:
+                if not _promo_slot_available(con, order, timestamp, replace_own_external=True):
+                    con.execute("UPDATE orders SET status='expired',expires_at=? WHERE id=?", (timestamp, order_id))
+                    return False
+                con.execute("""UPDATE orders SET status='expired',expires_at=MIN(expires_at,?)
+                    WHERE user_id=? AND id!=? AND promo_code=?
+                      AND provider NOT IN ('stars','manual','admin')
+                      AND status IN ('pending','expired') AND expires_at>?
+                      AND refund_requested_at IS NULL
+                      AND (invoice_sending_at IS NULL OR invoice_failure_at IS NOT NULL)""",
+                    (timestamp, order['user_id'], order_id, order['promo_code'], timestamp))
             con.execute('UPDATE orders SET invoice_sending_at=?,expires_at=MAX(expires_at,?) WHERE id=?',
                         (timestamp, in_seconds(EXTERNAL_INVOICE_TTL_SECONDS), order_id))
             return True
         return await self.db.atomic(txn)
 
-    async def set_external(self, order_id: str, provider: str, external_id: str, url: str,
+    async def set_external(self, order_id: str, provider: str, external_id: str, url: str | None,
                            *, expires_at: str | None = None) -> bool:
         """Bind a verified invoice and return whether checkout is still open."""
-        if not url.startswith('https://') or not external_id:
+        if not external_id or (url is not None and not url.startswith('https://')):
             raise ShopError('Провайдер не выдал безопасную ссылку или номер счёта.')
         def txn(con):
             timestamp = now()
@@ -691,12 +896,12 @@ class Shop:
             if con.execute("""SELECT 1 FROM orders
                 WHERE provider=? AND external_id=? AND id!=? LIMIT 1""", (provider, external_id, order_id)).fetchone():
                 raise ShopError('Дублирующийся ID платежа.')
-            open_checkout = order['status'] == 'pending' and effective_until > timestamp
+            open_checkout = bool(url and order['status'] == 'pending' and effective_until > timestamp)
             next_status = 'pending' if open_checkout else 'expired'
             con.execute(
                 '''UPDATE orders SET external_id=?,payment_url=?,expires_at=?,status=?,invoice_sending_at=NULL
                    WHERE id=?''',
-                (external_id, url, effective_until, next_status, order_id),
+                (external_id, url or '', effective_until, next_status, order_id),
             )
             return open_checkout and not order['refund_requested_at']
         return await self.db.atomic(txn)
@@ -722,6 +927,8 @@ class Shop:
 
     async def settle(self, order_id: str, provider: str, *, external_id: str = '', charge_id: str = '',
                      paid_at: datetime | None = None) -> bool:
+        if provider not in ('stars', 'manual', 'admin') and provider not in self.external_providers:
+            raise ShopError('Неизвестный способ оплаты.')
         payment_time = (paid_at.replace(tzinfo=timezone.utc) if paid_at and paid_at.tzinfo is None else paid_at)
         paid_timestamp = payment_time.astimezone(timezone.utc).isoformat(timespec='seconds') if payment_time else now()
         def txn(con):
@@ -736,14 +943,19 @@ class Shop:
                 # The ledger can repair dates written by an older version during
                 # recovery, without issuing a second purchase or renewing access.
                 evidence_matches = (provider == 'stars' and charge_id and charge_id == row['charge_id']) or (
-                    provider in ('cryptopay', '2328') and external_id and external_id == row['external_id'])
+                    provider in self.external_providers and external_id and external_id == row['external_id'])
                 if row['status'] == 'paid' and payment_time is not None and evidence_matches and row['paid_at'] != paid_timestamp:
-                    con.execute('UPDATE orders SET paid_at=? WHERE id=?', (paid_timestamp, order_id))
+                    available_at = row['partner_available_at']
+                    if available_at and row['paid_at']:
+                        hold = timedelta(seconds=iso_unix(available_at) - iso_unix(row['paid_at']))
+                        available_at = (payment_time.astimezone(timezone.utc) + hold).isoformat(timespec='seconds')
+                    con.execute('UPDATE orders SET paid_at=?,partner_available_at=? WHERE id=?',
+                                (paid_timestamp, available_at, order_id))
                 return False
             allowed = ('review',) if provider == 'manual' else ('pending', 'expired')
             if row['status'] not in allowed:
                 raise ShopError('Заказ не ожидает подтверждения.')
-            if provider in ('2328', 'cryptopay'):
+            if provider in self.external_providers:
                 if not external_id or external_id != row['external_id']:
                     raise ShopError('Платёж не соответствует сохранённому инвойсу.')
                 if con.execute("""SELECT 1 FROM orders WHERE provider=? AND external_id=?
@@ -762,13 +974,59 @@ class Shop:
                 return False
             if provider == 'manual' and not row['external_id']:
                 con.execute('UPDATE orders SET external_id=? WHERE id=?', ('admin-verified', order_id))
+            fee_pct = 0.0
+            net_rub = 0.0
+            eff_partner_id = None
+            partner_share_pct = 0
+            partner_rub = 0.0
+            partner_stars = 0
+            partner_available_at = None
+            if provider != 'admin':
+                cfg_rows = con.execute(
+                    "SELECT key,value FROM settings WHERE key IN ('partner_sbp_fee_pct','partner_crypto_fee_pct','partner_stars_hold_days')"
+                ).fetchall()
+                cfg = {item['key']: item['value'] for item in cfg_rows}
+                if provider == 'stars':
+                    hold_days = int(float(cfg.get('partner_stars_hold_days') or DEFAULT_SETTINGS['partner_stars_hold_days']))
+                else:
+                    fee_key = 'partner_crypto_fee_pct' if provider == 'cryptopay' else 'partner_sbp_fee_pct'
+                    fee_pct = max(0.0, min(95.0, float(cfg.get(fee_key) or DEFAULT_SETTINGS[fee_key])))
+                    net_rub = float((Decimal(row['amount_rub']) * (Decimal('100') - Decimal(str(fee_pct))) / Decimal('100')).quantize(
+                        Decimal('0.01'), rounding=ROUND_HALF_UP))
+                    hold_days = 0
+                if row['partner_id']:
+                    partner = con.execute("SELECT share_pct,status FROM partners WHERE user_id=?",
+                                          (row['partner_id'],)).fetchone()
+                    if partner and partner['status'] == 'active':
+                        eff_partner_id = row['partner_id']
+                        partner_share_pct = int(partner['share_pct'])
+                        if provider == 'stars':
+                            partner_stars = int((Decimal(row['amount_stars']) * Decimal(partner_share_pct) / Decimal('100')).quantize(
+                                Decimal('1'), rounding=ROUND_HALF_UP))
+                            base_dt = (payment_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
+                            partner_available_at = (base_dt + timedelta(days=max(0, hold_days))).isoformat(timespec='seconds')
+                        else:
+                            partner_rub = float((Decimal(str(net_rub)) * Decimal(partner_share_pct) / Decimal('100')).quantize(
+                                Decimal('0.01'), rounding=ROUND_HALF_UP))
+                            partner_available_at = paid_timestamp
             try:
-                con.execute('''UPDATE orders SET status='paid',paid_at=?,charge_id=? WHERE id=?''',
-                            (paid_timestamp, charge_id, order_id))
+                con.execute('''UPDATE orders SET status='paid',paid_at=?,charge_id=?,
+                    partner_id=?,partner_share_pct=?,fee_pct=?,net_rub=?,partner_rub=?,partner_stars=?,partner_available_at=?
+                    WHERE id=?''',
+                    (paid_timestamp, charge_id, eff_partner_id, partner_share_pct, fee_pct, net_rub,
+                     partner_rub, partner_stars, partner_available_at, order_id))
             except sqlite3.IntegrityError as exc:
                 raise ShopError('Дублирующийся ID платежа.') from exc
             # Previously issued invoices may contain out-of-range durations.
-            expires = until(max(0, min(row['duration_days'], MAX_DURATION_DAYS)))
+            days = max(0, min(row['duration_days'], MAX_DURATION_DAYS))
+            expires = until(days)
+            if days and provider != 'admin' and row['tariff_id'] is not None:
+                previous = con.execute(
+                    'SELECT MAX(p.expires_at) ' + _ACTIVE_PRODUCT,
+                    (row['user_id'], row['tariff_id'], now()),
+                ).fetchone()[0]
+                if previous:
+                    expires = (parse_date(previous) + timedelta(days=days)).isoformat(timespec='seconds')
             cur = con.execute('''INSERT INTO purchases(order_id,user_id,tariff_id,title,started_at,expires_at)
                              VALUES(?,?,?,?,?,?)''', (order_id, row['user_id'], row['tariff_id'], row['title'], now(), expires))
             for ch in bind_order_channels(con, row):
@@ -796,37 +1054,51 @@ class Shop:
             (user_id, purchase_id))
 
     async def purchase_grants(self, purchase_id: int):
-        return await self.db.read('''SELECT g.*, l.url AS shared_url FROM grants g
+        return await self.db.read('''SELECT g.*, COALESCE(c.url, l.url) AS shared_url,
+            COALESCE(wc.title, '') AS channel_title FROM grants g
             LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
+            LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+            LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
             WHERE g.purchase_id=? ORDER BY g.chat_id''', (purchase_id,), many=True)
 
     async def statistics(self):
         """Internal ground-truth counters for administration and tests."""
         def read():
+            timestamp = now()
             with self.db.connect() as con:
                 return {
                     'users': con.execute('SELECT COUNT(*) FROM users').fetchone()[0],
-                    'paid': con.execute("SELECT COUNT(*) FROM orders WHERE status='paid' AND provider!='admin'").fetchone()[0],
+                    'paid': con.execute("""SELECT COUNT(*) FROM orders WHERE status='paid' AND provider!='admin'
+                        AND refund_requested_at IS NULL""").fetchone()[0],
                     'pending': con.execute("SELECT COUNT(*) FROM orders WHERE status IN ('pending','review')").fetchone()[0],
-                    'grants': con.execute("""SELECT COUNT(*) FROM grants g JOIN purchases p ON p.id=g.purchase_id
-                        JOIN orders o ON o.id=p.order_id
-                        LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
+                    'grants': con.execute("""WITH active AS (
+                        SELECT p.id, o.delivery_urls FROM purchases p JOIN orders o ON o.id=p.order_id
                         WHERE o.status='paid' AND o.refund_requested_at IS NULL AND p.revoked_by_admin=0
-                          AND g.state NOT IN ('expired','revoked')
-                          AND (g.state IN ('ready','joined') OR l.url IS NOT NULL)
-                          AND (p.expires_at IS NULL OR p.expires_at>?)""",
-                        (now(),)).fetchone()[0],
+                          AND (p.expires_at IS NULL OR p.expires_at>?)
+                    )
+                    SELECT (SELECT COUNT(*) FROM grants g JOIN active a ON a.id=g.purchase_id
+                            LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
+                            LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+                            WHERE g.state NOT IN ('expired','revoked')
+                              AND (g.state='joined' OR l.url IS NOT NULL OR c.url IS NOT NULL
+                                   OR (g.state='ready' AND g.invite_url!='' AND g.invite_expires_at>?)))
+                         + (SELECT COALESCE(SUM(json_array_length(delivery_urls)),0) FROM active)""",
+                        (timestamp, timestamp)).fetchone()[0],
                 }
         return await asyncio.to_thread(read)
 
     async def get_recent_purchases(self, limit: int = 3) -> list[tuple[str, str]]:
         rows = await self.db.read("""SELECT title, paid_at FROM orders
-            WHERE status='paid' AND provider!='admin' AND order_kind IN ('tariff', 'upgrade') AND paid_at IS NOT NULL
+            WHERE status='paid' AND provider!='admin' AND refund_requested_at IS NULL
+              AND order_kind IN ('tariff', 'upgrade') AND paid_at IS NOT NULL
             ORDER BY paid_at DESC,rowid DESC LIMIT ?""", (limit,), many=True)
         current = datetime.now(timezone.utc)
         result = []
         for row in rows:
-            seconds = max(0, int((current - parse_date(row['paid_at'])).total_seconds()))
+            paid_at = parse_date(row['paid_at'])
+            if paid_at is None:
+                continue
+            seconds = max(0, int((current - paid_at).total_seconds()))
             if seconds < 60:
                 ago = 'только что'
             elif seconds < 3600:
@@ -841,16 +1113,30 @@ class Shop:
     async def get_stats_data(self) -> dict:
         current = datetime.now(timezone.utc)
         started = await self.db.setting('project_started_at')
-        start = parse_date(started['value']) if started and started['value'] else current
-        today = await self.db.read("SELECT COUNT(*) AS c FROM users WHERE created_at>=?",
-                                   (current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),))
-        popular = await self.db.read("""SELECT t.title FROM orders o JOIN tariffs t ON t.id=o.tariff_id
-            WHERE o.status='paid' AND o.provider!='admin'
-            GROUP BY o.tariff_id ORDER BY COUNT(*) DESC, o.tariff_id LIMIT 1""")
+        start = parse_date((started or {}).get('value')) or current
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        totals = await self.db.read("""WITH sales AS (
+            SELECT o.tariff_id, COALESCE(t.title, o.title) AS title, o.paid_at
+            FROM orders o LEFT JOIN tariffs t ON t.id=o.tariff_id
+            WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+              AND o.order_kind IN ('tariff','upgrade') AND o.paid_at IS NOT NULL
+        ), recent AS (SELECT * FROM sales WHERE paid_at>=:month),
+           today AS (SELECT * FROM recent WHERE paid_at>=:midnight)
+        SELECT (SELECT COUNT(*) FROM sales) AS all_time,
+               (SELECT COUNT(*) FROM recent) AS last_month,
+               (SELECT title FROM recent GROUP BY tariff_id,title ORDER BY COUNT(*) DESC,title LIMIT 1) AS popular,
+               (SELECT COUNT(*) FROM users WHERE created_at>=:midnight) AS users_today,
+               (SELECT COUNT(*) FROM today) AS sales_today,
+               (SELECT title FROM today GROUP BY tariff_id,title ORDER BY COUNT(*) DESC,title LIMIT 1) AS popular_today""",
+            {'month': (current - timedelta(days=30)).isoformat(timespec='seconds'), 'midnight': midnight})
         return {
             'days_working': max(0, (current - start).days),
-            'new_users_today': today['c'],
-            'popular_category': popular['title'] if popular else 'Пока нет покупок',
+            'sales_total': totals['all_time'],
+            'sales_last_30_days': totals['last_month'],
+            'popular_last_30_days': totals['popular'],
+            'new_users_today': totals['users_today'],
+            'sales_today': totals['sales_today'],
+            'popular_category': totals['popular_today'] or 'Пока нет покупок',
             'recent_purchases': await self.get_recent_purchases(),
         }
 

@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from functools import partial, wraps
 import json
 import logging
 import re
+from time import monotonic
+from types import SimpleNamespace
 
 from aiogram import Router, Bot, F
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.filters import Command, Filter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
-from aiogram.types import CallbackQuery, Message, MessageOriginChannel
+from aiogram.types import CallbackQuery, InputRichMessage, Message, MessageOriginChannel
 from aiohttp import ClientError
 
 from .admin_ui import GRANT_STATUS, ORDER_STATUS, PAGE_SIZE, PROVIDERS, form_nav, order_amount, pager, screen, short_date
@@ -22,22 +25,39 @@ from .pushes import (
     push_settings, resolve_shared_promo, safe_send_media, safe_send_push_text,
     send_promo_push_to_user, send_review_push_to_user,
 )
-from .analytics import CAMPAIGNS, campaign_summary, checkout_summary, funnel_summary, product_sales
+from .analytics import (
+    CAMPAIGNS, CAMPAIGN_WINDOW_DAYS, TOUCH_WINDOW_DAYS, acquisition_summary, behavior_insights_report,
+    campaign_summary, checkout_summary, owner_pnl_summary, payment_breakdown, payment_methods_funnel,
+    product_sales, report_cutoff, request_cutoff, screen_views_summary, tariff_deep_dive, tariff_preview_views_report,
+    storefront_conversion_summary, tariff_views_report, users_origin_summary, via_greeting_sql,
+)
 from .config import Config
-from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, in_seconds, now, reviews_visible
-from .live_stats import get_live_tariff_buyers
+from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, reviews_visible
+from .experiments import EXPERIMENT_DAYS, VARIANTS, change_experiment
+from .media_export import SCREEN_TITLES, export_project_media
+from .micro_offers import MICRO_FIELDS, micro_offer_text, micro_settings
+from .owner_reports import (
+    ISSUE_LABELS, REQUEST_RATE_RUB, TRAFFIC_DAYS, experiment_results, order_issue_counts, order_issues,
+    owner_sales_funnel, traffic_revenue,
+)
 from .payments import GatewayError, Payments
 from .service import (
     MAX_DURATION_DAYS, Shop, ShopError, bind_order_channels, channels_of, parse_date, promo_discount_label, promo_has_discount,
-    tariff_delivery, tariff_tier_kind, telegram_links,
+    tariff_delivery, tariff_tier_kind, telegram_links, upgrade_config, upgrade_settings,
 )
 from .access import AccessManager, validate_sale_channels
 from .greetings import inspect_channel
+from .storefront import INLINE_LAYOUT, LAYOUT_LABELS, LAYOUT_SETTING, selected_layout
 from .ui import (
-    MEDIA_TYPES, cb, kb, esc, duration, fmt_rub, has_product_photo, is_https_url, is_menu_navigation_text,
-    product_text, rendered_section, send_section, send_text, tariff_view_media, validate_section_html,
+    MEDIA_TYPES, button_tariff_name, cb, kb, esc, link, duration, fmt_money, fmt_rub, has_product_photo, is_https_url,
+    is_menu_navigation_text, product_text, rendered_section, rich_paragraphs, rich_table, send_section, send_text,
+    tariff_section, tariff_view_media, validate_section_html,
 )
-from .handlers_user import refunded_stars, successful_stars
+from .handlers_admin_partners import partner_admin_router
+from .handlers_user import (
+    _send_checkout_screen, _send_profile, refunded_stars, render_help_message, render_home, render_info, render_stats,
+    send_review_gallery, show_catalog, successful_stars,
+)
 
 log = logging.getLogger(__name__)
 router = Router(name='administration')
@@ -57,6 +77,7 @@ class IsAdmin(Filter):
 
 router.message.filter(F.chat.type == 'private', IsAdmin())
 router.callback_query.filter(F.message.chat.type == 'private', IsAdmin())
+router.include_router(partner_admin_router)
 
 
 @router.message.outer_middleware()
@@ -67,11 +88,12 @@ async def clear_admin_form(handler, event, data):
     if config and user and user.id in config.admin_ids:
         state = data.get('state')
         current_state = (await state.get_state()) if state else None
-        in_admin_state = bool(current_state and current_state.startswith('AdminState:'))
+        in_admin_state = bool(current_state and current_state.startswith(('AdminState:', 'AdminPartnerState:')))
         should_clear = False
         if isinstance(event, CallbackQuery):
             cb_data = event.data or ''
-            if cb_data != 'adm:sendbroadcast' and not cb_data.startswith('adm:newt:back:'):
+            if (cb_data not in ('adm:sendbroadcast', 'adm:rpush:done')
+                    and not cb_data.startswith(('adm:newt:back:', 'adm:prt:paybtn:'))):
                 if cb_data.startswith('adm:') or in_admin_state:
                     should_clear = True
         elif isinstance(event, Message):
@@ -85,6 +107,9 @@ async def clear_admin_form(handler, event, data):
 
 
 class AdminState(StatesGroup):
+    traffic_invite = State()
+    payment_support_reply = State()
+    correct_access_link = State()
     tariff_field = State()
     tariff_new = State()
     tariff_media = State()
@@ -102,7 +127,9 @@ class AdminState(StatesGroup):
     purchase_links = State()
     crypto_token = State()
     promo_push_field = State()
+    micro_offer_field = State()
     review_add = State()
+    review_uploaded = State()
     review_caption = State()
     review_push_field = State()
 
@@ -126,7 +153,7 @@ SECTION_HINTS = {
     'join_welcome': 'Сообщение в ЛС сразу после подачи заявки в открытый канал («Приветка»).',
     'catalog': 'Шапка над кнопками тарифов в разделе «🔞 Каталог фуллов».',
     'help': 'Экран «💬 Помощь».',
-    'info': 'Экран «💎 Гарантии клуба» в нижнем меню.',
+    'info': 'Экран «💎 О клубе» в главном меню.',
     'profile': 'Только медиа-баннер над личным кабинетом (текст профиля собирается автоматически).',
     'payment': 'Только медиа-баннер на шаге оплаты (сумма и тариф подставляются автоматически).',
     'stats': 'Только медиа-баннер для экрана «🔥 Live-покупки».',
@@ -166,32 +193,17 @@ def _tariff_caption_warning(tariff: dict) -> str:
     """Warn admin if product card or preview text exceeds Telegram's 950 UTF-16 caption budget."""
     warnings = []
     if has_product_photo(tariff):
-        card_len = _utf16_len(product_text(tariff, tariff['stars'], buyers=1000))
+        card_len = _utf16_len(product_text(tariff, tariff['stars']))
         if card_len > 950:
             warnings.append(f'Карточка: {card_len}/950')
     prev_id, prev_type = tariff_view_media(tariff, details=True)
     if prev_id and prev_type in MEDIA_TYPES:
-        prev_len = _utf16_len(product_text(tariff, tariff['stars'], buyers=None))
+        prev_len = _utf16_len(product_text(tariff, tariff['stars'], details=True))
         if prev_len > 950:
             warnings.append(f'Что внутри: {prev_len}/950')
     if not warnings:
         return ''
     return f"⚠️ Превышен лимит подписи с медиа ({', '.join(warnings)}) — текст уйдёт 2-м сообщением."
-
-
-def _tariff_rate_warning(tariff: dict) -> str:
-    """Warn admin if Stars price diverges significantly from the store's ~1.92 RUB/Star rate."""
-    rub = int(tariff.get('rub') or 0)
-    stars = int(tariff.get('stars') or 0)
-    if rub < 20 or stars <= 0:
-        return ''
-    rec = max(1, round(rub / 1.92 / 5) * 5) if rub >= 30 else max(1, round(rub / 1.92))
-    if abs(stars - rec) / max(rec, 1) > 0.15:
-        return (
-            f"⚠️ Перекос цены в Stars: <b>{fmt_rub(stars)} ⭐</b> при <b>{fmt_rub(rub)} ₽</b> "
-            f"(по стандартному курсу ~1.92 ₽/⭐ обычно ~<b>{fmt_rub(rec)} ⭐</b>)."
-        )
-    return ''
 
 
 def _section_variables_hint(section: str) -> str:
@@ -209,13 +221,13 @@ def _section_variables_hint(section: str) -> str:
 def _section_length_line(text: str, has_media: bool) -> str:
     length = _utf16_len(text)
     if length > 950:
-        status = ('⚠️ с баннером кнопки уйдут вторым сообщением (лимит 950)'
-                  if has_media else '⚠️ длиннее 950 (если добавите баннер, пост разобьётся на два)')
+        status = ('В обычном режиме баннер будет отдельным сообщением'
+                  if has_media else 'При добавлении баннера обычный режим покажет его отдельно')
     elif has_media:
         status = '✅ уместится в один пост с баннером (лимит 950)'
     else:
         status = '✅ до 950 (подойдёт и для поста с баннером)'
-    return f'📏 Длина: <b>{length} / 950</b> · {status}'
+    return f'📏 Длина: <b>{length} / 950</b> для обычного режима · {status}'
 
 
 def _extract_section_html(message: Message) -> str:
@@ -235,21 +247,25 @@ def _extract_caption_html(message: Message) -> str:
         return getattr(message, 'html_text', None) or text
     return text
 
-FIELD_NAMES = {'title': 'Название', 'description': 'Описание', 'rub': 'Цена ₽ (Crypto / база скидки)',
-               'stars': 'Цена Stars', 'duration_days': 'Срок (0=бессрочно)',
+FIELD_NAMES = {'title': 'Название', 'description': 'Описание', 'rub': 'Цена в рублях',
+               'stars': 'Цена в Stars', 'duration_days': 'Срок (0=бессрочно)',
                'channel_ids': 'Каналы', 'preview_description': 'Что внутри?'}
 
 
-def home_kb(review: int, delivery: int):
+def home_kb(partner_alerts: int = 0, issues: int = 0):
+    prt_label = f'🤝 Партнёры · {partner_alerts}' if partner_alerts else '🤝 Партнёры'
     return kb(
-        (cb(f'🧾 На проверке · {review}', 'adm:orders:review:0', style='primary' if review else None),
-         cb(f'⚠️ Выдача · {delivery}', 'adm:orders:delivery:0', style='danger' if delivery else None)),
-        (cb('💳 Заказы', 'adm:orders'), cb('💰 Платежи', 'adm:payments'), cb('👥 Пользователи', 'adm:users')),
-        (cb('📦 Товары', 'adm:tariffs'), cb('🔑 Доступы', 'adm:grants')),
-        (cb('👋 Приветка', 'adm:greetings', style='primary'), cb('🖼 Тексты и баннеры', 'adm:sections')),
+        (cb('📊 Воронка продаж', 'adm:salesflow:1', style='primary'),
+         cb(f'⚠️ Что проверить · {issues}', 'adm:issues', style='danger' if issues else None)),
+        (cb('📊 Аналитика', 'adm:stats', style='primary'), cb('📈 Воронка заявок', 'adm:funnel:7:0')),
+        (cb('💳 Заказы', 'adm:orders'), cb('🔑 Доступы', 'adm:grants')),
+        (cb('📦 Товары', 'adm:tariffs'), cb('👥 Пользователи', 'adm:users')),
+        (cb('🖼 Загрузить медиа', 'adm:media', style='primary'), cb('📝 Тексты', 'adm:sections')),
         (cb('🎫 Промокоды', 'adm:promos'), cb('📢 Рассылка', 'adm:broadcast')),
-        (cb('🎁 Пуши промокода', 'adm:ppush'), cb('⭐ Пуши отзывов', 'adm:rpush')),
-        (cb('📊 Аналитика', 'adm:stats'), cb('📈 Воронка', 'adm:funnel:7:0'), cb('📋 Журнал', 'adm:audit')),
+        (cb('⭐ Отзывы', 'adm:rpush'), cb('🎁 Автопуши', 'adm:ppush')),
+        (cb('⭐ Скрытый микрооффер', 'adm:micro'), cb('🎨 Оформление', 'adm:layout')),
+        (cb('💰 Платежи', 'adm:payments'), cb('📋 Журнал', 'adm:audit')),
+        (cb('👋 Приветка', 'adm:greetings'), cb(prt_label, 'adm:prt', style='primary' if partner_alerts else None)),
         (cb('🩺 Готовность', 'adm:health'), cb('⚙️ Настройки', 'adm:settings')),
         (cb('🔄 Обновить', 'adm:home'), cb('Закрыть', 'adm:close')),
     )
@@ -260,20 +276,38 @@ DELIVERY_CONDITION = """o.status='paid' AND o.refund_requested_at IS NULL AND o.
 )"""
 
 
-async def sales_summary(db: Database, days: int):
-    cutoff = in_seconds(-days * 86400)
-    return await db.read("""SELECT COUNT(*) AS paid,
+async def sales_summary(db: Database, days: int | None, *, source: str = 'all'):
+    cutoff = report_cutoff(days)
+    source_filter = (
+        'AND partner_id IS NULL' if source == 'owner'
+        else 'AND partner_id IS NOT NULL' if source == 'partner'
+        else ''
+    )
+    user_filter = (
+        "AND source_kind!='partner'" if source == 'owner'
+        else "AND source_kind='partner'" if source == 'partner'
+        else ''
+    )
+    return await db.read(f"""SELECT COUNT(*) AS paid,
+        COUNT(DISTINCT user_id) AS buyers,
         COALESCE(SUM(CASE WHEN provider='stars' THEN amount_stars ELSE 0 END),0) AS stars,
         COALESCE(SUM(CASE WHEN provider!='stars' THEN amount_rub ELSE 0 END),0) AS rub,
-        (SELECT COUNT(*) FROM users WHERE created_at>=?) AS new_users
-        FROM orders WHERE status='paid' AND provider!='admin' AND refund_requested_at IS NULL AND paid_at>=?""", (cutoff, cutoff))
+        (SELECT COUNT(*) FROM users WHERE created_at>=? {user_filter}) AS new_users
+        FROM orders WHERE status='paid' AND provider!='admin' AND refund_requested_at IS NULL AND paid_at>=? {source_filter}""",
+        (cutoff, cutoff))
 
 
 async def admin_home(target: Message | CallbackQuery, db: Database):
     sales = await sales_summary(db, 1)
+    requests = await db.owner_acquisition_requests(request_cutoff(1))
+    issues = await order_issue_counts(db)
+    issue_total = sum(issues.values())
     queue = await db.read(f"""SELECT
         (SELECT COUNT(*) FROM orders WHERE status='review') AS review,
         (SELECT COUNT(*) FROM orders o WHERE {DELIVERY_CONDITION}) AS delivery,
+        (SELECT COUNT(*) FROM partner_applications WHERE status='new')
+         + (SELECT COUNT(*) FROM partner_payout_requests WHERE status='open')
+         + (SELECT COUNT(*) FROM partner_tickets WHERE replied_at IS NULL) AS partner_alerts,
         (SELECT COUNT(*) FROM users) AS users,
         (SELECT value='1' FROM settings WHERE key='greeting_enabled') AS greeting,
         (SELECT value FROM settings WHERE key='support_url') AS support,
@@ -287,14 +321,33 @@ async def admin_home(target: Message | CallbackQuery, db: Database):
         f"<b>🛡 {esc(queue['name'] or DEFAULT_PROJECT_NAME)} · Панель управления</b>\n\n"
         f"<b>За последние 24 часа</b>\n"
         f"Продажи · <b>{sales['paid']}</b> · {sales['stars']} ⭐ · {sales['rub']} ₽\n"
-        f"Новые пользователи · <b>{sales['new_users']}</b> (всего {queue['users']})\n\n"
+        f"Мои заявки · <b>{fmt_rub(requests)}</b>\n"
+        f"Добавлены в базу · <b>{sales['new_users']}</b> (всего {queue['users']})\n\n"
         f"<b>Требует внимания</b>\n"
-        f"На проверке · <b>{queue['review']}</b> · в очереди выдачи · <b>{queue['delivery']}</b>\n\n"
+        f"На проверке · <b>{queue['review']}</b> · в очереди выдачи · <b>{queue['delivery']}</b>\n"
+        + (f"Ошибки создания счёта · <b>{issues['invoice']}</b>\n" if issues['invoice'] else '')
+        + (f"🤝 Заявки / выплаты партнёров · <b>{queue['partner_alerts']}</b>\n" if queue['partner_alerts'] else '')
+        + "\n"
         f"👋 Приветка · <b>{'включена' if queue['greeting'] else 'выключена'}</b>\n"
         f"💬 Поддержка · <b>{support_status}</b>\n"
         f"❓ Помощь · <b>{'скрыта' if queue['help_visible'] == '0' else 'открыта'}</b>"
     )
-    await screen(target, text, reply_markup=home_kb(queue['review'], queue['delivery']))
+    rich = (f'<h2>{esc(queue["name"] or DEFAULT_PROJECT_NAME)} · Управление</h2>'
+            '<h3>За 24 часа</h3>' + rich_table([
+                ('Оплачено заказов', sales['paid']),
+                ('Выручка', f'{sales["stars"]} ⭐ · {fmt_rub(sales["rub"])} ₽'),
+                ('Мои заявки', fmt_rub(requests)),
+                ('Добавлены в базу', sales['new_users']),
+                ('Всего пользователей', queue['users']),
+            ]) + '<h3>Требует внимания</h3>' + rich_table([
+                ('На проверке', queue['review']),
+                ('В очереди выдачи', queue['delivery']),
+                ('Ошибки создания счёта', issues['invoice']),
+                ('Партнёрка (заявки/выплаты)', queue['partner_alerts']),
+            ]) + (f'<footer>Поддержка {support_status} · Приветка {"вкл." if queue["greeting"] else "выкл."}'
+                  f' · Помощь {"скрыта" if queue["help_visible"] == "0" else "открыта"}</footer>'))
+    await screen(target, text, reply_markup=home_kb(queue['partner_alerts'], issue_total),
+                 rich_html=rich)
 
 
 @router.message(Command('admin'))
@@ -303,6 +356,109 @@ async def admin_command(message: Message, state: FSMContext, db: Database):
     _clear_broadcast_albums(message.from_user.id)
     await state.clear()
     await admin_home(message, db)
+
+
+@router.callback_query(F.data.regexp(r'^adm:paysupport:[0-9]{1,18}$'))
+async def start_support_reply(call: CallbackQuery, state: FSMContext, db: Database):
+    ticket_id = int(call.data.rpartition(':')[2])
+    ticket = await db.read('SELECT replied_at FROM payment_support_tickets WHERE id=?', (ticket_id,))
+    if not ticket or ticket['replied_at']:
+        return await call.answer('Обращение уже обработано или не найдено.', show_alert=True)
+    await state.set_state(AdminState.payment_support_reply)
+    await state.update_data(ticket_id=ticket_id)
+    await call.answer()
+    await call.message.answer(f'Напишите ответ на обращение №{ticket_id}.',
+                              reply_markup=form_nav('Отменить', 'adm:home'))
+
+
+@router.message(AdminState.payment_support_reply, ~F.text.startswith('/'))
+async def send_support_reply(message: Message, state: FSMContext, db: Database, bot: Bot):
+    body = (message.text or '').strip()
+    if not body or _utf16_len(body) > 3000:
+        return await message.answer('Напишите ответ текстом до 3000 символов.')
+    ticket_id = (await state.get_data())['ticket_id']
+    stamp = now()
+
+    def claim(con):
+        return con.execute("""UPDATE payment_support_tickets SET replied_at=?
+            WHERE id=? AND replied_at IS NULL RETURNING user_id""", (stamp, ticket_id)).fetchone()
+
+    ticket = await db.atomic(claim)
+    if not ticket:
+        await state.clear()
+        return await message.answer('На обращение уже ответили.')
+    try:
+        await bot.send_message(ticket['user_id'], f'🛟 Ответ на обращение №{ticket_id}\n\n{body}',
+                               parse_mode=None, request_timeout=5)
+    except (TelegramAPIError, TimeoutError):
+        await db.execute('UPDATE payment_support_tickets SET replied_at=NULL WHERE id=? AND replied_at=?',
+                         (ticket_id, stamp))
+        return await message.answer('Ответ не подтверждён Telegram. Повторите отправку или отмените.')
+    await state.clear()
+    await message.answer('Ответ отправлен покупателю.')
+
+
+@router.callback_query(F.data.regexp(r'^adm:fixlink:[0-9]{1,18}$'))
+async def start_link_correction(call: CallbackQuery, db: Database, state: FSMContext):
+    report_id = int(call.data.rpartition(':')[2])
+    report = await db.read("""SELECT p.title,g.chat_id FROM access_link_reports r JOIN grants g ON g.id=r.grant_id
+        JOIN purchases p ON p.id=g.purchase_id WHERE r.id=? AND r.corrected_at IS NULL""", (report_id,))
+    if not report:
+        return await call.answer('Обращение закрыто или не найдено.', show_alert=True)
+    await state.set_state(AdminState.correct_access_link)
+    await state.update_data(report_id=report_id)
+    await call.answer()
+    await call.message.answer(
+        f"Пришлите ссылку с заявкой для «{esc(report['title'])}» (<code>{report['chat_id']}</code>). "
+        'Она будет выдана только этому покупателю.', reply_markup=form_nav('Отменить', 'adm:home'))
+
+
+@router.message(AdminState.correct_access_link, ~F.text.startswith('/'))
+async def save_link_correction(message: Message, state: FSMContext, db: Database, shop: Shop, bot: Bot):
+    try:
+        url = private_join_link((message.text or '').strip())
+    except ValueError as exc:
+        return await message.answer(esc(exc))
+    report_id = (await state.get_data())['report_id']
+
+    def save(con):
+        report = con.execute("""SELECT g.id AS grant_id,g.user_id,p.title,g.chat_id
+            FROM access_link_reports r JOIN grants g ON g.id=r.grant_id JOIN purchases p ON p.id=g.purchase_id
+            JOIN orders o ON o.id=p.order_id
+            WHERE r.id=? AND r.corrected_at IS NULL AND p.revoked_by_admin=0
+              AND o.status='paid' AND o.refund_requested_at IS NULL
+              AND g.state NOT IN ('expired','revoked') AND (p.expires_at IS NULL OR p.expires_at>?)""",
+            (report_id, now())).fetchone()
+        if report:
+            if con.execute('SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?',
+                           (url, report['chat_id'])).fetchone():
+                raise ShopError('Эта ссылка сохранена для другого канала. Проверьте правильную ссылку.')
+            con.execute("""INSERT INTO corrected_access_links(grant_id,url) VALUES(?,?)
+                ON CONFLICT(grant_id) DO UPDATE SET url=excluded.url""", (report['grant_id'], url))
+        return report
+
+    async with shop.delivery_lock:
+        try:
+            async with shop.entitlement_lock:
+                report = await db.atomic(save)
+        except ShopError as exc:
+            return await message.answer(esc(exc))
+        if not report:
+            await state.clear()
+            return await message.answer('Обращение закрыто или доступ уже закончился.')
+        try:
+            await bot.send_message(
+                report['user_id'], f"Извини, предыдущая ссылка для «{esc(report['title'])}» была неверной. "
+                'Администратор прислал правильную ссылку для твоего доступа.',
+                reply_markup=kb((link('🔗 Войти в канал', url, style='success'),)),
+                request_timeout=5,
+            )
+        except (TelegramAPIError, TimeoutError):
+            return await message.answer('Ссылка обновлена в «Моих доступах». Отправка не подтверждена, можно повторить.')
+        await db.execute('UPDATE access_link_reports SET corrected_at=? WHERE id=?', (now(), report_id))
+    await db.audit(message.from_user.id, 'correct_access_link', str(report['grant_id']))
+    await state.clear()
+    await message.answer('Исправленная ссылка отправлена покупателю.')
 
 
 @router.message(F.successful_payment)
@@ -329,129 +485,1171 @@ async def close_callback(call: CallbackQuery, state: FSMContext):
     await call.answer()
     try:
         await call.message.delete()
-    except Exception:
-        await call.message.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        if call.message.rich_message:
+            await call.message.edit_text(rich_message=InputRichMessage(html='<p>Панель управления закрыта.</p>'),
+                                         parse_mode=None)
+        else:
+            await call.message.edit_reply_markup(reply_markup=None)
 
 
 @router.callback_query(F.data == 'adm:stats')
-@router.callback_query(F.data.regexp(r'^adm:stats:(1|7|30)$'))
+@router.callback_query(F.data.regexp(r'^adm:stats:(1|7|30|all)(?::(all|owner|partner))?$'))
 async def stats(call: CallbackQuery, db: Database, shop: Shop):
     await call.answer()
-    days = int(call.data.split(':')[-1]) if call.data.count(':') == 2 else 7
-    sales = await sales_summary(db, days)
+    parts = call.data.split(':')
+    period = parts[2] if len(parts) >= 3 else '7'
+    source = parts[3] if len(parts) >= 4 else 'all'
+    days = period_days(period)
+    sales = await sales_summary(db, days, source=source)
     totals = await shop.statistics()
-    checkout = await checkout_summary(db, days)
-    text = (f"<b>📊 Аналитика · {days} дн.</b>\n\n"
-            f"Оплачено заказов · <b>{sales['paid']}</b>\n"
-            f"Выручка Stars · <b>{sales['stars']} ⭐</b>\n"
-            f"Выручка в рублях · <b>{sales['rub']} ₽</b>\n"
-            f"Новых пользователей · <b>{sales['new_users']}</b>\n\n"
+    checkout = await checkout_summary(db, days, source=source)
+    payments = {row['stage']: row for row in await payment_breakdown(db, days, source=source)}
+    first = payments.get('first', {}).get('payments', 0)
+    repeat = payments.get('repeat', {}).get('payments', 0)
+    repeat_buyers = payments.get('repeat', {}).get('buyers', 0)
+    source_tag = {'all': '', 'owner': ' · Мой трафик', 'partner': ' · Партнёры'}[source]
+    heading = f'📊 Аналитика{source_tag} · {REPORT_PERIODS[period]}'
+    note = ('Первая оплата определяется по всей истории. Возвраты и ручные выдачи исключены. '
+            'Воронка учитывает пользователей, начавших за выбранный период.')
+    text = (f"<b>{heading}</b>\n\n"
+            f"Оплачено заказов · <b>{fmt_rub(sales['paid'])}</b>\n"
+            f"Уникальных покупателей · <b>{fmt_rub(sales['buyers'])}</b>\n"
+            f"Первые оплаты · <b>{fmt_rub(first)}</b>\n"
+            f"Повторные оплаты · <b>{fmt_rub(repeat)}</b> от {fmt_rub(repeat_buyers)} покупателей\n"
+            f"Выручка Stars (Gross) · <b>{fmt_rub(sales['stars'])} ⭐</b>\n"
+            f"Выручка в рублях (Gross) · <b>{fmt_rub(sales['rub'])} ₽</b>\n"
+            f"Добавлены в базу · <b>{fmt_rub(sales['new_users'])}</b>\n\n"
             f"<b>Воронка новых пользователей</b>\n"
-            f"Запустили бота · <b>{checkout['started']}</b>\n"
-            f"Получили счёт · <b>{checkout['checkout']}</b> · {conversion(checkout['checkout'], checkout['started'])}\n"
-            f"Купили · <b>{checkout['bought']}</b> · {conversion(checkout['bought'], checkout['checkout'])} от получивших счёт\n"
+            f"Запустили бота · <b>{fmt_rub(checkout['started'])}</b>\n"
+            f"Открывали товар или оплату · <b>{fmt_rub(checkout['viewed'])}</b> · {conversion(checkout['viewed'], checkout['started'])}\n"
+            f"Получили счёт · <b>{fmt_rub(checkout['checkout'])}</b> · {conversion(checkout['checkout'], checkout['started'])}\n"
+            f"Купили · <b>{fmt_rub(checkout['bought'])}</b> · {conversion(checkout['bought'], checkout['checkout'])} от получивших счёт\n"
             f"Конверсия из запуска в покупку · <b>{conversion(checkout['bought'], checkout['started'])}</b>\n\n"
-            f"Всего пользователей в базе · <b>{totals['users']}</b>\n"
-            f"Выдано и готово приглашений · <b>{totals['grants']}</b>\n\n"
-            "Возвраты и ручные выдачи исключены из продаж.")
-    await screen(call, text, reply_markup=kb(
-        tuple(cb(label, f'adm:stats:{value}', style='primary' if value == days else None)
-              for value, label in ((1, '24 часа'), (7, '7 дней'), (30, '30 дней'))),
-        (cb('👋 Воронка по заявкам', f'adm:funnel:{days}:0'), cb('📦 Продажи товаров', f'adm:products:{days}:0')),
-        (cb('📈 Конверсия дожимов', f'adm:campaigns:{days}'),),
-        (cb('🏠 Главное меню', 'adm:home'),)))
+            f"<b>База проекта (всего)</b>\n"
+            f"Всего пользователей в базе · <b>{fmt_rub(totals['users'])}</b>\n"
+            f"Доступы со входом или готовой ссылкой · <b>{fmt_rub(totals['grants'])}</b>\n\n")
+    rich = f'<h2>{heading}</h2><h3>Продажи (Gross)</h3>' + rich_table([
+        ('Заказы', fmt_rub(sales['paid'])),
+        ('Покупатели', fmt_rub(sales['buyers'])),
+        ('Первые оплаты', fmt_rub(first)),
+        ('Повторные оплаты', fmt_rub(repeat)),
+        ('Покупатели с повторной оплатой', fmt_rub(repeat_buyers)),
+        ('Stars', f'{fmt_rub(sales["stars"])} ⭐'),
+        ('Рубли', f'{fmt_rub(sales["rub"])} ₽'),
+    ])
+    pnl = await owner_pnl_summary(db, days)
+    if source in ('all', 'partner'):
+        if source == 'all':
+            owner_eq = pnl['owner_total_rub'] + pnl['owner_total_stars'] * pnl['star_usd'] * pnl['usd_rub']
+            pnl_heading = 'Твой чистый заработок (P&L)'
+            pnl_rows = [
+                ('💎 Твой трафик (100% Net)', f"{fmt_money(pnl['own_net_rub'])} ₽ · {fmt_rub(pnl['own_stars'])} ⭐"),
+                ('🤝 Твоя доля с партнёров', f"{fmt_money(pnl['owner_from_partners_rub'])} ₽ · {fmt_rub(pnl['owner_from_partners_stars'])} ⭐"),
+                ('💰 ТВОЙ ЧИСТЫЙ ИТОГ', f"{fmt_money(pnl['owner_total_rub'])} ₽ · {fmt_rub(pnl['owner_total_stars'])} ⭐"),
+                ('≈ Эквивалент с учётом ⭐', f"~{fmt_rub(round(owner_eq))} ₽"),
+                ('🏦 Вся касса Net', f"{fmt_money(pnl['cash_net_rub'])} ₽ · {fmt_rub(pnl['cash_stars'])} ⭐"),
+                ('🧾 Долг партнёрам (всего)', f"{fmt_money(pnl['all_due_rub'])} ₽ · {fmt_rub(pnl['all_due_stars'])} ⭐"),
+            ]
+        else:
+            pnl_heading = 'Партнёрский расчёт (Net / P&L)'
+            pnl_rows = [
+                ('🤝 Оборот партнёров (Net)', f"{fmt_money(pnl['partners_net_rub'])} ₽ · {fmt_rub(pnl['partners_stars'])} ⭐"),
+                ('📤 Доля партнёров', f"{fmt_money(pnl['partner_share_rub'])} ₽ · {fmt_rub(pnl['partner_share_stars'])} ⭐"),
+                ('💰 Твоя доля с партнёров', f"{fmt_money(pnl['owner_from_partners_rub'])} ₽ · {fmt_rub(pnl['owner_from_partners_stars'])} ⭐"),
+                ('🧾 Долг к выплате (всего)', f"{fmt_money(pnl['all_due_rub'])} ₽ · {fmt_rub(pnl['all_due_stars'])} ⭐"),
+            ]
+        if pnl['all_hold_stars']:
+            pnl_rows.append(('⏳ Stars в холде (всего)', f"{fmt_rub(pnl['all_hold_stars'])} ⭐"))
+        text += f'<b>{pnl_heading}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in pnl_rows) + '\n\n'
+        rich += f'<h3>{pnl_heading}</h3>' + rich_table(pnl_rows)
+    if source in ('all', 'owner'):
+        requests = await db.owner_acquisition_requests(request_cutoff(days))
+        rate = REQUEST_RATE_RUB
+        lead_income = requests * rate
+        bot_income = round(pnl['own_net_rub'] + pnl['own_stars'] * pnl['star_usd'] * pnl['usd_rub'], 2)
+        difference = round(bot_income - lead_income, 2)
+        sign = '+' if difference > 0 else '−' if difference < 0 else ''
+        comparison_heading = 'Бот или Юра · мой трафик'
+        comparison_rows = [
+            ('Мои заявки', f'{fmt_rub(requests)} × {rate} ₽'),
+            ('У Юры за заявки', f'{fmt_rub(lead_income)} ₽'),
+            ('В боте после комиссий', f'{"≈ " if pnl["own_stars"] else ""}{fmt_money(bot_income)} ₽'),
+            ('Разница (бот − Юра)', f'{sign}{fmt_money(abs(difference))} ₽'),
+        ]
+        comparison_note = ('Заявки (уникальные пользователи) и оплаты учитываются по их датам за выбранный период. '
+                           'Повторные заявки одного человека не дублируются. Stars пересчитаны по курсу из настроек.')
+        text += (f'<b>{comparison_heading}</b>\n'
+                 + '\n'.join(f'{label} · <b>{value}</b>' for label, value in comparison_rows)
+                 + f'\n<i>{comparison_note}</i>\n\n')
+        rich += f'<h3>{comparison_heading}</h3>' + rich_table(comparison_rows) + f'<p>{comparison_note}</p>'
+    text += f'<i>{note}</i>'
+    rich += '<h3>Новые пользователи</h3>' + rich_table([
+        ('Запустили бота', fmt_rub(checkout['started'])),
+        ('Открывали товар или оплату', f'{fmt_rub(checkout["viewed"])} · {conversion(checkout["viewed"], checkout["started"])}'),
+        ('Получили счёт', f'{fmt_rub(checkout["checkout"])} · {conversion(checkout["checkout"], checkout["started"])}'),
+        ('Купили', f'{fmt_rub(checkout["bought"])} · {conversion(checkout["bought"], checkout["started"])}'),
+        ('Оплатили из получивших счёт', conversion(checkout['bought'], checkout['checkout'])),
+        ('Добавлены в базу', fmt_rub(sales['new_users'])),
+    ]) + '<h3>База проекта (всего)</h3>' + rich_table([
+        ('Всего пользователей', fmt_rub(totals['users'])),
+        ('Доступы (вход или ссылка)', fmt_rub(totals['grants'])),
+    ]) + f'<footer>{note}</footer>'
+    source_tabs = (
+        cb('🌍 Общая (P&L)', f'adm:stats:{period}:all', style='primary' if source == 'all' else None),
+        cb('💎 Мой трафик', f'adm:stats:{period}:owner', style='primary' if source == 'owner' else None),
+        cb('🤝 Партнёры', f'adm:stats:{period}:partner', style='primary' if source == 'partner' else None),
+    )
+    funnel_btn = (cb('👋 Воронка по заявкам', f'adm:funnel:{period}:0' if source == 'all' else f'adm:funnelsrc:{period}:{source}'),)
+    products_btn = (cb('📦 Продажи товаров', f'adm:products:{period}:0' if source == 'all' else f'adm:products:{period}:src:{source}:0'),)
+    owner_rows = ((cb('📊 Воронка продаж', f'adm:salesflow:{period}'),
+                   cb('💎 Доход по источникам', f'adm:traffic:{period}:0:-:0')),) if source in ('all', 'owner') else ()
+    stats_rows = (
+        source_tabs,
+        report_period_buttons('stats', period, '' if source == 'all' else f':{source}'),
+        funnel_btn + products_btn,
+        *owner_rows,
+        (cb('👁 Просмотры экранов', f'adm:views:{period}:{source}:0'),),
+        (cb('🎨 Конверсии по оформлению', f'adm:layoutstats:{period}:{source}'),),
+        (cb('💳 Первые и повторные оплаты', f'adm:payreport:{period}' if source == 'all' else f'adm:payreport:{period}:{source}'),),
+        (cb('📈 Конверсия дожимов', f'adm:campaigns:{period}'), cb('🤝 Сверка партнёров', f'adm:prt:report:{period}')),
+    )
+    await screen(call, text, reply_markup=kb(*stats_rows), rich_html=rich,
+                 rich_markup=kb(*stats_rows, (cb('‹ Назад', 'adm:home'),)))
 
 
-REPORT_PERIODS = ((1, '24 часа'), (7, '7 дней'), (30, '30 дней'))
+REPORT_PERIODS = {'1': '24 часа', '7': '7 дней', '30': '30 дней', 'all': 'Всё время'}
+
+
+def period_days(period: str) -> int | None:
+    return None if period == 'all' else int(period)
+
+
+def report_period_buttons(screen_name: str, period: str, suffix: str = '') -> tuple:
+    return tuple(cb(label, f'adm:{screen_name}:{key}{suffix}', style='primary' if key == period else None)
+                 for key, label in REPORT_PERIODS.items())
 
 
 def conversion(part: int, total: int) -> str:
     return f'{part / total:.1%}'.replace('.', ',') if total else '—'
 
 
-@router.callback_query(F.data.regexp(r'^adm:campaigns:(1|7|30)$'))
+@router.callback_query(F.data == 'adm:layout')
+@router.callback_query(F.data.regexp(r'^adm:layout:(post|inline)$'))
+async def storefront_settings(call: CallbackQuery, db: Database):
+    _, _, requested = call.data.partition('adm:layout:')
+    if requested:
+        def txn(con):
+            changed = con.execute('UPDATE settings SET value=? WHERE key=? AND value!=?',
+                                  (requested, LAYOUT_SETTING, requested)).rowcount
+            if changed:
+                con.execute('INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
+                            (call.from_user.id, 'storefront_layout', requested, now()))
+        await db.atomic(txn)
+    active = await selected_layout(db)
+    await call.answer('Оформление витрины обновлено' if requested == active else None)
+    heading = '🎨 Оформление витрины'
+    note = 'Выбранный вариант применяется к обычной витрине. Участники активного A/B-теста видят свою версию.'
+    text = f'<b>{heading}</b>\n\nАктивно · <b>{LAYOUT_LABELS[active]}</b>\n\n{note}'
+    options = tuple((cb(f"{'✓ ' if key == active else ''}{label}", f'adm:layout:{key}',
+                        style='success' if key == active else None),) for key, label in LAYOUT_LABELS.items())
+    markup = kb(*options, (cb('📊 Конверсии', 'adm:layoutstats:7:all'), cb('🧪 A/B-тест', 'adm:experiment:layout')),
+                (cb('‹ Панель управления', 'adm:home'),))
+    await screen(call, text, reply_markup=markup,
+                 rich_html=f'<h2>{heading}</h2><p>Активно · <b>{LAYOUT_LABELS[active]}</b></p><p>{note}</p>')
+
+
+@router.callback_query(F.data.regexp(r'^adm:layoutstats:(1|7|30|all):(all|owner|partner)$'))
+async def storefront_conversion_report(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, period, source = call.data.split(':')
+    summary = await storefront_conversion_summary(db, period_days(period), source=source)
+    audience = {'all': ('Весь', 'Весь трафик'), 'owner': ('Мой', 'Мой трафик'), 'partner': ('Партнёры', 'Партнёры')}
+    source_label = audience[source][1]
+    heading = f'🎨 Конверсии по оформлению · {REPORT_PERIODS[period]}'
+    text = f'<b>{heading}</b>\n{source_label}'
+    rich = f'<h2>{heading}</h2><p>{source_label}</p>'
+    for layout, row in summary.items():
+        label = LAYOUT_LABELS[layout]
+        if layout != INLINE_LAYOUT:
+            label += ' · включает историю'
+        facts = [
+            ('Посетители витрины', fmt_rub(row['visitors'])),
+            ('Открыли экран оплаты', fmt_rub(row['checkout_users'])),
+            ('Покупатели', fmt_rub(row['buyers'])),
+            ('Оплаченные заказы', fmt_rub(row['paid_orders'])),
+            ('Посещение → покупка', f"{conversion(row['visitor_buyers'], row['visitors'])} · "
+                                    f"{fmt_rub(row['visitor_buyers'])} из {fmt_rub(row['visitors'])}"),
+            ('Экран оплаты → покупка', f"{conversion(row['checkout_buyers'], row['checkout_users'])} · "
+                                       f"{fmt_rub(row['checkout_buyers'])} из {fmt_rub(row['checkout_users'])}"),
+        ]
+        text += f'\n\n<b>{label}</b>\n' + '\n'.join(f'{name} · <b>{value}</b>' for name, value in facts)
+        rich += f'<h3>{label}</h3>' + rich_table(facts)
+    note = ('Витрина включает каталог, карточки и оплату. Проценты рассчитаны по уникальным посетителям за период. '
+            'Покупка относится к оформлению при создании заказа. История включает зафиксированные просмотры.')
+    tabs = tuple(cb(label, f'adm:layoutstats:{period}:{key}', style='primary' if key == source else None)
+                 for key, (label, _) in audience.items())
+    periods = report_period_buttons('layoutstats', period, f':{source}')
+    markup = kb(tabs, periods[:2], periods[2:],
+                (cb('‹ Аналитика', f'adm:stats:{period}:{source}'), cb('🎨 Оформление', 'adm:layout')))
+    await screen(call, f'{text}\n\n<i>{note}</i>', reply_markup=markup, rich_html=rich + f'<footer>{note}</footer>')
+
+
+@router.callback_query(F.data.regexp(r'^adm:payreport:(1|7|30|all)(?::(all|owner|partner))?$'))
+async def payment_report(call: CallbackQuery, db: Database):
+    await call.answer()
+    parts = call.data.split(':')
+    period = parts[2]
+    source = parts[3] if len(parts) >= 4 else 'all'
+    by_stage = {row['stage']: row for row in await payment_breakdown(db, period_days(period), source=source)}
+    source_tag = {'all': '', 'owner': ' · Мой трафик', 'partner': ' · Партнёры'}[source]
+    title = f'Оплаты{source_tag} · {REPORT_PERIODS[period]}'
+    note = ('Первая подтверждённая оплата определяется за всю историю. Возвращённые платежи '
+            'и ручные выдачи исключены из показателей.')
+    text = f'<b>💳 {title}</b>'
+    rich = f'<h2>💳 {title}</h2>'
+    for stage, label in (('first', 'Первые оплаты'), ('repeat', 'Повторные оплаты')):
+        row = by_stage.get(stage, {})
+        facts = [('Платежи', fmt_rub(row.get('payments', 0))),
+                 ('Покупатели', fmt_rub(row.get('buyers', 0))),
+                 ('Stars', f'{fmt_rub(row.get("stars", 0))} ⭐'),
+                 ('Рубли', f'{fmt_rub(row.get("rub", 0))} ₽')]
+        text += f'\n\n<b>{label}</b>\n' + '\n'.join(f'{key} · <b>{value}</b>' for key, value in facts)
+        rich += f'<h3>{label}</h3>' + rich_table(facts)
+    suffix = '' if source == 'all' else f':{source}'
+    rows = (
+        (cb('🌍 Все', f'adm:payreport:{period}:all', style='primary' if source == 'all' else None),
+         cb('💎 Мои', f'adm:payreport:{period}:owner', style='primary' if source == 'owner' else None),
+         cb('🤝 Партнёры', f'adm:payreport:{period}:partner', style='primary' if source == 'partner' else None)),
+        report_period_buttons('payreport', period, suffix),
+        (cb('◀️ Аналитика', f'adm:stats:{period}{suffix}'),),
+    )
+    await screen(call, f'{text}\n\n<i>{note}</i>', reply_markup=kb(*rows), rich_html=rich + f'<footer>{note}</footer>')
+
+
+@router.callback_query(F.data.regexp(r'^adm:campaigns:(1|7|30|all)$'))
 async def campaign_report(call: CallbackQuery, db: Database):
     await call.answer()
-    days = int(call.data.rsplit(':', 1)[1])
-    metrics = {row['campaign']: row for row in await campaign_summary(db, days)}
-    lines = []
-    for key, label in CAMPAIGNS.items():
-        row = metrics.get(key)
-        if not row:
-            lines.append(f'<b>{label}</b> · 0 получателей')
-            continue
-        lines.append(
-            f"<b>{label}</b>\n"
-            f"Получили {row['sent']} · нажали {row['clicked']} ({conversion(row['clicked'], row['sent'])})\n"
-            f"Купили {row['buyers']} ({conversion(row['buyers'], row['sent'])} от получателей, "
-            f"{conversion(row['buyers'], row['clicked'])} от нажавших) · заказов {row['orders']}\n"
-            f"Выручка {row['stars']} ⭐ · {row['rub']} ₽"
-        )
-    text = (
-        f"<b>📈 Конверсия дожимов · {days} дн.</b>\n\n"
-        + '\n\n'.join(lines)
-        + '\n\n<i>Последний переход по кнопке перед оформлением счёта. '
-          'Покупки учитываются в течение 7 дней с отправки. Учитываются отправки с момента включения отчёта.</i>'
-    )
-    await screen(call, text, reply_markup=kb(
-        tuple(cb(label, f'adm:campaigns:{value}', style='primary' if value == days else None)
-              for value, label in REPORT_PERIODS),
-        (cb('◀️ Аналитика', f'adm:stats:{days}'),),
+    period = call.data.rsplit(':', 1)[1]
+    metrics = await campaign_summary(db, period_days(period))
+    metrics.sort(key=lambda row: (-row['orders'], -row['clicked'], -row['sent'], row['campaign']))
+    title = f'📈 Конверсия дожимов · {REPORT_PERIODS[period]}'
+    text, rich = f'<b>{title}</b>', f'<h2>{title}</h2>'
+    for row in metrics:
+        label = esc(CAMPAIGNS.get(row['campaign'], row['campaign']))
+        click_rate = conversion(row['clicked'], row['sent'])
+        buyer_rate = conversion(row['buyers'], row['clicked'])
+        revenue = f"{fmt_rub(row['stars'])} ⭐ · {fmt_rub(row['rub'])} ₽"
+        text += (f"\n\n<b>{label}</b>\n"
+                 f"Получили {fmt_rub(row['sent'])} · нажали {fmt_rub(row['clicked'])} ({click_rate} получателей)\n"
+                 f"Купили {fmt_rub(row['buyers'])} ({buyer_rate} нажавших) · заказов {fmt_rub(row['orders'])}\n"
+                 f"Выручка {revenue}")
+        rich += f'<h3>{label}</h3>' + rich_table([
+            ('Получатели', fmt_rub(row['sent'])),
+            ('Нажали', f"{fmt_rub(row['clicked'])} · {click_rate} получателей"),
+            ('Купили', f"{fmt_rub(row['buyers'])} · {buyer_rate} нажавших"),
+            ('Оплачено заказов', fmt_rub(row['orders'])),
+            ('Выручка', revenue),
+        ])
+    if not metrics:
+        empty = 'За этот период нет зафиксированных отправок.'
+        text += f'\n\n{empty}'
+        rich += f'<p>{empty}</p>'
+    note = ('Период по дате отправки. Получатели, нажавшие и купившие — уникальные люди в каждом дожиме. '
+            'Отправку подтверждает Telegram или нажатие кнопки. Прочтения Telegram не сообщает. '
+            f'Заказ относится к последнему переходу по кнопке до выставления счёта. '
+            f'Оплата учитывается в течение {CAMPAIGN_WINDOW_DAYS} дней с отправки. '
+            'Учитываются пуши с сохранённой историей отправок.')
+    await screen(call, f'{text}\n\n<i>{note}</i>', rich_html=rich + f'<footer>{note}</footer>', reply_markup=kb(
+        report_period_buttons('campaigns', period),
+        (cb('🧪 Тест автопромо', 'adm:experiment:promo'),),
+        (cb('◀️ Аналитика', f'adm:stats:{period}'),),
     ))
 
 
-@router.callback_query(F.data.regexp(r'^adm:funnel:(1|7|30):(?:0|-[0-9]{1,16})$'))
+async def _owner_report(target, heading: str, facts, markup, *, note: str = ''):
+    text = f'<b>{esc(heading)}</b>\n\n' + '\n'.join(f'{esc(key)} · <b>{esc(value)}</b>' for key, value in facts)
+    rich = f'<h2>{esc(heading)}</h2>' + (rich_table(facts) if facts else '')
+    if note:
+        text += f'\n\n<i>{esc(note)}</i>'
+        rich += f'<footer>{esc(note)}</footer>'
+    await screen(target, text, reply_markup=markup, rich_html=rich)
+
+
+def _signed_rubles(value: float) -> str:
+    value = round(value, 2)
+    sign = '+' if value > 0 else '−' if value < 0 else ''
+    return f'{sign}{fmt_money(abs(value))} ₽'
+
+
+@router.callback_query(F.data.regexp(r'^adm:salesflow:(1|7|30|all)$'))
+async def exact_sales_funnel(call: CallbackQuery, db: Database):
+    await call.answer()
+    period = call.data.rsplit(':', 1)[1]
+    report = await owner_sales_funnel(db, period_days(period))
+    stages = (('Уникальные заявители', 'applicants'), ('Запустили бота', 'started'),
+              ('Открыли карточку', 'cards'), ('Получили счёт', 'invoices'),
+              ('Оплатили', 'paid'), ('Получили доступ', 'delivered'))
+    facts = [('Всего заявок', fmt_rub(report['requests']))]
+    previous = None
+    for label, key in stages:
+        count = report[key]
+        value = fmt_rub(count) if previous is None else f'{fmt_rub(count)} · {conversion(count, previous)}'
+        facts.append((label, value))
+        previous = count
+    periods = report_period_buttons('salesflow', period)
+    markup = kb(periods[:2], periods[2:],
+                (cb('💎 Доход по источникам', f'adm:traffic:{period}:0:-:0'),),
+                (cb('⚠️ Что проверить', 'adm:issues'), cb('‹ Аналитика', f'adm:stats:{period}:owner')))
+    note = (f'Мой трафик · {TRAFFIC_DAYS} дней с заявки. Проценты от предыдущего шага. '
+            'Карточка, счёт, оплата и выдача связаны по заявке, товару и заказу. '
+            'Старые покупки с пропущенным этапом остаются в отчёте дохода.')
+    await _owner_report(call, f'📊 Воронка продаж · {REPORT_PERIODS[period]}', facts, markup, note=note)
+
+
+@router.callback_query(F.data.regexp(r'^adm:traffic:(1|7|30|all):(0|-[0-9]{1,16}):(-|unknown|[a-f0-9]{24}):[0-9]{1,4}$'))
+async def owner_traffic_screen(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, period, raw_chat, raw_invite, raw_page = call.data.split(':')
+    chat_id = int(raw_chat) or None
+    invite = None if raw_invite == '-' else raw_invite
+    page = int(raw_page)
+    days = period_days(period)
+    (totals,) = await traffic_revenue(db, days, chat_id=chat_id, invite_source=invite)
+    channel = await db.read('SELECT title,owner_type,partner_id,is_admin,can_invite FROM welcome_channels WHERE chat_id=?',
+                            (chat_id,)) if chat_id else None
+    label = (channel or {}).get('title') or (str(chat_id) if chat_id else 'Все мои каналы')
+    if invite:
+        label += ' · ' + (await db.read('''SELECT COALESCE(MAX(NULLIF(invite_label,'')),'Без метки') AS label
+            FROM greeting_events WHERE chat_id=? AND invite_source=? AND partner_id IS NULL''',
+            (chat_id, invite)))['label']
+    external = totals['applicants'] * REQUEST_RATE_RUB
+    net = totals['bot_rub']
+    facts = [("Источник", label[:75]),
+             ('Заявки (уникальные / событий)', f"{fmt_rub(totals['applicants'])} / {fmt_rub(totals['requests'])}"),
+             ('Покупатели / заказы', f"{fmt_rub(totals['buyers'])} / {fmt_rub(totals['orders'])}"),
+             ('Бот после комиссий', f'≈ {fmt_money(net)} ₽'),
+             ('Доход бота на заявку', f"≈ {fmt_money(net / totals['applicants'])} ₽" if totals['applicants'] else '—'),
+             ('Юра · за уникальных', f'{fmt_rub(external)} ₽'),
+             ('Бот − Юра', _signed_rubles(net - external))]
+    if totals['open_window']:
+        facts.append(('Уникальных с открытым окном', fmt_rub(totals['open_window'])))
+    rows = []
+    if invite is None:
+        items = await traffic_revenue(db, days, chat_id=chat_id, groups=True, limit=5, offset=page * 4)
+        for item in items[:4]:
+            route = (f"adm:traffic:{period}:{chat_id}:{item['source']}:0" if chat_id
+                     else f"adm:traffic:{period}:{item['source']}:-:0")
+            rows.append((cb(f"{item['title'][:28]} · {fmt_rub(item['applicants'])}", route),))
+            per_request = fmt_money(item['bot_rub'] / item['applicants']) if item['applicants'] else '0'
+            gap = _signed_rubles(item['bot_rub'] - item['applicants'] * REQUEST_RATE_RUB)
+            facts.append((item['title'][:32], f'≈ {per_request} ₽/заявка · {gap} к Юре'))
+        rows.append(pager(f'adm:traffic:{period}:{raw_chat}:-', page, len(items) > 4))
+    periods = report_period_buttons('traffic', period, f':{raw_chat}:{raw_invite}:0')
+    rows.extend((periods[:2], periods[2:]))
+    if channel and invite is None and channel['owner_type'] == 'owner' and channel['partner_id'] is None:
+        if channel['is_admin'] and channel['can_invite'] and not await db.paid_channel(chat_id):
+            rows.append((cb('➕ Именная ссылка', f'adm:trafficinvite:{period}:{chat_id}'),))
+    if chat_id:
+        back = f'adm:traffic:{period}:{chat_id if invite else 0}:-:0'
+    else:
+        back = f'adm:stats:{period}:owner'
+    rows.append((cb('‹ Назад', back),))
+    note = (f'Отбор по дате заявки (уникальные пользователи; повторные нажатия не дублируются). '
+            f'Учитываются связанные оплаты в течение {TRAFFIC_DAYS} дней с заявки. '
+            f'Юра — {REQUEST_RATE_RUB} ₽. Stars по курсу настроек. Старые и нераспознанные ссылки идут в «Без метки».')
+    await _owner_report(call, f'💎 Бот или Юра · {REPORT_PERIODS[period]}', facts, kb(*rows), note=note)
+
+
+@router.callback_query(F.data.regexp(r'^adm:trafficinvite:(1|7|30|all):-[0-9]{1,16}$'))
+async def traffic_invite_start(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    _, _, period, chat_id = call.data.split(':')
+    await state.update_data(traffic_chat=int(chat_id), traffic_period=period)
+    await state.set_state(AdminState.traffic_invite)
+    await screen(call, 'Введи название ссылки для отчёта. До 32 символов.',
+                 reply_markup=form_nav('Отмена', f'adm:traffic:{period}:{chat_id}:-:0'))
+
+
+@router.message(AdminState.traffic_invite, F.text)
+async def traffic_invite_create(message: Message, state: FSMContext, db: Database, bot: Bot):
+    data = await state.get_data()
+    chat_id, period = data['traffic_chat'], data['traffic_period']
+    label = ' '.join(message.text.split())
+    if not 1 <= len(label.encode('utf-16-le')) // 2 <= 32:
+        return await message.answer('Нужно от 1 до 32 символов.')
+    channel = await db.read("""SELECT 1 FROM welcome_channels WHERE chat_id=? AND owner_type='owner'
+        AND partner_id IS NULL AND is_admin=1 AND can_invite=1""", (chat_id,))
+    back = form_nav('‹ К отчёту канала', f'adm:traffic:{period}:{chat_id}:-:0')
+    if not channel or await db.paid_channel(chat_id):
+        await state.clear()
+        return await message.answer('Ссылка доступна для своего канала привлечения с правом приглашать.', reply_markup=back)
+    try:
+        invite = await bot.create_chat_invite_link(chat_id, name=label, creates_join_request=True)
+    except TelegramAPIError:
+        await state.clear()
+        return await message.answer('Telegram не смог создать ссылку. Проверь права бота в канале.', reply_markup=back)
+    await state.clear()
+    await db.audit(message.from_user.id, 'traffic_invite_created', f'{chat_id}:{label}')
+    await message.answer(f'<b>{esc(label)}</b>\n\n<code>{esc(invite.invite_link)}</code>', reply_markup=back)
+
+
+_ISSUE_REASONS = {'rejected': 'Создание отклонено', 'uncertain': 'Нет ответа кассы', 'refund': 'Возврат на сверке',
+                  'manual': 'Ручная проверка', 'check': 'Ошибка сверки платежа',
+                  'access': 'Выдача в очереди', 'retry': 'Повтор выдачи запланирован'}
+
+
+@router.callback_query(F.data == 'adm:issues')
+@router.callback_query(F.data.regexp(r'^adm:issues:(invoice|reconcile|delivery):[0-9]{1,4}$'))
+async def owner_order_issues(call: CallbackQuery, db: Database):
+    await call.answer()
+    parts = call.data.split(':')
+    if len(parts) == 2:
+        counts = await order_issue_counts(db)
+        facts = [(label, fmt_rub(counts[key])) for key, label in ISSUE_LABELS.items()]
+        rows = [(cb(f'{label} · {counts[key]}', f'adm:issues:{key}:0',
+                    style='danger' if counts[key] else None),) for key, label in ISSUE_LABELS.items()]
+        rows.append((cb('‹ Панель управления', 'adm:home'),))
+        return await _owner_report(call, '⚠️ Что проверить', facts, kb(*rows),
+                                   note='Сбои создания за 24 часа, открытая сверка и задержки выдачи.')
+    kind, page = parts[2], int(parts[3])
+    issues = await order_issues(db, kind, 6, page * 5)
+    facts, rows = [], []
+    for item in issues[:5]:
+        facts.append((item['title'][:34], f"{_ISSUE_REASONS.get(item['reason'], 'Проверка')} · {short_date(item['since'])}"))
+        rows.append((cb(f"{item['id'][:8]} · {item['title'][:22]}", f"adm:order:{item['id']}"),))
+    rows.extend((pager(f'adm:issues:{kind}', page, len(issues) > 5), (cb('‹ Что проверить', 'adm:issues'),)))
+    await _owner_report(call, ISSUE_LABELS[kind], facts, kb(*rows), note='' if issues else 'Очередь пуста.')
+
+
+@router.callback_query(F.data.regexp(r'^adm:experiment:(layout|promo)(?::(?:start|[0-9]{1,16}|stop:[0-9]{1,16}))?$'))
+async def owner_experiment_screen(call: CallbackQuery, db: Database):
+    parts = call.data.split(':')
+    kind = parts[2]
+    action = parts[3] if len(parts) > 3 else ''
+    if action == 'start':
+        changed = await change_experiment(db, call.from_user.id, kind)
+        await call.answer('Тест запущен' if changed else 'Тест уже идёт')
+    elif action == 'stop':
+        await change_experiment(db, call.from_user.id, kind, stop_id=int(parts[4]))
+        await call.answer()
+    else:
+        await call.answer()
+    runs = await db.read('SELECT * FROM sales_experiments WHERE kind=? ORDER BY id DESC LIMIT 4', (kind,), many=True)
+    selected = (await db.read('SELECT * FROM sales_experiments WHERE id=? AND kind=?', (int(action), kind))
+                if action.isdigit() else runs[0] if runs else None)
+    heading = '🧪 A/B-тест витрины' if kind == 'layout' else '🧪 Тест автопромо'
+    facts = []
+    if kind == 'promo':
+        promo_enabled = (await db.setting('promo_push_enabled') or {}).get('value') == '1'
+        facts.append(('Автопуш', 'Включён' if promo_enabled else 'Выключен в настройках'))
+    if selected:
+        facts.append((f"Запуск №{selected['id']}", 'Идёт' if selected['ended_at'] is None else 'Завершён'))
+        results = {row['variant']: row for row in await experiment_results(db, selected)}
+        labels = LAYOUT_LABELS if kind == 'layout' else {'sent': 'С промопушем', 'holdout': 'Контрольная группа'}
+        variants = VARIANTS[kind]
+        reach_label = 'увидели' if kind == 'layout' else 'получили пуш'
+        for variant in variants:
+            row = results.get(variant, {})
+            measured, buyers = row.get('measured', 0), row.get('buyers', 0)
+            earned = f"≈ {fmt_money(row['net'] / measured)} ₽/чел." if measured else '—'
+            facts.extend(((labels[variant], f"{row.get('assigned', 0)} в группе · {row.get('exposed', 0)} {reach_label}"),
+                          ('Данные за полное окно', f'{measured} чел. · {buyers} купили ({conversion(buyers, measured)}) · {earned}')))
+        if all(results.get(variant, {}).get('measured') for variant in variants):
+            a, b = (results[variant] for variant in variants)
+            points = 100 * (a['buyers'] / a['measured'] - b['buyers'] / b['measured'])
+            revenue = a['net'] / a['measured'] - b['net'] / b['measured']
+            comparison = 'Инлайн − пост' if kind == 'layout' else 'Пуш − контроль'
+            facts.append((comparison, f"{points:+.1f}".replace('.', ',') + f' п. п. · {_signed_rubles(revenue)}/чел.'))
+    rows = []
+    if not any(run['ended_at'] is None for run in runs):
+        rows.append((cb('▶ Запустить', f'adm:experiment:{kind}:start', style='success'),))
+    elif selected and selected['ended_at'] is None:
+        rows.append((cb('⏹ Завершить', f"adm:experiment:{kind}:stop:{selected['id']}"),))
+    rows.extend((cb(f"Запуск №{run['id']} · {short_date(run['started_at'])[:10]}", f"adm:experiment:{kind}:{run['id']}"),)
+                for run in runs if not selected or run['id'] != selected['id'])
+    rows.append((cb('🔄 Обновить', f'adm:experiment:{kind}'),
+                 cb('‹ Назад', 'adm:layout' if kind == 'layout' else 'adm:campaigns:7')))
+    note = (f'Две группы новых пользователей своего трафика. Оплаты за {EXPERIMENT_DAYS} дней с первого показа.'
+            if kind == 'layout' else f'Свой трафик, подходящий для автоматического промопуша. '
+            f'Оплаты за {EXPERIMENT_DAYS} дней с распределения. Контрольная группа этот автопуш пропускает.')
+    await _owner_report(call, heading, facts, kb(*rows), note=note)
+
+
+async def _render_greeting_funnel(call: CallbackQuery, db: Database, period: str, chat_id: int, *, source: str = 'all'):
+    days = period_days(period)
+    funnel = await acquisition_summary(db, days, chat_id or None, source=source)
+    channel = await db.read('SELECT title FROM welcome_channels WHERE chat_id=?', (chat_id,)) if chat_id else None
+    source_tag = {'all': '', 'owner': ' (Мои каналы)', 'partner': ' (Партнёрские)'}[source]
+    title = (channel['title'] if channel else '') or (str(chat_id) if chat_id else f'Все каналы{source_tag}')
+    applicants, delivered, started, issued, buyers = (funnel[key] for key in (
+        'applicants', 'delivered', 'started', 'issued', 'buyers',
+    ))
+    facts = [
+        ('Записей о заявках', funnel['requests']),
+        ('Уникальные заявители', applicants),
+        ('Получили приветствие', f'{delivered} · {conversion(delivered, applicants)} от заявителей'),
+        ('Нажали /start', f'{started} · {conversion(started, applicants)} от заявителей'),
+        ('Получили счёт', f'{issued} · {conversion(issued, started)} от запустивших'),
+        ('Оплатили', f'{buyers} · {conversion(buyers, issued)} от получивших счёт'),
+        ('Первые оплаты', funnel['first_buyers']),
+        ('Повторные оплаты', f'{funnel["repeat_payments"]} от {funnel["repeat_buyers"]} покупателей'),
+    ]
+    heading = f'👋 Воронка по заявкам · {REPORT_PERIODS[period]}'
+    note = ('Период по дате заявки. Повторы одного события объединяются. '
+            'Несколько приветствий одному человеку считаются как одно. '
+            f'/start без метки относится к последней заявке за {TOUCH_WINDOW_DAYS} дней. '
+            'Возвраты и ручные выдачи исключены.')
+    body = '\n'.join(f'{label} · <b>{value}</b>' for label, value in facts)
+    text = f'<b>{heading}</b>\n{esc(title[:100])}\n\n{body}\n\n<i>{note}</i>'
+    rich = f'<h2>{heading}</h2><p>{esc(title[:100])}</p>' + rich_table(facts) + f'<footer>{note}</footer>'
+    rows = []
+    if not chat_id:
+        rows.append((
+            cb('🌍 Все', f'adm:funnelsrc:{period}:all', style='primary' if source == 'all' else None),
+            cb('💎 Мои', f'adm:funnelsrc:{period}:owner', style='primary' if source == 'owner' else None),
+            cb('🤝 Партнёрские', f'adm:funnelsrc:{period}:partner', style='primary' if source == 'partner' else None),
+        ))
+        rows.append(report_period_buttons('funnelsrc', period, f':{source}') if source != 'all'
+                    else report_period_buttons('funnel', period, ':0'))
+        src_sql = ('AND e.partner_id IS NULL' if source == 'owner'
+                   else 'AND e.partner_id IS NOT NULL' if source == 'partner' else '')
+        channels = await db.read(f"""SELECT e.chat_id,c.title,COUNT(DISTINCT e.user_id) AS n
+            FROM greeting_events e LEFT JOIN welcome_channels c ON c.chat_id=e.chat_id
+            WHERE e.requested_at>=? {src_sql} GROUP BY e.chat_id ORDER BY n DESC,e.chat_id LIMIT 6""",
+            (request_cutoff(days),), many=True)
+        rows.extend((cb(f"📢 {(c['title'] or ('Канал ' + str(c['chat_id'])))[:30]} · {fmt_rub(c['n'])}",
+                        f"adm:funnel:{period}:{c['chat_id']}"),) for c in channels)
+    else:
+        rows.append(report_period_buttons('funnel', period, f':{chat_id}'))
+        rows.append((cb('◀️ Все каналы', f'adm:funnel:{period}:0'),))
+    product_suffix = f':{chat_id}:0' if chat_id else (f':src:{source}:0' if source != 'all' else ':0')
+    stats_suffix = '' if chat_id or source == 'all' else f':{source}'
+    rows.append((cb('📦 Продажи товаров', f'adm:products:{period}{product_suffix}'),
+                 cb('◀️ Аналитика', f'adm:stats:{period}{stats_suffix}')))
+    await screen(call, text, reply_markup=kb(*rows), rich_html=rich)
+
+
+@router.callback_query(F.data.regexp(r'^adm:funnel:(1|7|30|all):(?:0|-[0-9]{1,16})$'))
 async def greeting_funnel(call: CallbackQuery, db: Database):
     await call.answer()
     _, _, period, channel_id = call.data.split(':')
-    days, chat_id = int(period), int(channel_id)
-    funnel = await funnel_summary(db, days, chat_id or None)
-    channel = await db.read('SELECT title FROM welcome_channels WHERE chat_id=?', (chat_id,)) if chat_id else None
-    title = (channel['title'] if channel else '') or (str(chat_id) if chat_id else 'Все каналы')
-    requested, delivered, engaged = (funnel[key] for key in ('requested', 'delivered', 'engaged'))
-    bought, engaged_bought = funnel['bought'], funnel['engaged_bought']
-    text = (f"<b>👋 Воронка по заявкам · {days} дн.</b>\n{esc(title[:100])}\n\n"
-            f"1. Подали заявку <b>{requested}</b>\n"
-            f"2. Получили сообщение <b>{delivered}</b> · {conversion(delivered, requested)} от заявителей\n"
-            f"3. Взаимодействовали с ботом <b>{engaged}</b> · {conversion(engaged, delivered)} от получивших\n\n"
-            f"<b>Купили из получивших</b> {bought} из {delivered} · <b>{conversion(bought, delivered)}</b>\n"
-            f"<b>Купили после взаимодействия</b> {engaged_bought} из {engaged} · <b>{conversion(engaged_bought, engaged)}</b>\n\n"
-            'В каждой строке считаются уникальные люди. Покупка относится к последней привязке перед счётом '
-            'в пределах 30 дней. Возвраты и ручные выдачи исключены.\n\n'
-            'Период отчёта отбирает дату заявки; последующие покупки учитываются у этой когорты.')
-    rows = [tuple(cb(label, f'adm:funnel:{value}:{chat_id}', style='primary' if value == days else None)
-                  for value, label in REPORT_PERIODS)]
-    if chat_id:
-        rows.append((cb('◀️ Все каналы', f'adm:funnel:{days}:0'),))
-    else:
-        channels = await db.read("""SELECT e.chat_id,c.title,COUNT(DISTINCT e.user_id) AS n
-            FROM greeting_events e LEFT JOIN welcome_channels c ON c.chat_id=e.chat_id
-            WHERE e.requested_at>=? GROUP BY e.chat_id ORDER BY n DESC,e.chat_id LIMIT 6""",
-            (int(datetime.now(timezone.utc).timestamp()) - days * 86400,), many=True)
-        rows.extend((cb(f"#{c['chat_id']} · {(c['title'] or 'Канал')[:25]} · {c['n']}",
-                        f"adm:funnel:{days}:{c['chat_id']}"),) for c in channels)
-    rows.append((cb('📦 Продажи товаров', f'adm:products:{days}:0'), cb('◀️ Аналитика', f'adm:stats:{days}')))
-    await screen(call, text, reply_markup=kb(*rows))
+    await _render_greeting_funnel(call, db, period, int(channel_id), source='all')
 
 
-@router.callback_query(F.data.regexp(r'^adm:products:(1|7|30):[0-9]{1,6}$'))
+@router.callback_query(F.data.regexp(r'^adm:funnelsrc:(1|7|30|all):(all|owner|partner)$'))
+async def greeting_funnel_source(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, period, source = call.data.split(':')
+    await _render_greeting_funnel(call, db, period, 0, source=source)
+
+
+@router.callback_query(F.data.regexp(r'^adm:products:(1|7|30|all):(?:(?:src:(all|owner|partner):)|(?:-[0-9]{1,16}:))?[0-9]{1,6}$'))
 async def products_report(call: CallbackQuery, db: Database):
     await call.answer()
-    _, _, period, position = call.data.split(':')
-    days, page = int(period), int(position)
-    items = await product_sales(db, days, PAGE_SIZE + 1, page * PAGE_SIZE)
-    lines = [f"#{item['id']} · <b>{esc(item['title'][:75])}</b>\n"
-             f"{item['sales']} покупок · {item['buyers']} покупателей · {item['stars']} ⭐ · {item['rub']} ₽"
-             for item in items[:PAGE_SIZE]]
-    text = f"<b>📦 Продажи товаров · {days} дн.</b>\nСтраница {page + 1}\n\n"
-    await screen(call, text + ('\n\n'.join(lines) or 'За этот период продаж нет.'), reply_markup=kb(
-        tuple(cb(label, f'adm:products:{value}:0', style='primary' if value == days else None)
-              for value, label in REPORT_PERIODS),
-        pager(f'adm:products:{days}', page, len(items) > PAGE_SIZE),
-        (cb('👋 Воронка', f'adm:funnel:{days}:0'), cb('◀️ Аналитика', f'adm:stats:{days}'))))
+    parts = call.data.split(':')
+    period = parts[2]
+    chat_id, source = None, 'all'
+    if len(parts) == 6 and parts[3] == 'src':
+        source, page = parts[4], int(parts[5])
+    elif len(parts) == 5:
+        chat_id, page = int(parts[3]), int(parts[4])
+    else:
+        page = int(parts[3])
+    items = await product_sales(db, period_days(period), PAGE_SIZE + 1, page * PAGE_SIZE,
+                                chat_id=chat_id, source=source)
+    facts = [
+        (item['title'][:75],
+         f"Заказов {fmt_rub(item['sales'])} · покупателей {fmt_rub(item['buyers'])} · "
+         f"{fmt_rub(item['stars'])} ⭐ · {fmt_rub(item['rub'])} ₽")
+        for item in items[:PAGE_SIZE]
+    ]
+    source_tag = {'all': '', 'owner': ' (Мои)', 'partner': ' (Партнёрские)'}[source]
+    heading = f'📦 Продажи товаров{source_tag} · {REPORT_PERIODS[period]}'
+    context = f'Страница {page + 1}'
+    if chat_id:
+        channel = await db.read('SELECT title FROM welcome_channels WHERE chat_id=?', (chat_id,))
+        channel_title = (channel or {}).get('title') or str(chat_id)
+        context = f'{channel_title[:100]} · {context}'
+    context = esc(context)
+    empty = 'За этот период продаж нет.'
+    body = '\n\n'.join(f'<b>{esc(title)}</b>\n{summary}' for title, summary in facts) or empty
+    note = (('Покупки отнесены к каналу по источнику заказа. Показаны и активные товары с нулём продаж. '
+             if chat_id else '')
+            + 'Период по дате оплаты. Возвраты и ручные выдачи исключены.')
+    suffix = f':{chat_id}' if chat_id else (f':src:{source}' if source != 'all' else '')
+    source_row = () if chat_id else ((
+        cb('🌍 Все', f'adm:products:{period}:0', style='primary' if source == 'all' else None),
+        cb('💎 Мои', f'adm:products:{period}:src:owner:0', style='primary' if source == 'owner' else None),
+        cb('🤝 Партнёры', f'adm:products:{period}:src:partner:0', style='primary' if source == 'partner' else None),
+    ),)
+    funnel_route = f'adm:funnel:{period}:{chat_id or 0}' if (chat_id or source == 'all') else f'adm:funnelsrc:{period}:{source}'
+    stats_route = f'adm:stats:{period}' if (chat_id or source == 'all') else f'adm:stats:{period}:{source}'
+    await screen(call, f'<b>{heading}</b>\n{context}\n\n{body}\n\n<i>{note}</i>', reply_markup=kb(
+        *source_row,
+        report_period_buttons('products', period, f'{suffix}:0'),
+        pager(f'adm:products:{period}{suffix}', page, len(items) > PAGE_SIZE),
+        (cb('👋 Воронка', funnel_route), cb('◀️ Аналитика', stats_route)),
+    ), rich_html=f'<h2>{heading}</h2><p>{context}</p>' + (rich_table(facts) if facts else f'<p>{empty}</p>')
+        + f'<footer>{note}</footer>')
+
+
+VIEWS_PAGE_SIZE = 5
+_VIEW_SOURCE_TAGS = {'all': '', 'owner': ' · Мой трафик', 'partner': ' · Партнёры'}
+_CR_LIFT_LABELS = (
+    ('reviews', '⭐ Отзывы'),
+    ('stats', '📊 Статистика'),
+    ('info', '💎 О клубе'),
+    ('help', '💬 Помощь'),
+)
+
+
+def _paginate_view_items(items: list[dict], page: int) -> tuple[int, int, list[dict], bool]:
+    total_pages = max(1, (len(items) + VIEWS_PAGE_SIZE - 1) // VIEWS_PAGE_SIZE)
+    clamped = min(page, total_pages - 1)
+    start = clamped * VIEWS_PAGE_SIZE
+    end = start + VIEWS_PAGE_SIZE
+    return clamped, total_pages, items[start:end], end < len(items)
+
+
+def _view_tariff_display_title(item: dict) -> str:
+    tag = ' [микрооффер]' if item['micro_offer'] else (' [скрыт]' if not item['active'] else '')
+    return item['title'][:60] + tag
+
+
+def _fmt_duration_short(seconds: int | None) -> str:
+    if seconds is None:
+        return '—'
+    if seconds < 60:
+        return f'{seconds} сек'
+    if seconds < 3600:
+        return f'{max(1, round(seconds / 60))} мин'
+    if seconds < 86400:
+        hours, rem = divmod(round(seconds / 60), 60)
+        return f'{hours} ч {rem} м' if rem else f'{hours} ч'
+    days, rem_h = divmod(round(seconds / 3600), 24)
+    return f'{days} д {rem_h} ч' if rem_h else f'{days} д'
+
+
+def _views_source_tabs(route_prefix: str, period: str, source: str, suffix: str = '') -> tuple:
+    return (
+        cb('🌍 Все', f'adm:{route_prefix}:{period}:all{suffix}', style='primary' if source == 'all' else None),
+        cb('💎 Мои', f'adm:{route_prefix}:{period}:owner{suffix}', style='primary' if source == 'owner' else None),
+        cb('🤝 Партнёры', f'adm:{route_prefix}:{period}:partner{suffix}', style='primary' if source == 'partner' else None),
+    )
+
+
+def _stats_back_cb(period: str, source: str) -> str:
+    return f'adm:stats:{period}' if source == 'all' else f'adm:stats:{period}:{source}'
+
+
+@router.callback_query(F.data.regexp(r'^adm:views:(1|7|30|all):(all|owner|partner)(?::([0-9]{1,4}))?$'))
+async def views_report(call: CallbackQuery, db: Database):
+    await call.answer()
+    parts = call.data.split(':')
+    period = parts[2]
+    source = parts[3]
+    page = int(parts[4]) if len(parts) >= 5 else 0
+    days = period_days(period)
+    summary = await screen_views_summary(db, days, source=source)
+    all_tariffs = await tariff_views_report(db, days, source=source)
+    page, total_pages, page_items, has_more = _paginate_view_items(all_tariffs, page)
+
+    base = summary['base_users']
+    mf = summary['micro_funnel']
+    scr = summary['screens']
+    source_tag = _VIEW_SOURCE_TAGS[source]
+    heading = f'👁 Просмотры экранов{source_tag} · {REPORT_PERIODS[period]}'
+    funnel_line = (
+        f"Каталог {fmt_rub(mf['catalog'])} ({conversion(mf['catalog'], base)}) → "
+        f"Товар {fmt_rub(mf['any_tariff'])} ({conversion(mf['any_tariff'], base)}) → "
+        f"Оплата {fmt_rub(mf['any_checkout'])} ({conversion(mf['any_checkout'], base)}) → "
+        f"Купили {fmt_rub(mf['buyers'])} ({conversion(mf['buyers'], base)})"
+    )
+    screen_rows = []
+    for key, label in (('catalog', '📱 Каталог'), ('stats', '📊 Статистика проекта'), ('reviews', '⭐ Отзывы'),
+                       ('help', '💬 Помощь'), ('info', '💎 О клубе')):
+        viewers, views = scr[key]['users'], scr[key]['views']
+        screen_rows.append((label, f'{fmt_rub(viewers)} чел. ({conversion(viewers, base)}) · {fmt_rub(views)} открытий'))
+    text_lines = [
+        f'<b>{heading}</b>',
+        '',
+        f'Аудитория периода · <b>{fmt_rub(base)}</b> чел.',
+        funnel_line,
+        '',
+        '<b>Общие экраны (уник. пользователей и % от аудитории)</b>',
+        *[f'{label} · <b>{value}</b>' for label, value in screen_rows],
+        '',
+        f'<b>Товары (стр. {page + 1} из {total_pages})</b>',
+    ]
+    tariff_rich_rows: list[tuple[str, str]] = []
+    for idx, item in enumerate(page_items):
+        display_title = _view_tariff_display_title(item)
+        pct_base = conversion(item['viewers'], base)
+        pct_prev = conversion(item['preview_users'], item['preview_base'])
+        pct_prev_aud = conversion(item['preview_users'], base)
+        has_prev = item['has_preview_section'] or item['preview_users']
+        pct_chk = conversion(item['checkout_users'], item['checkout_base'])
+        cohort_cr = conversion(item['viewed_buyers'], item['viewers'])
+        med = _fmt_duration_short(item['median_buy_sec'])
+        avg = _fmt_duration_short(item['avg_buy_sec'])
+        rpv_text = (
+            f"{fmt_money(item['rpv_rub'])} ₽ / {fmt_money(item['rpv_stars'])} ⭐"
+            if item['viewers'] > 0 else '—'
+        )
+        prev_text = (
+            f"«Что внутри?»: <b>{fmt_rub(item['preview_users'])}</b> ({pct_prev} · ауд. {pct_prev_aud})"
+            if has_prev else '«Что внутри?»: не настроен'
+        )
+        prev_rich = (
+            f"Внутри {fmt_rub(item['preview_users'])} ({pct_prev} · ауд. {pct_prev_aud})"
+            if has_prev else 'Внутри не настроен'
+        )
+        if idx:
+            text_lines.append('')
+        text_lines.extend([
+            f'<b>{esc(display_title)}</b>',
+            f"Открыли: <b>{fmt_rub(item['viewers'])}</b> ({pct_base}) · {prev_text}",
+            f"К оплате: <b>{fmt_rub(item['checkout_users'])}</b> ({pct_chk}) · "
+            f"Купили: <b>{fmt_rub(item['buyers'])}</b> (CR {cohort_cr})",
+            f'До покупки: мед. <b>{med}</b> · ср. <b>{avg}</b> · RPV: {rpv_text}',
+        ])
+        tariff_rich_rows.append((
+            display_title,
+            f"Откр. {fmt_rub(item['viewers'])} ({pct_base}) · {prev_rich} · "
+            f"Оплата {fmt_rub(item['checkout_users'])} ({pct_chk}) · Купили {fmt_rub(item['buyers'])} "
+            f"(CR {cohort_cr}) · Мед. {med} / Ср. {avg} · RPV {rpv_text}",
+        ))
+    if not page_items:
+        text_lines.append('Товаров и просмотров за период пока нет.')
+
+    note = ('Уникальные зрители считаются по человеку. Повторные просмотры за период учитываются с обновления счётчика. '
+            'Профиль и Доступы не учитываются. Просмотры «Что внутри?» считаются отдельно по каждому товару. '
+            'CR — доля купивших среди смотревших товар за период; время до покупки — от 1-го открытия карточки до 1-й оплаты.')
+    text_lines.extend(['', f'<i>{note}</i>'])
+
+    rich_funnel_rows = [
+        ('Аудитория периода', f'{fmt_rub(base)} чел.'),
+        ('Каталог', f"{fmt_rub(mf['catalog'])} ({conversion(mf['catalog'], base)})"),
+        ('Карточка товара', f"{fmt_rub(mf['any_tariff'])} ({conversion(mf['any_tariff'], base)})"),
+        ('Экран оплаты', f"{fmt_rub(mf['any_checkout'])} ({conversion(mf['any_checkout'], base)})"),
+        ('Купили', f"{fmt_rub(mf['buyers'])} ({conversion(mf['buyers'], base)})"),
+    ]
+    rich_html = (
+        f'<h2>{heading}</h2>'
+        f'<h3>Воронка витрины</h3>' + rich_table(rich_funnel_rows)
+        + '<h3>Общие экраны</h3>' + rich_table(screen_rows)
+        + f'<h3>Товары (стр. {page + 1} из {total_pages})</h3>'
+        + (rich_table(tariff_rich_rows) if tariff_rich_rows else '<p>Товаров и просмотров за период пока нет.</p>')
+        + f'<footer>{note}</footer>'
+    )
+    rows = [
+        _views_source_tabs('views', period, source, ':0'),
+        report_period_buttons('views', period, f':{source}:0'),
+        *[(cb(f'🔍 {button_tariff_name(item["title"], max_len=28)}',
+              f'adm:views:t:{item["tariff_id"]}:{period}:{source}'),)
+          for item in page_items],
+    ]
+    if len(all_tariffs) > VIEWS_PAGE_SIZE:
+        rows.append(pager(f'adm:views:{period}:{source}', page, has_more))
+    rows.append((
+        cb('📖 Что внутри?', f'adm:views:preview:{period}:{source}:0'),
+        cb('🔀 Перетоки', f'adm:views:flow:{period}:{source}'),
+        cb('💳 Оплаты', f'adm:views:pay:{period}:{source}'),
+    ))
+    rows.append((cb('◀️ Аналитика', _stats_back_cb(period, source)),))
+    await screen(call, '\n'.join(text_lines), reply_markup=kb(*rows), rich_html=rich_html)
+
+
+@router.callback_query(F.data.regexp(r'^adm:views:preview:(1|7|30|all):(all|owner|partner)(?::([0-9]{1,4}))?$'))
+async def views_preview_report(call: CallbackQuery, db: Database):
+    await call.answer()
+    parts = call.data.split(':')
+    period = parts[3]
+    source = parts[4]
+    page = int(parts[5]) if len(parts) >= 6 else 0
+    days = period_days(period)
+    summary = await screen_views_summary(db, days, source=source)
+    all_tariffs = await tariff_preview_views_report(db, days, source=source)
+    page, total_pages, page_items, has_more = _paginate_view_items(all_tariffs, page)
+
+    base = summary['base_users']
+    source_tag = _VIEW_SOURCE_TAGS[source]
+    heading = f'📖 «Что внутри?» по товарам{source_tag} · {REPORT_PERIODS[period]}'
+    text_lines = [
+        f'<b>{heading}</b>',
+        '',
+        f'Аудитория периода · <b>{fmt_rub(base)}</b> чел.',
+        f'<b>Товары (стр. {page + 1} из {total_pages})</b>',
+    ]
+    rich_rows: list[tuple[str, str]] = []
+    for idx, item in enumerate(page_items):
+        display_title = _view_tariff_display_title(item)
+        pv = item['preview_users']
+        pct_aud = conversion(pv, base)
+        pct_card = conversion(pv, item['preview_base'])
+        pv_views = item['preview_total_views']
+        pv_repeat = item['preview_repeat_users']
+        avg_pv = fmt_money(item['preview_avg_views'])
+        pv_chk = item['preview_checkout_users']
+        pct_chk = conversion(pv_chk, pv)
+        pv_buy = item['preview_buyers']
+        cr_pv = conversion(pv_buy, pv)
+        lift = item['preview_lift']
+        cr_with = conversion(lift['with_buyers'], lift['with_users'])
+        cr_without = conversion(lift['without_buyers'], lift['without_users'])
+        has_prev = item['has_preview_section'] or pv > 0
+        if idx:
+            text_lines.append('')
+        text_lines.append(f'<b>{esc(display_title)}</b>')
+        if not has_prev:
+            text_lines.append('Раздел «Что внутри?» не настроен · 0 просмотров')
+            rich_rows.append((display_title, 'Раздел «Что внутри?» не настроен · 0 просмотров'))
+            continue
+        text_lines.extend([
+            f'Открыли «Что внутри?»: <b>{fmt_rub(pv)}</b> ({pct_aud} от ауд. · {pct_card} от карточки)',
+            f'Всего открытий: <b>{fmt_rub(pv_views)}</b> · 2+ раза: <b>{fmt_rub(pv_repeat)}</b> · в ср. {avg_pv}',
+            f'К оплате после: <b>{fmt_rub(pv_chk)}</b> ({pct_chk}) · купили товар: <b>{fmt_rub(pv_buy)}</b> (CR {cr_pv})',
+            f'Эффект для товара: с «Что внутри?» <b>{cr_with}</b> ({fmt_rub(lift["with_buyers"])}/{fmt_rub(lift["with_users"])}) · '
+            f'без него <b>{cr_without}</b> ({fmt_rub(lift["without_buyers"])}/{fmt_rub(lift["without_users"])})',
+        ])
+        rich_rows.append((
+            display_title,
+            f'Открыли: {fmt_rub(pv)} ({pct_aud} от ауд. · {pct_card} от карточки) · '
+            f'Открытий: {fmt_rub(pv_views)} (2+: {fmt_rub(pv_repeat)}) · '
+            f'К оплате: {fmt_rub(pv_chk)} ({pct_chk}) · Купили: {fmt_rub(pv_buy)} (CR {cr_pv}) · '
+            f'С просмотром {cr_with} vs без {cr_without}',
+        ))
+    if not page_items:
+        text_lines.append('Товаров и просмотров за период пока нет.')
+
+    note = ('Показано отдельно по каждому товару: 1 человек = 1 уникальный просмотр «Что внутри?» этого товара. '
+            'CR — покупки этого товара среди смотревших его раздел «Что внутри?» за период.')
+    text_lines.extend(['', f'<i>{note}</i>'])
+
+    rich_html = (
+        f'<h2>{heading}</h2>'
+        f'<p>Аудитория периода: {fmt_rub(base)} чел.</p>'
+        f'<h3>Товары (стр. {page + 1} из {total_pages})</h3>'
+        + (rich_table(rich_rows) if rich_rows else '<p>Товаров и просмотров за период пока нет.</p>')
+        + f'<footer>{note}</footer>'
+    )
+    rows = [
+        _views_source_tabs('views:preview', period, source, ':0'),
+        report_period_buttons('views:preview', period, f':{source}:0'),
+        *[(cb(f'🔍 {button_tariff_name(item["title"], max_len=28)}',
+              f'adm:views:t:{item["tariff_id"]}:{period}:{source}'),)
+          for item in page_items],
+    ]
+    if len(all_tariffs) > VIEWS_PAGE_SIZE:
+        rows.append(pager(f'adm:views:preview:{period}:{source}', page, has_more))
+    rows.append((
+        cb('◀️ К просмотрам', f'adm:views:{period}:{source}:0'),
+        cb('◀️ Аналитика', _stats_back_cb(period, source)),
+    ))
+    await screen(call, '\n'.join(text_lines), reply_markup=kb(*rows), rich_html=rich_html)
+
+
+@router.callback_query(F.data.regexp(r'^adm:views:t:([0-9]{1,16}):(1|7|30|all):(all|owner|partner)$'))
+async def tariff_views_detail(call: CallbackQuery, db: Database):
+    _, _, _, raw_tid, period, source = call.data.split(':')
+    tariff_id = int(raw_tid)
+    item = await tariff_deep_dive(db, tariff_id, period_days(period), source=source)
+    if item is None:
+        return await call.answer('Товар не найден.', show_alert=True)
+    await call.answer()
+
+    source_tag = _VIEW_SOURCE_TAGS[source]
+    title_short = item['title'][:65]
+    heading = f'🔍 {esc(title_short)} · {REPORT_PERIODS[period]}{source_tag}'
+    base = item['base_users']
+    viewers = item['viewers']
+    avg_views = fmt_money(item['avg_views_per_user'])
+    pct_base = conversion(viewers, base)
+    pct_repeat = conversion(item['repeat_viewers'], viewers)
+    pct_prev = conversion(item['preview_users'], item['preview_base'])
+    pct_chk = conversion(item['checkout_users'], item['checkout_base'])
+    cohort_cr = conversion(item['viewed_buyers'], viewers)
+    chk_cr = conversion(item['checkout_buyers'], item['checkout_users'])
+    rpv_rub = fmt_money(item['rpv_rub']) if viewers > 0 else '—'
+    rpv_stars = fmt_money(item['rpv_stars']) if viewers > 0 else '—'
+    lift = item['preview_lift']
+    cr_with = conversion(lift['with_buyers'], lift['with_users'])
+    cr_without = conversion(lift['without_buyers'], lift['without_users'])
+    med = _fmt_duration_short(item['median_buy_sec'])
+    avg = _fmt_duration_short(item['avg_buy_sec'])
+    start_med = _fmt_duration_short(item['start_median_sec'])
+    start_avg = _fmt_duration_short(item['start_avg_sec'])
+
+    preview_stat = (
+        f"{fmt_rub(item['preview_users'])} ({pct_prev} от карточки · {conversion(item['preview_users'], base)} от ауд. · "
+        f"2+: {fmt_rub(item['preview_repeat_users'])})"
+        if item['has_preview_section'] or item['preview_users']
+        else 'Раздел «Что внутри?» не настроен'
+    )
+    funnel_rows = [
+        ('Уникальные просмотры', f'{fmt_rub(viewers)} ({pct_base})'),
+        ('Возвращались 2+ раза', f"{fmt_rub(item['repeat_viewers'])} ({pct_repeat}) · в ср. {avg_views} откр./чел."),
+        ('Открыли «Что внутри?»', preview_stat),
+        ('Перешли к оплате', f"{fmt_rub(item['checkout_users'])} ({pct_chk})"),
+        ('Купили всего (заказов)', f"{fmt_rub(item['buyers'])} ({fmt_rub(item['sales'])}) · CR от просмотра {cohort_cr} · от оплаты {chk_cr}"),
+        ('Выручка и RPV', f"{fmt_rub(item['rub'])} ₽ · {fmt_rub(item['stars'])} ⭐ · RPV {rpv_rub} ₽ / {rpv_stars} ⭐"),
+    ]
+    lift_rows = [
+        ('Смотрели «Что внутри?»', f"{cr_with} ({fmt_rub(lift['with_buyers'])}/{fmt_rub(lift['with_users'])})"),
+        ('Не смотрели', f"{cr_without} ({fmt_rub(lift['without_buyers'])}/{fmt_rub(lift['without_users'])})"),
+    ]
+    speed_rows_rich = [
+        (f"От карточки товара (n={fmt_rub(item['time_samples'])})", f'медиана {med} · среднее {avg}'),
+        ('Корзины скорости', f"≤15 мин: {fmt_rub(item['fast_15m'])} · 15м–3ч: {fmt_rub(item['mid_3h'])} · >3ч: {fmt_rub(item['slow_3h'])}"),
+        (f"От /start (n={fmt_rub(item['start_time_samples'])})", f'медиана {start_med} · среднее {start_avg}'),
+    ]
+    also_rows = [(row['title'][:60], f"{fmt_rub(row['buyers'])} чел.") for row in item['also_bought']]
+
+    text_lines = [
+        f'<b>{heading}</b>',
+        '',
+        '<b>Воронка и интерес</b>',
+        *[f'{label} · <b>{value}</b>' for label, value in funnel_rows],
+        '',
+        '<b>Влияние «Что внутри?» на покупку этого товара</b>',
+        *[f'{label} · <b>{value}</b>' for label, value in lift_rows],
+        '',
+        '<b>Скорость покупки (1-я покупка товара)</b>',
+        f"От карточки товара (n={fmt_rub(item['time_samples'])}) · медиана <b>{med}</b> · среднее <b>{avg}</b>",
+        f"Корзины скорости · <b>≤15 мин: {fmt_rub(item['fast_15m'])} · 15м–3ч: {fmt_rub(item['mid_3h'])} · &gt;3ч: {fmt_rub(item['slow_3h'])}</b>",
+        f"От /start (n={fmt_rub(item['start_time_samples'])}) · медиана <b>{start_med}</b> · среднее <b>{start_avg}</b>",
+        '',
+        '<b>Что ещё покупали смотревшие этот товар</b>',
+    ]
+    if item['also_bought']:
+        text_lines.extend(
+            f"• {esc(row['title'][:55])} — <b>{fmt_rub(row['buyers'])}</b> чел."
+            for row in item['also_bought']
+        )
+    else:
+        text_lines.append('Перетоков в другие товары пока нет.')
+
+    rich_html = (
+        f'<h2>{heading}</h2>'
+        '<h3>Воронка и интерес</h3>' + rich_table(funnel_rows)
+        + '<h3>Влияние «Что внутри?» на покупку этого товара</h3>' + rich_table(lift_rows)
+        + '<h3>Скорость покупки (1-я покупка товара)</h3>' + rich_table(speed_rows_rich)
+        + '<h3>Что ещё покупали смотревшие этот товар</h3>'
+        + (rich_table(also_rows) if also_rows else '<p>Перетоков в другие товары пока нет.</p>')
+    )
+    rows = (
+        _views_source_tabs(f'views:t:{tariff_id}', period, source),
+        report_period_buttons(f'views:t:{tariff_id}', period, f':{source}'),
+        (cb('◀️ К просмотрам', f'adm:views:{period}:{source}:0'),),
+    )
+    await screen(call, '\n'.join(text_lines), reply_markup=kb(*rows), rich_html=rich_html)
+
+
+@router.callback_query(F.data.regexp(r'^adm:views:flow:(1|7|30|all):(all|owner|partner)$'))
+async def views_behavior_report(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, _, period, source = call.data.split(':')
+    report = await behavior_insights_report(db, period_days(period), source=source)
+    source_tag = _VIEW_SOURCE_TAGS[source]
+    heading = f'🔀 Перетоки и влияние экранов{source_tag} · {REPORT_PERIODS[period]}'
+
+    tr_rich: list[tuple[str, str]] = []
+    tr_text: list[str] = []
+    for tr in report['transitions']:
+        icon = '🔀' if tr['is_cross'] else '✅'
+        share = conversion(tr['buyers'], tr['from_total'])
+        tr_text.append(
+            f"{icon} {esc(tr['from_title'][:32])} → {esc(tr['to_title'][:32])}: "
+            f"<b>{fmt_rub(tr['buyers'])} чел.</b> ({share})"
+        )
+        tr_rich.append((
+            f"{icon} {tr['from_title'][:28]} → {tr['to_title'][:28]}",
+            f"{fmt_rub(tr['buyers'])} чел. ({share})",
+        ))
+
+    up_rich: list[tuple[str, str]] = []
+    up_text: list[str] = []
+    for up in report['upgrade_paths']:
+        up_text.append(
+            f"{esc(up['first_title'][:32])} → {esc(up['next_title'][:32])}: "
+            f"<b>{fmt_rub(up['buyers'])} чел.</b>"
+        )
+        up_rich.append((
+            f"{up['first_title'][:30]} → {up['next_title'][:30]}",
+            f"{fmt_rub(up['buyers'])} чел.",
+        ))
+
+    lift_rich: list[tuple[str, str]] = []
+    lift_text: list[str] = []
+    for key, label in _CR_LIFT_LABELS:
+        item = report['screen_cr_lift'][key]
+        vu, vb = item['viewed_users'], item['viewed_buyers']
+        nvu, nvb = item['not_viewed_users'], item['not_viewed_buyers']
+        cr_v = conversion(vb, vu)
+        cr_nv = conversion(nvb, nvu)
+        lift_text.append(
+            f'{label}: Смотрели: <b>{cr_v}</b> ({fmt_rub(vb)}/{fmt_rub(vu)}) · '
+            f'Нет: <b>{cr_nv}</b> ({fmt_rub(nvb)}/{fmt_rub(nvu)})'
+        )
+        lift_rich.append((
+            label,
+            f'Смотрели: {cr_v} ({fmt_rub(vb)}/{fmt_rub(vu)}) · Нет: {cr_nv} ({fmt_rub(nvb)}/{fmt_rub(nvu)})',
+        ))
+
+    prem_rich: list[tuple[str, str]] = []
+    prem_text: list[str] = []
+    for seg_key, seg_label in (('premium', '⭐ Telegram Premium'), ('regular', '👤 Обычные')):
+        seg = report['premium_split'][seg_key]
+        view_pct = conversion(seg['tariff_viewers'], seg['users'])
+        buy_cr = conversion(seg['buyers'], seg['users'])
+        top_text = (
+            f"{seg['top_tariff_title'][:32]} ({fmt_rub(seg['top_tariff_viewers'])})"
+            if seg['top_tariff_title'] else '—'
+        )
+        prem_text.append(
+            f"{seg_label}: <b>{fmt_rub(seg['users'])}</b> чел. · смотрели товары: "
+            f"<b>{fmt_rub(seg['tariff_viewers'])}</b> ({view_pct}) · купили: "
+            f"<b>{fmt_rub(seg['buyers'])}</b> (CR {buy_cr}) · топ: {esc(top_text)}"
+        )
+        prem_rich.append((
+            seg_label,
+            f"{fmt_rub(seg['users'])} чел. · товары {fmt_rub(seg['tariff_viewers'])} ({view_pct}) · "
+            f"купили {fmt_rub(seg['buyers'])} (CR {buy_cr}) · топ: {top_text}",
+        ))
+
+    text_lines = [
+        f'<b>{heading}</b>',
+        '',
+        '<b>🔀 Перетоки (Первый открытый товар → Первая покупка)</b>',
+        *(tr_text or ['Пока недостаточно данных о переходах.']),
+        '',
+        '<b>⬆️ От какого товара докупают (апгрейды и 2-е покупки)</b>',
+        *(up_text or ['Повторных покупок за период пока нет.']),
+        '',
+        '<b>📊 Влияние общих экранов на покупку (среди смотревших товары)</b>',
+        *lift_text,
+        '',
+        '<b>⭐ Telegram Premium vs Обычные</b>',
+        *prem_text,
+    ]
+    rich_html = (
+        f'<h2>{heading}</h2>'
+        '<h3>🔀 Перетоки (Первый открытый товар → Первая покупка)</h3>'
+        + (rich_table(tr_rich) if tr_rich else '<p>Пока недостаточно данных о переходах.</p>')
+        + '<h3>⬆️ От какого товара докупают (апгрейды и 2-е покупки)</h3>'
+        + (rich_table(up_rich) if up_rich else '<p>Повторных покупок за период пока нет.</p>')
+        + '<h3>📊 Влияние общих экранов на покупку (среди смотревших товары)</h3>' + rich_table(lift_rich)
+        + '<h3>⭐ Telegram Premium vs Обычные</h3>' + rich_table(prem_rich)
+    )
+    rows = (
+        _views_source_tabs('views:flow', period, source),
+        report_period_buttons('views:flow', period, f':{source}'),
+        (cb('📖 «Что внутри?» по товарам', f'adm:views:preview:{period}:{source}:0'),),
+        (cb('◀️ К просмотрам', f'adm:views:{period}:{source}:0'),
+         cb('◀️ Аналитика', _stats_back_cb(period, source))),
+    )
+    await screen(call, '\n'.join(text_lines), reply_markup=kb(*rows), rich_html=rich_html)
+
+
+@router.callback_query(F.data.regexp(r'^adm:views:pay:(1|7|30|all):(all|owner|partner)$'))
+async def views_payments_report(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, _, period, source = call.data.split(':')
+    funnel = await payment_methods_funnel(db, period_days(period), source=source)
+    source_tag = _VIEW_SOURCE_TAGS[source]
+    heading = f'💳 Воронка способов оплаты{source_tag} · {REPORT_PERIODS[period]}'
+
+    opened = funnel['checkout_opened_users']
+    paid_users = funnel['paid_total_users']
+    paid_orders = funnel['paid_total_orders']
+    stars = funnel['stars']
+    stars_share = conversion(stars['paid_orders'], paid_orders)
+
+    summary_rows = [
+        ('Открыли экран оплаты', fmt_rub(opened)),
+        ('Оплатили', f'{fmt_rub(paid_users)} ({conversion(paid_users, opened)})'),
+        ('Оплачено заказов', fmt_rub(paid_orders)),
+    ]
+    stars_rows = [
+        ('Экран оплаты (с кнопкой Stars)', fmt_rub(stars['checkout_users'])),
+        ('Подтвердили окно Stars', fmt_rub(stars['precheckout_users'])),
+        ('Оплатили', f"{fmt_rub(stars['paid_users'])} ({fmt_rub(stars['paid_orders'])} зак., доля {stars_share})"),
+        ('Сумма', f"{fmt_rub(stars['stars_sum'])} ⭐"),
+    ]
+    text_lines = [
+        f'<b>{heading}</b>',
+        '',
+        f'Открыли экран оплаты · <b>{fmt_rub(opened)}</b> · Оплатили · <b>{fmt_rub(paid_users)}</b> '
+        f'({conversion(paid_users, opened)}) · Заказов · <b>{fmt_rub(paid_orders)}</b>',
+        '',
+        '<b>Telegram Stars</b>',
+        f"Экран оплаты (с кнопкой Stars): <b>{fmt_rub(stars['checkout_users'])}</b> · "
+        f"Подтвердили окно Stars: <b>{fmt_rub(stars['precheckout_users'])}</b> · "
+        f"Оплатили: <b>{fmt_rub(stars['paid_users'])}</b> ({fmt_rub(stars['paid_orders'])} зак., доля {stars_share}) · "
+        f"<b>{fmt_rub(stars['stars_sum'])} ⭐</b>",
+    ]
+    rich_parts = [
+        f'<h2>{heading}</h2>',
+        '<h3>Сводка</h3>',
+        rich_table(summary_rows),
+        '<h3>Telegram Stars</h3>',
+        rich_table(stars_rows),
+    ]
+    if funnel['external']:
+        text_lines.extend(['', '<b>Внешние кассы</b>'])
+        for ext_idx, ext in enumerate(funnel['external']):
+            prov_label = PROVIDERS.get(ext['provider'], ext['provider'])
+            share_ext = conversion(ext['paid_orders'], paid_orders)
+            cr_issued = conversion(ext['paid_users'], ext['issued_users'])
+            failed_part = (
+                f" · Ошибок создания: <b>{fmt_rub(ext['failed_creation_users'])}</b>"
+                if ext['failed_creation_users'] > 0 else ''
+            )
+            if ext_idx:
+                text_lines.append('')
+            text_lines.extend([
+                f'<b>{esc(prov_label)}</b>',
+                f"Нажали способ: <b>{fmt_rub(ext['clicked_users'])}</b> · "
+                f"Получили счёт: <b>{fmt_rub(ext['issued_users'])}</b>{failed_part}",
+                f"Оплатили: <b>{fmt_rub(ext['paid_users'])}</b> (CR от счёта {cr_issued}) · "
+                f"{fmt_rub(ext['paid_orders'])} зак. (доля {share_ext}) · <b>{fmt_rub(ext['rub_sum'])} ₽</b>",
+            ])
+            ext_rows = [
+                ('Нажали способ', fmt_rub(ext['clicked_users'])),
+                ('Получили счёт', fmt_rub(ext['issued_users'])),
+            ]
+            if ext['failed_creation_users'] > 0:
+                ext_rows.append(('Ошибок создания', fmt_rub(ext['failed_creation_users'])))
+            ext_rows.extend([
+                ('Оплатили', f"{fmt_rub(ext['paid_users'])} (CR от счёта {cr_issued})"),
+                ('Заказов и доля', f"{fmt_rub(ext['paid_orders'])} зак. (доля {share_ext})"),
+                ('Сумма', f"{fmt_rub(ext['rub_sum'])} ₽"),
+            ])
+            rich_parts.extend([f'<h3>{esc(prov_label)}</h3>', rich_table(ext_rows)])
+    else:
+        text_lines.extend(['', 'Платежей через внешние кассы за период не было.'])
+        rich_parts.extend(['<h3>Внешние кассы</h3>', '<p>Платежей через внешние кассы за период не было.</p>'])
+
+    note = ('Период считается по дате создания счёта. Stars-кнопка всегда показывается на общем экране оплаты '
+            'рядом с СБП и CryptoBot, поэтому конверсию Stars оценивайте по шагу '
+            '«Подтвердили окно Stars → Оплатили».')
+    text_lines.extend(['', f'<i>{note}</i>'])
+    rich_parts.append(f'<footer>{note}</footer>')
+
+    rows = (
+        _views_source_tabs('views:pay', period, source),
+        report_period_buttons('views:pay', period, f':{source}'),
+        (cb('◀️ К просмотрам', f'adm:views:{period}:{source}:0'),
+         cb('◀️ Аналитика', _stats_back_cb(period, source))),
+    )
+    await screen(call, '\n'.join(text_lines), reply_markup=kb(*rows), rich_html=''.join(rich_parts))
 
 
 AUDIT_ACTIONS = {
+    'traffic_invite_created': 'Создана именная ссылка',
+    'sales_experiment_start': 'Запущен эксперимент',
+    'sales_experiment_stop': 'Завершён эксперимент',
     'tariff_new': 'Создание товара', 'tariff_edit': 'Изменение товара',
     'tariff_media': 'Обложка товара', 'tariff_preview_media': 'Медиа «Что внутри?»',
     'section_edit': 'Изменение раздела', 'setting_edit': 'Настройки', 'promo_upsert': 'Сохранение промокода',
@@ -470,6 +1668,19 @@ AUDIT_ACTIONS = {
     'review_delete': 'Удаление отзыва',
     'review_push_setting': 'Настройка пушей отзывов',
     'review_push_blast': 'Рассылка отзывов',
+    'micro_offer_create': 'Создание скрытого микрооффера',
+    'micro_offer_enabled': 'Переключение скрытого микрооффера',
+    'micro_offer_edit': 'Настройка скрытого микрооффера',
+    'partner_approve': 'Одобрение партнёра',
+    'partner_reject': 'Отклонение заявки партнёра',
+    'partner_rate': 'Изменение ставки партнёра',
+    'partner_status': 'Статус партнёра',
+    'partner_detach_channel': 'Отвязка канала партнёра',
+    'partner_add_channel': 'Подключение канала партнёром',
+    'partner_channel_toggle': 'Настройка канала партнёром',
+    'partner_payout': 'Фиксация выплаты партнёру',
+    'partner_setting': 'Настройка партнёрской программы',
+    'partner_reply': 'Ответ партнёру',
 }
 
 
@@ -483,9 +1694,11 @@ async def audit_log(call: CallbackQuery, db: Database):
     lines = [f"• <b>{esc(AUDIT_ACTIONS.get(entry['action'], entry['action']))}</b>\n"
              f"  {short_date(entry['created_at'])} · <code>{entry['actor']}</code>\n"
              f"  <code>{esc(entry['subject'][:100])}</code>" for entry in entries[:PAGE_SIZE]]
+    navigation = pager('adm:audit', page, len(entries) > PAGE_SIZE)
+    rich_rows = [navigation, (cb('‹ Назад', 'adm:home'),)] if navigation else [(cb('‹ Назад', 'adm:home'),)]
     await screen(call, f"<b>📋 Журнал · стр. {page + 1}</b>\n\n" + ('\n\n'.join(lines) or 'Записей нет.'),
-                 reply_markup=kb(pager('adm:audit', page, len(entries) > PAGE_SIZE),
-                                 (cb('🏠 Главное меню', 'adm:home'),)))
+                 reply_markup=kb(navigation) if navigation else None,
+                 rich_markup=kb(*rich_rows))
 
 
 @router.callback_query(F.data == 'adm:health')
@@ -504,7 +1717,7 @@ async def readiness(call: CallbackQuery, shop: Shop, db: Database, bot: Bot):
             if not 0 <= tariff['duration_days'] <= MAX_DURATION_DAYS:
                 raise ShopError('Некорректный срок доступа.')
             if channels:
-                await validate_sale_channels(bot, channels)
+                await validate_sale_channels(bot, channels, force=True)
         except ValueError as exc:
             lines.append(f"❌ {label} · {exc}")
         else:
@@ -516,9 +1729,9 @@ async def readiness(call: CallbackQuery, shop: Shop, db: Database, bot: Bot):
                 mode = 'продажа без канала'
             lines.append(f"✅ {label} · {mode}")
     body = esc('\n'.join(lines)[:2900])
-    await screen(call, f"<b>🩺 Готовность магазина</b>\n\n{body}", reply_markup=kb(
-        (cb('📦 Товары', 'adm:tariffs'), cb('⚙️ Настройки', 'adm:settings')),
-        (cb('🏠 Главное меню', 'adm:home'),)))
+    health_row = (cb('📦 Товары', 'adm:tariffs'), cb('⚙️ Настройки', 'adm:settings'))
+    await screen(call, f"<b>🩺 Готовность магазина</b>\n\n{body}", reply_markup=kb(health_row),
+                 rich_markup=kb(health_row, (cb('‹ Назад', 'adm:home'),)))
 
 
 async def payment_settings_screen(target: Message | CallbackQuery, db: Database, payments: Payments,
@@ -531,9 +1744,26 @@ async def payment_settings_screen(target: Message | CallbackQuery, db: Database,
         if crypto.token else
         '⚪ выключен (требуется API-токен, кнопка скрыта)'
     )
+    bank = payments.bank_adapter
+    if bank is None:
+        bank_block = '<b>Карта РФ / СБП (CactusPay)</b> · ⚪ не настроена (укажите CACTUSPAY_TOKEN и PUBLIC_BASE_URL в .env)'
+    else:
+        if payments.bank_checkout_provider:
+            bank_status = '🟢 оплата включена (кнопка Карта РФ / СБП видна)'
+        elif not payments.config.public_https_configured:
+            bank_status = '⚪ приём скрыт (нужен HTTPS PUBLIC_BASE_URL в .env)'
+        elif not payments.config.allow_external_methods:
+            bank_status = '⚪ приём выключен (ENABLE_EXTERNAL_PAYMENTS=0)'
+        else:
+            bank_status = '⚪ приём выключен в адаптере'
+        bank_block = (
+            f"<b>Карта РФ / СБП ({esc(bank.provider)})</b> · {bank_status}\n"
+            f"<code>/webhooks/payments/{esc(bank.provider)}</code> · путь для HTTPS-вебхука"
+        )
     text = (
         '<b>💰 Платежи</b>\n\n'
         '<b>Telegram Stars</b> · оплата цифрового доступа\n\n'
+        f"{bank_block}\n\n"
         f"<b>CryptoBot (Crypto Pay)</b> · {crypto_status}\n"
         f"Сеть · {'тестовая' if crypto.testnet else 'рабочая'}\n"
         '<code>/webhooks/cryptopay</code> · путь для HTTPS-вебхука'
@@ -553,8 +1783,8 @@ async def payment_settings_screen(target: Message | CallbackQuery, db: Database,
             if payments.crypto_enabled else
             cb('🟢 Включить CryptoBot', 'adm:crypto:enable:1', style='success'),
         ))
-    rows.append((cb('🏠 Главное меню', 'adm:home'),))
-    await screen(target, text, reply_markup=kb(*rows))
+    await screen(target, text, reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 @router.callback_query(F.data == 'adm:payments')
@@ -631,19 +1861,15 @@ async def greetings_panel(target: Message | CallbackQuery, db: Database, page: i
     values = {row['key']: row['value'] == '1' for row in switches}
     enabled, automatic = values['greeting_enabled'], values['greeting_auto_new']
     page_size = 8
-    channels = await db.read("""SELECT * FROM welcome_channels ORDER BY is_admin DESC, title, chat_id
-        LIMIT ? OFFSET ?""", (page_size + 1, page * page_size), many=True)
+    channels = await db.greeting_panel_channels(page_size + 1, page * page_size)
     rows = [
         (cb('⏸ Выключить приветствие' if enabled else '▶️ Включить приветствие',
             f'adm:greetswitch:main:{int(not enabled)}', style='danger' if enabled else 'success'),),
         (cb('⚡ Новые каналы: авто' if automatic else '⚪ Новые каналы: вручную',
             f'adm:greetswitch:auto:{int(not automatic)}'),),
     ]
-    protected = await asyncio.gather(*(db.paid_channel(c['chat_id']) for c in channels[:page_size]))
-    for channel, paid in zip(channels, protected):
-        if paid:
-            status = '🔒'
-        elif not channel['is_admin'] or not channel['can_invite']:
+    for channel in channels[:page_size]:
+        if not channel['is_admin'] or not channel['can_invite']:
             status = '⚠️'
         else:
             status = '🟢' if enabled and channel['enabled'] else '⚪'
@@ -655,16 +1881,15 @@ async def greetings_panel(target: Message | CallbackQuery, db: Database, page: i
     if len(channels) > page_size:
         navigation.append(cb('▶️', f'adm:greetings:{page + 1}'))
     rows.extend((navigation, (cb('➕ Добавить канал', 'adm:greetadd'),
-                             cb('🖼 Текст и баннер', 'adm:section:join_welcome')),
-                 (cb('◀️ Меню', 'adm:home'),)))
+                             cb('🖼 Текст и баннер', 'adm:section:join_welcome'))))
     await screen(target,
         '<b>👋 Приветка по заявкам</b>\n\n'
         f"Общий режим · <b>{'включён' if enabled else 'выключен'}</b>\n"
         f"Новые каналы · <b>{'автовключение' if automatic else 'ручное включение'}</b>\n\n"
         'Добавьте бота в канал как администратора с правом приглашать пользователей. '
-        'Канал появится здесь после обновления прав или первой заявки. Уже известные каналы сохраняют свой режим. '
-        'Платные каналы отмечены 🔒.',
+        'Канал появится здесь после обновления прав или первой заявки. Уже известные каналы сохраняют свой режим.',
         reply_markup=kb(*rows),
+        rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)),
     )
 
 
@@ -703,6 +1928,26 @@ async def greeting_channel_card(target: Message | CallbackQuery, db: Database, c
                  f"Автоодобрение заявок · {'включено' if auto else 'выключено'}")
         if not global_enabled:
             text += '\n\nОбщий режим выключен. Бот начнёт писать после его включения.'
+    funnel = await acquisition_summary(db, None, chat_id)
+    products = await product_sales(db, None, PAGE_SIZE + 1, 0, chat_id=chat_id)
+    summary = [
+        ('Записей о заявках', funnel['requests']),
+        ('Уникальные заявители', funnel['applicants']),
+        ('Получили приветствие', funnel['delivered']),
+    ]
+    product_facts = [(item['title'][:75], item['sales']) for item in products[:PAGE_SIZE]]
+    subtitle = 'Продажи товаров из канала · Всё время'
+    empty = 'По этому каналу пока нет учтённых продаж.'
+    rich = rich_paragraphs(text) + '<h3>Заявки · Всё время</h3>' + rich_table(summary)
+    text += '\n\n<b>Заявки · Всё время</b>\n' + '\n'.join(f'{label} · <b>{value}</b>' for label, value in summary)
+    text += f'\n\n<b>{subtitle}</b>\n'
+    rich += f'<h3>{subtitle}</h3>'
+    if product_facts:
+        text += '\n'.join(f'{esc(title)} · <b>{quantity}</b> оплачено' for title, quantity in product_facts)
+        rich += rich_table([(title, f'{quantity} оплачено') for title, quantity in product_facts])
+    else:
+        text += empty
+        rich += f'<p>{empty}</p>'
     rows = []
     if not paid and (enabled or available):
         rows.append((cb('⏸ Выключить в канале' if enabled else '▶️ Включить в канале',
@@ -711,10 +1956,19 @@ async def greeting_channel_card(target: Message | CallbackQuery, db: Database, c
     if not paid and (auto or (enabled and available)):
         rows.append((cb('Выключить автоодобрение' if auto else 'Включить автоодобрение',
                         f'adm:greetset:{chat_id}:auto_approve:{int(not auto)}'),))
+    if channel.get('partner_id'):
+        text += f"\n\n🤝 <b>Канал партнёра</b> (ID <code>{channel['partner_id']}</code>)"
+        rows.append((cb('🤝 Карточка партнёра', f"adm:prt:card:{channel['partner_id']}:7"),))
+    elif not paid and channel.get('owner_type') == 'owner':
+        actions = [cb('💎 Доход канала', f'adm:traffic:7:{chat_id}:-:0')]
+        if available:
+            actions.append(cb('➕ Именная ссылка', f'adm:trafficinvite:7:{chat_id}'))
+        rows.append(actions)
     rows.extend(((cb('📊 Воронка канала', f'adm:funnel:7:{chat_id}'),
-                  cb('🔄 Проверить права', f'adm:greetcheck:{chat_id}')),
+                  cb('📦 Продажи канала', f'adm:products:all:{chat_id}:0')),
+                 (cb('🔄 Проверить права', f'adm:greetcheck:{chat_id}'),),
                  (cb('◀️ Каналы', 'adm:greetings'),)))
-    await screen(target, text, reply_markup=kb(*rows))
+    await screen(target, text, reply_markup=kb(*rows), rich_html=rich)
 
 
 @router.callback_query(F.data.regexp(r'^adm:greet:-[0-9]{1,16}$'))
@@ -734,11 +1988,13 @@ async def set_greeting_channel(call: CallbackQuery, db: Database):
     channel = await db.read('SELECT * FROM welcome_channels WHERE chat_id=?', (chat_id,))
     if not channel:
         return await call.answer('Канал не найден.', show_alert=True)
+    if channel.get('partner_id'):
+        return await call.answer('Это канал партнёра. Управляйте им в разделе «🤝 Партнёры».', show_alert=True)
     if value == '1' and (not channel['can_invite'] or not channel['is_admin'] or await db.paid_channel(chat_id)):
         return await call.answer('Проверьте права бота и назначение канала.', show_alert=True)
     if value == '1' and field == 'auto_approve' and not channel['enabled']:
         return await call.answer('Сначала включите приветствие для канала.', show_alert=True)
-    await db.execute(f'UPDATE welcome_channels SET {field}=? WHERE chat_id=?', (int(value), chat_id))
+    await db.execute(f"UPDATE welcome_channels SET {field}=?, owner_type='owner' WHERE chat_id=?", (int(value), chat_id))
     await db.audit(call.from_user.id, 'greeting_channel', f'{chat_id}:{field}={value}')
     await call.answer('Настройка сохранена.')
     await greeting_channel_card(call, db, {**channel, field: int(value)})
@@ -763,7 +2019,8 @@ async def greeting_add_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(AdminState.greeting_channel)
     await call.answer()
     await call.message.answer('Перешлите любой пост из канала или пришлите его ID, например <code>-1001234567890</code>. '
-                              'Боту нужны права администратора на приглашения. Для отмены используйте /cancel.')
+                              'Боту нужны права администратора на приглашения. Для отмены используйте /cancel.',
+                              reply_markup=form_nav('◀️ Отменить', 'adm:greetings'))
 
 
 @router.message(AdminState.greeting_channel, ~F.text.startswith('/'))
@@ -782,6 +2039,9 @@ async def greeting_add_save(message: Message, state: FSMContext, bot: Bot, db: D
         return await message.answer('Канал недоступен. Проверьте ID и права бота.')
     if not channel or not channel['is_admin']:
         return await message.answer('Добавьте бота в администраторы канала и попробуйте ещё раз.')
+    if channel.get('partner_id'):
+        return await message.answer('Этот канал уже закреплён за партнёром.')
+    await db.execute("UPDATE welcome_channels SET owner_type='owner' WHERE chat_id=? AND partner_id IS NULL", (chat_id,))
     await db.audit(message.from_user.id, 'greeting_add_channel', str(chat_id))
     await state.clear()
     await greeting_channel_card(message, db, channel)
@@ -793,9 +2053,11 @@ async def tariff_list(target: Message | CallbackQuery, db: Database, page: int =
     rows = [(cb(f"{'🟢' if t['active'] else '⚪'} #{t['id']} · {t['title'][:28]} · {fmt_rub(t['rub'])} ₽ / {fmt_rub(t['stars'])} ⭐",
                 f"adm:t:{t['id']}"),) for t in items[:PAGE_SIZE]]
     rows.extend((pager('adm:tariffs', page, len(items) > PAGE_SIZE),
-                 (cb('➕ Создать товар', 'adm:newt', style='success'), cb('🏠 Главное меню', 'adm:home'))))
+                 (cb('➕ Создать товар', 'adm:newt', style='success'),)))
     await screen(target, f"<b>📦 Товары</b>\nСтраница {page + 1}"
-                 + ('' if items else '\n\nВ этом разделе пока пусто.'), reply_markup=kb(*rows))
+                 + ('' if items else '\n\nВ этом разделе пока пусто.'),
+                 reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 @router.callback_query(F.data == 'adm:tariffs')
@@ -815,7 +2077,8 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
         delivery = f"Доступ по заявке\n<code>{esc(tariff['channel_ids'])}</code>"
     else:
         delivery = 'Продажа без канала' if tariff.get('allow_no_channel') else 'Требует настройки'
-    status = 'Опубликован' if tariff['active'] else 'Черновик'
+    is_micro = bool(tariff.get('micro_offer'))
+    status = 'Микрооффер' if is_micro else 'Опубликован' if tariff['active'] else 'Черновик'
     media_labels = {'photo': 'Фото загружено', 'video': 'Видео загружено', 'animation': 'GIF загружен'}
     cover = media_labels.get(tariff.get('media_type', '')) if has_product_photo(tariff) else 'Не загружено'
     details = 'Отдельное описание' if tariff['preview_description'] else 'Текст из карточки'
@@ -827,7 +2090,8 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
     tier_short = {'ultra': 'ULTRA', 'diamond': 'DIAMOND'}.get(tier, 'Обычный')
     text = (f"<b>📦 Товар #{tid} · {status}</b>\n{esc(tariff['title'][:100])}\n\n"
             f"{esc(tariff['description'][:240]) or 'Описание пока пустое.'}\n\n"
-            f"Цена <b>{fmt_rub(tariff['stars'])} ⭐</b> · <b>{fmt_rub(tariff['rub'])} ₽</b> (CryptoBot / Trade-In / скидки)\n"
+            f"Цена в Stars · <b>{fmt_rub(tariff['stars'])} ⭐</b>\n"
+            f"Цена в рублях · <b>{fmt_rub(tariff['rub'])} ₽</b>\n"
             f"Срок <b>{duration(tariff['duration_days'])}</b> · класс <b>{tier_label}</b>\n"
             f"Выдача · {delivery}\n"
             f"Обложка карточки · {cover}\n"
@@ -836,9 +2100,6 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
         text += '\nГотовую ссылку получатель может переслать. Бот не управляет вступлением по ней.'
     if tariff['active'] and not urls and not tariff['channel_ids'] and not tariff.get('allow_no_channel'):
         text += '\n\n⚠️ <b>Товар опубликован без привязанного канала или ссылки — при покупке появится ошибка «Товар пока недоступен».</b>'
-    rate_warn = _tariff_rate_warning(tariff)
-    if rate_warn:
-        text += '\n\n' + rate_warn
     caption_warn = _tariff_caption_warning(tariff)
     if caption_warn:
         text += '\n\n' + esc(caption_warn)
@@ -846,16 +2107,16 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
         text += '\n\n' + esc(notice)
     rows = [
         (cb('✏️ Название', f'adm:tf:{tid}:title'), cb('📝 Описание', f'adm:tf:{tid}:description')),
-        (cb('⭐ Цена', f'adm:tf:{tid}:stars'), cb('₽ Цена (Crypto)', f'adm:tf:{tid}:rub')),
+        (cb('⭐ Цена в Stars', f'adm:tf:{tid}:stars'), cb('₽ Цена в рублях', f'adm:tf:{tid}:rub')),
         (cb('🕓 Срок', f'adm:tf:{tid}:duration_days'),),
         (cb('🔗 Ссылка покупателю', f'adm:tf:{tid}:buyer_link'), cb('🔑 Привязка канала', f'adm:tf:{tid}:delivery')),
         (cb('🖼 Медиа карточки', f'adm:tm:{tid}'), cb('👀 Что внутри?', f'adm:tinside:{tid}')),
         (cb('🎬 Медиа «Что внутри?»', f'adm:tpm:{tid}'), cb('👁 Предпросмотр', f'adm:tpreview:{tid}')),
-        (cb(f'👑 Класс: {tier_short}', f'adm:ttier:{tid}'),),
+        (cb(f'👑 Класс: {tier_short}', f'adm:ttier:{tid}'),) if not is_micro else (),
         (cb('Скрыть с витрины' if tariff['active'] else '🚀 Опубликовать',
             f"adm:tset:{tid}:{int(not tariff['active'])}",
-            style='danger' if tariff['active'] else 'success'),),
-        (cb('◀️ Товары', 'adm:tariffs'), cb('🏠 Главное меню', 'adm:home')),
+            style='danger' if tariff['active'] else 'success'),) if not is_micro else (),
+        (cb('◀️ К микроофферу', 'adm:micro') if is_micro else cb('◀️ Товары', 'adm:tariffs'),),
     ]
     await screen(target, text, reply_markup=kb(*rows))
 
@@ -902,6 +2163,8 @@ async def tariff_cycle_tier(call: CallbackQuery, shop: Shop, db: Database):
     tariff = await shop.get_tariff(tid)
     if not tariff:
         return await call.answer('Товар не найден.', show_alert=True)
+    if tariff.get('micro_offer'):
+        return await call.answer('Для микрооффера класс не настраивается.', show_alert=True)
     current = tariff_tier_kind(tariff['title'], tariff.get('tier', ''))
     cycle = {'': 'ultra', 'ultra': 'diamond', 'diamond': 'regular'}
     next_tier = cycle.get(current, 'regular')
@@ -919,12 +2182,14 @@ async def tariff_publish(call: CallbackQuery, shop: Shop, db: Database, bot: Bot
         return await call.answer('Товар не найден.', show_alert=True)
     await call.answer()
     if active == '1':
+        if tariff.get('micro_offer'):
+            return await tariff_screen(call, tariff, notice='Микрооффер отправляется только персонально.')
         if not tariff['active'] and not has_product_photo(tariff):
             return await tariff_screen(call, tariff, notice='Загрузите фото или видео товара перед публикацией.')
         try:
             channels, _ = tariff_delivery(tariff)
             if channels:
-                await validate_sale_channels(bot, channels)
+                await validate_sale_channels(bot, channels, force=True)
         except ValueError as exc:
             return await tariff_screen(call, tariff, notice=str(exc))
     def publish(con):
@@ -945,7 +2210,7 @@ async def tariff_publish(call: CallbackQuery, shop: Shop, db: Database, bot: Bot
     await tariff_screen(call, current, notice=notice)
 
 
-@router.callback_query(F.data.regexp(r'^adm:tpreview:[0-9]{1,16}(:details)?$'))
+@router.callback_query(F.data.regexp(r'^adm:tpreview:[0-9]{1,16}(?::details)?(?::media)?$'))
 async def tariff_preview_admin(call: CallbackQuery, shop: Shop):
     parts = call.data.split(':')
     tid = int(parts[2])
@@ -953,15 +2218,21 @@ async def tariff_preview_admin(call: CallbackQuery, shop: Shop):
     if not tariff:
         return await call.answer('Товар не найден.', show_alert=True)
     await call.answer()
-    details = len(parts) == 4
-    buyers = None if details else await get_live_tariff_buyers(shop, shop.db, tariff)
-    text = product_text(tariff, tariff['stars'], buyers=buyers, project_name=await shop.db.project_name())
-    toggle = (cb('📦 Карточка', f'adm:tpreview:{tid}') if details
-              else cb('👀 Что внутри?', f'adm:tpreview:{tid}:details'))
-    media_id, media_type = tariff_view_media(tariff, details=details)
-    back = cb('◀️ К настройкам', f'adm:tinside:{tid}') if details else cb('◀️ К товару', f'adm:t:{tid}')
-    await send_section(call.message, {'value': text, 'media_id': media_id, 'media_type': media_type},
-                       markup=kb((toggle,), (back,)))
+    details = 'details' in parts[3:]
+    from_library = parts[-1] == 'media'
+    suffix = ':media' if from_library else ''
+    section = tariff_section(tariff, tariff['stars'], details=details, rub=tariff['rub'],
+                             project_name=await shop.db.project_name(),
+                             separate_rub=await shop.ultra_separate_price(tariff))
+    toggle = (cb('📦 Карточка', f'adm:tpreview:{tid}{suffix}') if details
+              else cb('👀 Что внутри?', f'adm:tpreview:{tid}:details{suffix}'))
+    if from_library:
+        back = cb('◀️ К медиа тарифа', f'adm:media:tariff:{tid}')
+    elif details:
+        back = cb('◀️ К настройкам', f'adm:tinside:{tid}')
+    else:
+        back = cb('◀️ К товару', f'adm:t:{tid}')
+    await send_section(call.message, section, markup=kb((toggle,), (back,)))
 
 
 def tariff_value(field: str, text: str):
@@ -1106,11 +2377,10 @@ async def edit_field_start(call: CallbackQuery, state: FSMContext, shop: Shop):
         prompt = f"Текущее значение <code>{current}</code>\n\nПришлите новое значение."
         if field == 'preview_description':
             prompt += '\nДо 650 символов. Отправьте «-», чтобы использовать описание из карточки.'
-        elif field == 'stars' and int(tariff.get('rub') or 0) >= 30:
-            rec_stars = max(1, round(int(tariff['rub']) / 1.92 / 5) * 5)
-            prompt += f"\nОриентир по курсу проекта (~1.92 ₽/⭐) для {fmt_rub(tariff['rub'])} ₽: ~<b>{fmt_rub(rec_stars)} ⭐</b>."
+        elif field == 'stars':
+            prompt += '\nВведите цену в Stars целым числом. Цена в рублях задаётся отдельно.'
         elif field == 'rub':
-            prompt += '\nЭта сумма используется для оплаты в @CryptoBot, зачёта Trade-In и расчёта скидок.'
+            prompt += '\nЭта сумма используется для оплаты в рублях, зачёта Trade-In и расчёта скидок в ₽.'
     await call.answer()
     label = 'Ссылка покупателю' if field == 'buyer_link' else FIELD_NAMES.get(field, 'Выдача доступа')
     back = f'adm:tinside:{tid}' if field == 'preview_description' else f'adm:t:{tid}'
@@ -1190,8 +2460,8 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
 PRODUCT_STEPS = (
     ('title', 'Название', 'Например «VIP-канал» или «Все каналы [ТОП]».'),
     ('description', 'Описание', 'Напишите, что получает покупатель. «-» оставит описание пустым.'),
-    ('stars', 'Цена в Stars', 'Введите целое число, например 250.'),
-    ('rub', 'База для расчёта промокодов', 'Укажите сумму в рублях. Она используется только для расчёта скидок.'),
+    ('stars', 'Цена в Stars', 'Введите целое число, например 250. Цена в рублях задаётся отдельно.'),
+    ('rub', 'Цена в рублях', 'Введите целое число, например 900. Цена в Stars уже задана.'),
     ('duration_days', 'Срок в днях', 'Для бессрочного доступа и готовых ссылок укажите 0.'),
     ('delivery', 'Выдача доступа', DELIVERY_HINT),
 )
@@ -1264,15 +2534,17 @@ async def new_tariff_save(message: Message, state: FSMContext, db: Database, bot
 
 
 @router.callback_query(F.data.regexp(r'^adm:tp?m:[0-9]{1,16}$'))
+@router.callback_query(F.data.regexp(r'^adm:media:tp?m:[0-9]{1,16}$'))
 async def tariff_media_start(call: CallbackQuery, state: FSMContext, shop: Shop):
-    _, route, tid_raw = call.data.split(':')
+    route, tid_raw = call.data.split(':')[-2:]
+    from_library = call.data.startswith('adm:media:')
     tid = int(tid_raw)
     tariff = await shop.get_tariff(tid)
     if not tariff:
         return await call.answer('Товар не найден.', show_alert=True)
     target = 'preview' if route == 'tpm' else 'cover'
     await state.set_state(AdminState.tariff_media)
-    await state.update_data(tid=tid, media_target=target)
+    await state.update_data(tid=tid, media_target=target, media_library=from_library)
     await call.answer()
     if target == 'preview':
         prompt = (
@@ -1285,7 +2557,8 @@ async def tariff_media_start(call: CallbackQuery, state: FSMContext, shop: Shop)
         prompt = '<b>🖼 Медиа карточки товара</b>\n\nПришлите фото, видео или GIF в Telegram.'
         if not tariff['active']:
             prompt += '\nДля удаления обложки отправьте «удалить».'
-    back = f'adm:tinside:{tid}' if target == 'preview' else f'adm:t:{tid}'
+    back = (f'adm:media:tariff:{tid}' if from_library else
+            f'adm:tinside:{tid}' if target == 'preview' else f'adm:t:{tid}')
     await screen(call, prompt, reply_markup=form_nav('◀️ Отменить', back))
 
 
@@ -1340,8 +2613,89 @@ async def tariff_media_save(message: Message, state: FSMContext, db: Database, s
                                     reply_markup=form_nav('◀️ К товару', f'adm:t:{tid}'))
     await db.audit(message.from_user.id, audit_action, f"{tid}:{kind or 'clear'}")
     await state.clear()
+    if data.get('media_library'):
+        return await _tariff_media_choices(message, tariff, notice=notice)
     render = tariff_inside_screen if target == 'preview' else tariff_screen
     await render(message, tariff, notice=notice)
+
+
+@router.callback_query(F.data == 'adm:media')
+async def media_home(call: CallbackQuery):
+    await call.answer()
+    media_rows = (
+        (cb('Обложки экранов', 'adm:media:screens', style='primary'),),
+        (cb('Обложки тарифов и превью', 'adm:media:tariffs:0'),),
+        (cb('Загрузить отзывы', 'adm:rpush:add', style='success'),
+         cb('Список отзывов', 'adm:rpush:list:0')),
+        (cb('Баннер промо-пуша', 'adm:ppush:media'),),
+        (cb('📥 Выгрузить все медиа', 'adm:media:export'),),
+    )
+    await screen(call, '<b>🖼 Медиа проекта</b>',
+                 reply_markup=kb(*media_rows),
+                 rich_markup=kb(*media_rows, (cb('‹ Назад', 'adm:home'),)))
+
+
+@router.callback_query(F.data == 'adm:media:export')
+async def media_export(call: CallbackQuery, db: Database):
+    await call.answer('Готовлю выгрузку…')
+    await export_project_media(call.bot, call.from_user.id, db)
+
+
+@router.callback_query(F.data == 'adm:media:screens')
+async def media_screens(call: CallbackQuery, db: Database):
+    stored = {row['key']: row for row in await db.read(
+        "SELECT key,media_id,media_type FROM settings WHERE media_id!=''", many=True,
+    )}
+    await call.answer()
+    ready_count = sum(_section_has_media(stored.get(key)) for key in SCREEN_TITLES)
+    await screen(call, f'<b>Обложки экранов</b>\n\nЗагружено {ready_count} из {len(SCREEN_TITLES)}. '
+                       'Выберите экран и пришлите фото, видео или GIF в этот чат.',
+                 reply_markup=kb(
+                     *((cb(f'{label} · {"есть" if _section_has_media(stored.get(key)) else "пусто"}',
+                            f'adm:media:sf:{key}:media'),) for key, label in SCREEN_TITLES.items()),
+                     (cb('◀️ Все медиа', 'adm:media'),),
+                 ))
+
+
+@router.callback_query(F.data.regexp(r'^adm:media:tariffs:[0-9]{1,6}$'))
+async def media_tariffs(call: CallbackQuery, db: Database):
+    page = int(call.data.rsplit(':', 1)[1])
+    products = await db.read('SELECT * FROM tariffs ORDER BY active DESC,id LIMIT ? OFFSET ?',
+                             (PAGE_SIZE + 1, page * PAGE_SIZE), many=True)
+    await call.answer()
+    await screen(call, '<b>Медиа тарифов</b>\n\nВыберите тариф для загрузки обложки или превью.',
+                 reply_markup=kb(
+                     *((cb(f'{"✓" if has_product_photo(t) else "○"} {button_tariff_name(t["title"], max_len=35)}',
+                            f'adm:media:tariff:{t["id"]}'),) for t in products[:PAGE_SIZE]),
+                     pager('adm:media:tariffs', page, len(products) > PAGE_SIZE),
+                     (cb('◀️ Все медиа', 'adm:media'),),
+                 ))
+
+
+async def _tariff_media_choices(target: Message | CallbackQuery, tariff: dict, *, notice: str = ''):
+    tid = tariff['id']
+    cover = 'загружена' if has_product_photo(tariff) else 'пусто'
+    preview = 'загружено' if tariff['preview_media_id'] else 'как в карточке'
+    title = esc(tariff['title'])
+    text = f'<b>🖼 {title}</b>\n\nОбложка · <b>{cover}</b>\nПревью · <b>{preview}</b>'
+    if notice:
+        text += f'\n\n✅ {esc(notice)}'
+    await screen(target, text, reply_markup=kb(
+        (cb('Загрузить обложку', f'adm:media:tm:{tid}', style='primary'),),
+        (cb('Загрузить «Что внутри?»', f'adm:media:tpm:{tid}'),),
+        (cb('Предпросмотр карточки', f'adm:tpreview:{tid}:media'),
+         cb('Превью «Что внутри»', f'adm:tpreview:{tid}:details:media')),
+        (cb('◀️ К тарифам', 'adm:media:tariffs:0'),),
+    ))
+
+
+@router.callback_query(F.data.regexp(r'^adm:media:tariff:[0-9]{1,16}$'))
+async def media_tariff(call: CallbackQuery, shop: Shop):
+    tariff = await shop.get_tariff(int(call.data.rsplit(':', 1)[1]))
+    if not tariff:
+        return await call.answer('Товар не найден.', show_alert=True)
+    await call.answer()
+    await _tariff_media_choices(call, tariff)
 
 
 @router.callback_query(F.data == 'adm:sections')
@@ -1367,16 +2721,16 @@ async def sections(call: CallbackQuery, db: Database):
         if key == 'help' and not show_help:
             badge += ' · 🙈 скрыт'
         rows.append([cb(f"{SECTION_TITLES.get(key, f'🖼 {key}')}{badge}", f'adm:section:{key}')])
-    rows.append([cb('◀️ Меню', 'adm:home')])
     await call.answer()
     await screen(
         call,
         '<b>🖼 Тексты и баннеры</b>\n\n'
         'Выберите экран, чтобы посмотреть, скопировать или изменить его текст:\n'
-        '• <b>Текстовые экраны</b> — можно писать с обычным форматированием Telegram или HTML-тегами (до 950 симв. для единого поста с баннером).\n'
+        '• <b>Текстовые экраны</b> — можно писать с обычным форматированием Telegram или HTML-тегами.\n'
         '• <b>Экраны (баннер)</b> — Профиль, Оплата и Статистика: здесь задаётся только медиа-баннер.\n'
         '• <b>🖼</b> — баннер уже загружен.',
         reply_markup=kb(*rows),
+        rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)),
     )
 
 
@@ -1408,7 +2762,7 @@ async def _render_section_card(target: CallbackQuery | Message, db: Database, se
 
     rows = [
         (cb('🖼 Изменить баннер', f'adm:sf:{section}:media'),
-         cb('👁 Как видит юзер', f'adm:spreview:{section}')),
+         cb('👁 Предпросмотр', f'adm:spreview:{section}')),
     ]
     if section not in MEDIA_ONLY:
         rows.insert(0, (cb('✏️ Изменить текст', f'adm:sf:{section}:text', style='primary'),))
@@ -1421,7 +2775,7 @@ async def _render_section_card(target: CallbackQuery | Message, db: Database, se
             '🙈 Скрыть раздел «Помощь»' if show_help else '👁 Открыть раздел «Помощь»',
             f'adm:section_help:{int(not show_help)}',
         ),))
-    rows.append((cb('◀️ Все разделы', 'adm:sections'), cb('🏠 Главное меню', 'adm:home')))
+    rows.append((cb('◀️ Все разделы', 'adm:sections'),))
 
     parts = [f"<b>{esc(title)}</b>"]
     if notice:
@@ -1486,22 +2840,51 @@ async def section_reset(call: CallbackQuery, db: Database):
     await _render_section_card(call, db, section, notice='✅ <b>Восстановлен стандартный текст раздела.</b>')
 
 
-@router.callback_query(F.data.startswith('adm:spreview:'))
-async def section_preview(call: CallbackQuery, db: Database, bot: Bot):
-    section = call.data.split(':')[2]
+@router.callback_query(F.data.regexp(r'^adm:spreview:[a-z_]+(?::media)?$'))
+async def section_preview(call: CallbackQuery, db: Database, bot: Bot, shop: Shop, config: Config):
+    parts = call.data.split(':')
+    section = parts[2]
     if section not in SECTION_NAMES:
         return await call.answer('Раздел не найден.', show_alert=True)
     await call.answer()
+    from_library = len(parts) == 4
+    markup = (
+        kb((cb('Заменить баннер', f'adm:media:sf:{section}:media', style='primary'),),
+           (cb('◀️ К обложкам экранов', 'adm:media:screens'),))
+        if from_library else form_nav('◀️ К разделу', f'adm:section:{section}')
+    )
+    if section in ('welcome', 'welcome_back'):
+        return await render_home(call, db, config, section_key=section, preview_markup=markup)
+    if section == 'catalog':
+        return await show_catalog(call, shop, db, preview_markup=markup)
+    if section == 'profile':
+        return await _send_profile(call.message, call.from_user, shop, db, config, preview_markup=markup)
+    if section == 'info':
+        return await render_info(call, db, preview_markup=markup)
+    if section == 'help':
+        return await render_help_message(call, db, bot, config, preview_markup=markup)
+    if section == 'stats':
+        return await render_stats(call, shop, db, preview_markup=markup)
+    if section == 'payment':
+        tariffs = await shop.catalogs()
+        if tariffs:
+            sample = tariffs[0]
+            order = {'amount_stars': sample['stars'], 'amount_rub': sample['rub'],
+                     'duration_days': sample['duration_days'], 'promo_code': '',
+                     'channels': sample['channel_ids'], 'delivery_urls': sample['delivery_urls']}
+            return await _send_checkout_screen(call.message, db, order, '', title=sample['title'],
+                                               crypto_cb='', back_cb='', preview_markup=markup)
     row = await rendered_section(db, section, name=call.from_user.full_name, channel='Тестовый канал',
                                  bot_username=(await bot.me()).username or '')
     text = row['value'] or SECTION_TITLES[section]
-    await send_section(call.message, {**row, 'value': text},
-                       markup=form_nav('◀️ К разделу', f'adm:section:{section}'))
+    await send_section(call.message, {**row, 'value': text}, markup=markup)
 
 
 @router.callback_query(F.data.startswith('adm:sf:'))
+@router.callback_query(F.data.regexp(r'^adm:media:sf:[a-z_]+:media$'))
 async def section_edit_start(call: CallbackQuery, state: FSMContext, db: Database):
-    parts = call.data.split(':')
+    from_library = call.data.startswith('adm:media:')
+    parts = call.data.split(':')[1:] if from_library else call.data.split(':')
     if len(parts) != 4:
         return await call.answer('Неверное поле')
     _, _, section, field = parts
@@ -1510,7 +2893,7 @@ async def section_edit_start(call: CallbackQuery, state: FSMContext, db: Databas
     ):
         return await call.answer('Неверное поле')
     await state.set_state(AdminState.section_field)
-    await state.update_data(section=section, field=field)
+    await state.update_data(section=section, field=field, media_library=from_library)
     title = SECTION_TITLES.get(section, section)
     if field == 'text':
         row = await db.setting(section) or {}
@@ -1526,17 +2909,22 @@ async def section_edit_start(call: CallbackQuery, state: FSMContext, db: Databas
             "<b>Отправьте новый текст одним сообщением</b> (до 4000 символов).\n"
             "Можно оформлять прямо в Telegram (жирный, курсив, ссылки, цитата) <b>или</b> писать HTML-тегами.\n\n"
             f"<b>Авто-подстановки:</b>\n{_section_variables_hint(section)}\n\n"
-            f"{_section_length_line(current, has_media) if current else '📏 Для единого поста с баннером укладывайтесь в 950 символов.'}\n"
+            f"{_section_length_line(current, has_media) if current else ''}\n"
             "Отмена: кнопка ниже или /admin."
         )
         await send_text(call.message.answer, prompt, markup=form_nav('◀️ Отменить', f'adm:section:{section}'))
     else:
+        back = 'adm:media:screens' if from_library else f'adm:section:{section}'
+        current = _section_has_media(await db.setting(section))
+        suffix = ':media' if from_library else ''
+        rows = [(cb('👁 Текущий баннер', f'adm:spreview:{section}{suffix}'),)] if current else []
+        rows.append((cb('◀️ Отменить', back),))
         await call.message.answer(
             f"<b>🖼 Баннер · {esc(title)}</b>\n\n"
-            "Отправьте новое фото или короткое видео (до 5–8 сек) для баннера раздела.\n"
-            "Чтобы убрать текущий баннер, отправьте слово <code>удалить</code>.\n"
+            "Пришлите одно фото, видео или GIF прямо в этот чат.\n"
+            "Чтобы убрать баннер, отправьте <code>удалить</code>.\n"
             "Отмена: кнопка ниже или /admin.",
-            reply_markup=form_nav('◀️ Отменить', f'adm:section:{section}'),
+            reply_markup=kb(*rows),
         )
     await call.answer()
 
@@ -1567,26 +2955,41 @@ async def section_edit_save(message: Message, state: FSMContext, db: Database):
     else:
         extracted = _extract_media_upload(message)
         if extracted is None:
+            back = 'adm:media:screens' if data.get('media_library') else f'adm:section:{section}'
             return await message.answer(
                 '⚠️ Отправьте фото, видео, GIF или слово <code>удалить</code>.',
-                reply_markup=form_nav('◀️ Отменить', f'adm:section:{section}'),
+                reply_markup=form_nav('◀️ Отменить', back),
             )
         mid, kind = extracted
         await db.set_setting(section, media_id=mid, media_type=kind)
         row = await db.setting(section) or {}
         if mid and section not in MEDIA_ONLY:
-            extra_info = _section_length_line(row.get('value') or '', True)
+            extra_info = 'Баннер обновлён.\n' + _section_length_line(row.get('value') or '', True)
         else:
             extra_info = 'Баннер удалён.' if not mid else 'Баннер обновлён.'
     await db.audit(message.from_user.id, 'section_edit', f"{section}:{data['field']}")
     await state.clear()
+    if data.get('media_library'):
+        next_index = SECTION_NAMES.index(section) + 1
+        navigation = (cb('К списку обложек', 'adm:media:screens'),)
+        if next_index < len(SECTION_NAMES):
+            next_key = SECTION_NAMES[next_index]
+            navigation = (cb('Следующий экран ›', f'adm:media:sf:{next_key}:media'), *navigation)
+        return await message.answer(
+            f'✅ <b>{esc(title)}</b>\n{extra_info}',
+            reply_markup=kb(
+                (cb('👁 Предпросмотр', f'adm:spreview:{section}:media', style='primary'),),
+                (cb('Заменить', f'adm:media:sf:{section}:media'),),
+                navigation,
+                (cb('◀️ Все медиа', 'adm:media'),),
+            ),
+        )
     await message.answer(
         f'✅ <b>Раздел «{esc(title)}» сохранён.</b>\n{extra_info}',
         reply_markup=kb(
             (cb('👁 Посмотреть как у юзера', f'adm:spreview:{section}', style='primary'),),
             (cb('✏️ Изменить ещё раз', f'adm:sf:{section}:text'), cb('◀️ К разделу', f'adm:section:{section}'))
             if section not in MEDIA_ONLY else (cb('◀️ К разделу', f'adm:section:{section}'),),
-            (cb('🏠 Главное меню', 'adm:home'),),
         ),
     )
 
@@ -1630,10 +3033,10 @@ async def promos(call: CallbackQuery, db: Database):
     rows = [(cb(f"{'🟢' if p['enabled'] else '⚪'} {p['code']} · -{promo_discount_label(p)} · {p['used']}/{p['max_uses']}",
                 f"adm:promo:card:{p['code']}"),) for p in items[:PAGE_SIZE]]
     rows.extend((pager('adm:promos', page, len(items) > PAGE_SIZE),
-                 (cb('➕ Создать / изменить', 'adm:promo:new', style='success'), cb('🎁 Авто-пуш', 'adm:ppush')),
-                 (cb('🏠 Главное меню', 'adm:home'),)))
+                 (cb('➕ Создать / изменить', 'adm:promo:new', style='success'), cb('🎁 Авто-пуш', 'adm:ppush'))))
     await screen(call, f"<b>🎫 Промокоды</b>\nСтраница {page + 1}"
-                 + ('' if items else '\n\nПока нет промокодов.'), reply_markup=kb(*rows))
+                 + ('' if items else '\n\nПока нет промокодов.'), reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 @router.callback_query(F.data.regexp(r'^adm:promo:(card|toggle):[A-Z0-9_]{1,28}$'))
@@ -1667,7 +3070,7 @@ async def promo_card(call: CallbackQuery, db: Database):
         (cb('Выключить' if promo['enabled'] else 'Включить',
             f"adm:promo:set:{code}:{int(not promo['enabled'])}",
             style='danger' if promo['enabled'] else 'success'),),
-        (cb('◀️ Промокоды', 'adm:promos'), cb('🏠 Главное меню', 'adm:home')),
+        (cb('◀️ Промокоды', 'adm:promos'),),
     ))
     await screen(call, text, reply_markup=kb(*rows))
 
@@ -1716,6 +3119,8 @@ SETTING_LABELS = {
     'support_url': '💬 Поддержка (HTTPS-ссылка)',
     'reviews_url': '⭐ Отзывы (HTTPS-ссылка)',
     'partnership_contact': '🤝 Сотрудничество (контакт/текст)',
+    'upgrade_fixed_rub': '💳 Доплата за «Всё сразу»',
+    'upgrade_credit_pct': '📊 Процент зачёта апгрейда',
 }
 
 
@@ -1725,25 +3130,49 @@ async def _set_visibility_setting(db: Database, admin_id: int, key: str, value: 
 
 
 @router.callback_query(F.data == 'adm:settings')
-@router.callback_query(F.data.regexp(r'^adm:(contacts|reviews|help):[01]$'))
+@router.callback_query(F.data.regexp(r'^adm:(contacts|reviews|help|upgrade|purchase_alerts):[01]$'))
 async def settings(call: CallbackQuery, db: Database):
     if call.data != 'adm:settings':
         _, section, value = call.data.split(':')
-        key = {'contacts': 'contacts_visible', 'reviews': 'reviews_visible', 'help': 'help_visible'}[section]
+        key = {
+            'contacts': 'contacts_visible', 'reviews': 'reviews_visible', 'help': 'help_visible',
+            'upgrade': 'upgrade_enabled', 'purchase_alerts': 'purchase_alerts_enabled',
+        }[section]
         await _set_visibility_setting(db, call.from_user.id, key, value)
     visible = await contacts_visible(db)
     show_reviews = await reviews_visible(db)
     show_help = await help_visible(db)
+    purchase_alerts = (await db.setting('purchase_alerts_enabled') or {}).get('value', '1') == '1'
     rows = [[cb(name, f'adm:setting:{field}')] for field, name in SETTING_LABELS.items()]
-    rows.append([cb('👁 Скрыть контакты' if visible else '👁 Показать контакты',
-                    f'adm:contacts:{int(not visible)}')])
-    rows.append([cb('👁 Скрыть отзывы' if show_reviews else '👁 Показать отзывы',
-                    f'adm:reviews:{int(not show_reviews)}')])
+    rows.append([
+        cb('👁 Скрыть контакты' if visible else '👁 Показать контакты', f'adm:contacts:{int(not visible)}'),
+        cb('👁 Скрыть отзывы' if show_reviews else '👁 Показать отзывы', f'adm:reviews:{int(not show_reviews)}'),
+    ])
     rows.append([cb('👁 Скрыть раздел «Помощь»' if show_help else '👁 Открыть раздел «Помощь»',
                     f'adm:help:{int(not show_help)}')])
-    rows.append([cb('◀️ Меню', 'adm:home')])
+    rows.append([cb('🔔 Уведомления о покупках: вкл' if purchase_alerts else '🔕 Уведомления о покупках: выкл',
+                    f'adm:purchase_alerts:{int(not purchase_alerts)}')])
+    upgrade_enabled, fixed_rub, credit_pct = await upgrade_config(db)
+    rows.append((cb('⏸ Выключить доплату за комплект' if upgrade_enabled else '▶️ Включить доплату за комплект',
+                    f'adm:upgrade:{int(not upgrade_enabled)}'),))
+    upgrade_mode = (
+        f'фиксированная доплата {fmt_rub(fixed_rub)} ₽'
+        if fixed_rub else f'автоматический зачёт ({credit_pct}%)'
+    )
+    text = (
+        '<b>⚙️ Настройки и контакты</b>\n\n'
+        f'Уведомления о покупках · <b>{"включены" if purchase_alerts else "выключены"}</b>\n'
+        f'Переход на «Всё сразу» · <b>{"включён" if upgrade_enabled else "выключен"}</b>\n'
+        f'Режим · {upgrade_mode}\n'
+        'Доплата доступна покупателям с подходящими прошлыми заказами. '
+        'При отключении комплект продаётся на общих условиях.'
+    )
+    if fixed_rub:
+        text += '\nФиксированная доплата действует, когда она ниже обычной цены комплекта.'
     await call.answer()
-    await screen(call, '<b>⚙️ Настройки и контакты</b>\n\nВыберите параметр для изменения.', reply_markup=kb(*rows))
+    await screen(call, text,
+                 reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 @router.callback_query(F.data.startswith('adm:setting:'))
@@ -1759,6 +3188,13 @@ async def settings_start(call: CallbackQuery, state: FSMContext, db: Database):
         prompt += 'Отправьте контакт менеджера (например, @manager, https://t.me/manager или пояснительный текст).\nДля удаления отправьте «-».\nОтмена: /admin'
     elif key in ('support_url', 'reviews_url'):
         prompt += 'Отправьте полную HTTPS-ссылку (например, https://t.me/my_support).\nДля удаления отправьте «-».\nОтмена: /admin'
+    elif key == 'upgrade_fixed_rub':
+        prompt += ('Введите сумму в рублях, которую покупатель заплатит за «Всё сразу» после прошлой покупки.\n'
+                   'Введите 0 для автоматического зачёта прошлых оплат. Фиксированная доплата действует, '
+                   'когда она ниже обычной цены комплекта.')
+    elif key == 'upgrade_credit_pct':
+        prompt += ('Введите, сколько процентов от прошлых оплат (от 1 до 100) зачитывать в скидку при апгрейде.\n'
+                   'Например, 60 или 100. «-» восстановит 100%. Действует при выключенной фиксированной доплате.')
     else:
         prompt += (f'Пришлите новое название одной строкой, до 80 символов. «-» восстановит {DEFAULT_PROJECT_NAME}.\n'
                    'Тексты и нижнее меню будут использовать новое название.\nОтмена: /admin')
@@ -1773,7 +3209,15 @@ async def settings_save(message: Message, state: FSMContext, db: Database):
     if not value:
         return await message.answer('Пришлите значение текстом.')
     if value == '-':
-        value = DEFAULT_PROJECT_NAME if key == 'project_name' else ''
+        value = {'project_name': DEFAULT_PROJECT_NAME, 'upgrade_fixed_rub': '0', 'upgrade_credit_pct': '100'}.get(key, '')
+    if key == 'upgrade_fixed_rub':
+        if not re.fullmatch(r'[0-9]{1,7}', value) or int(value) > 1_000_000:
+            return await message.answer('Пришлите целую сумму от 0 до 1 000 000 ₽. Ноль включает автоматический зачёт.')
+        value = str(int(value))
+    if key == 'upgrade_credit_pct':
+        if not re.fullmatch(r'[0-9]{1,3}', value) or not 1 <= int(value) <= 100:
+            return await message.answer('Пришлите целое число от 1 до 100 (процент зачёта прошлых оплат).')
+        value = str(int(value))
     if key == 'project_name' and (len(value.splitlines()) != 1 or any(ord(char) < 32 for char in value)):
         return await message.answer('Пришлите название одной строкой.')
     if key in ('support_url', 'reviews_url') and value and not is_https_url(value):
@@ -1784,8 +3228,18 @@ async def settings_save(message: Message, state: FSMContext, db: Database):
     await db.set_setting(key, value)
     await db.audit(message.from_user.id, 'setting_edit', key)
     await state.clear()
-    text = (f'✅ Название проекта сохранено — <b>{esc(value)}</b>.'
-            if key == 'project_name' else '✅ Настройка сохранена.')
+    if key == 'project_name':
+        text = f'✅ Название проекта сохранено — <b>{esc(value)}</b>.'
+    elif key == 'upgrade_fixed_rub':
+        text = (
+            f'✅ Доплата за «Всё сразу» · <b>{fmt_rub(int(value))} ₽</b>.\n'
+            'Предложение появится, когда эта сумма ниже обычной цены комплекта.'
+            if int(value) else '✅ Включён автоматический расчёт доплаты с зачётом прошлых оплат.'
+        )
+    elif key == 'upgrade_credit_pct':
+        text = f'✅ Процент зачёта при апгрейде · <b>{int(value)}%</b>.'
+    else:
+        text = '✅ Настройка сохранена.'
     await message.answer(text, reply_markup=form_nav('◀️ Настройки', 'adm:settings'))
 
 
@@ -1816,22 +3270,24 @@ async def orders_page(target: Message | CallbackQuery, db: Database, mode: str =
         filters = [cb(label, f'adm:orders:{key}:0', style='primary' if mode == key else None)
                    for key, label in ORDER_FILTERS.items()]
         rows.extend((filters[:3], filters[3:]))
-        route, back = f'adm:orders:{mode}', cb('🏠 Главное меню', 'adm:home')
+        route, back = f'adm:orders:{mode}', ()
         heading = ORDER_FILTERS[mode]
     else:
-        route, back = f'adm:uorders:{user_id}', cb('◀️ Пользователь', f'adm:user:{user_id}')
+        route = f'adm:uorders:{user_id}'
+        back = (cb('◀️ Пользователь', f'adm:user:{user_id}'),)
         heading = f'Пользователь {user_id}'
     for order in items[:PAGE_SIZE]:
         status = ORDER_STATUS.get(order['status'], order['status'])
         label = f"{order['id'][:8]} · {order_amount(order)} · {status}"
         rows.append((cb(label, f"adm:order:{order['id']}"),))
-    rows.extend((pager(route, page, len(items) > PAGE_SIZE), (cb('🔍 Найти заказ', 'adm:lookuporder'), back)))
+    rows.extend((pager(route, page, len(items) > PAGE_SIZE), (cb('🔍 Найти заказ', 'adm:lookuporder'), *back)))
     text = f"<b>💳 Заказы · {heading}</b>\nСтраница {page + 1}"
     if mode == 'delivery':
         text += '\nАктивные покупки, по которым ещё не доставлено уведомление.'
     if not items:
         text += '\n\nВ этом разделе пока пусто.'
-    await screen(target, text, reply_markup=kb(*rows))
+    await screen(target, text, reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)) if user_id is None else None)
 
 
 @router.callback_query(F.data == 'adm:orders')
@@ -1872,6 +3328,11 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
         text += f"Оплата {short_date(order['paid_at'])}\n"
     if order['refund_requested_at']:
         text += '\n⏳ Возврат ожидает подтверждения платёжной системы. Выдача приостановлена.\n'
+    if order.get('invoice_failure_at') and not (order['payment_url'] or order['external_id']):
+        reason = _ISSUE_REASONS.get(order.get('invoice_failure_kind'), 'Сбой создания счёта')
+        text += f'\n⚠️ {reason} · {short_date(order["invoice_failure_at"])}\n'
+    if order.get('reconcile_failure_at') and order['status'] in ('pending', 'expired'):
+        text += f'\n⚠️ Ошибка сверки · {short_date(order["reconcile_failure_at"])}\n'
     if order['promo_code'] and order['checkout_id'] and order['status'] in ('pending', 'expired'):
         text += '\nПромокод зарезервирован до сверки платежа.\n'
     payment_id = order['charge_id'] or order['external_id']
@@ -1884,7 +3345,15 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
             LEFT JOIN welcome_channels c ON c.chat_id=e.chat_id WHERE e.id=?""", (order['greeting_event_id'],))
         if source:
             text += f"Источник · {esc((source['title'] or str(source['chat_id']))[:70])}\n"
+    if order.get('partner_id'):
+        partner_row = await db.read('SELECT project_name FROM partners WHERE user_id=?', (order['partner_id'],))
+        pname = esc((partner_row or {}).get('project_name') or str(order['partner_id']))
+        share_str = (f"{order['partner_stars']} ⭐" if order['provider'] == 'stars'
+                     else f"{fmt_money(order.get('partner_rub') or 0)} ₽ (Net {fmt_money(order.get('net_rub') or 0)} ₽)")
+        text += f"Партнёр · <b>{pname}</b> ({order.get('partner_share_pct') or 0}% → {share_str})\n"
     links = [cb('👤 Покупатель', f"adm:user:{order['user_id']}")]
+    if order.get('partner_id'):
+        links.append(cb('🤝 Партнёр', f"adm:prt:card:{order['partner_id']}:7"))
     if purchase:
         if order['notice_sent']:
             status = 'уведомление отправлено'
@@ -1902,7 +3371,10 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
         if purchase['expires_at'] and purchase['expires_at'] <= now() and purchase['revoke_errors']:
             text += f" · ошибок исключения из каналов {purchase['revoke_errors']}"
         links.append(cb('🔑 Открыть доступ', f"adm:purchase:{purchase['id']}", style='primary'))
-    rows.extend((links, (cb('◀️ Заказы', 'adm:orders'), cb('🏠 Главное меню', 'adm:home'))))
+    if order['provider'] not in ('admin', 'manual', 'stars') and order['status'] in ('pending', 'expired', 'paid'):
+        if order['external_id'] and (order['status'] != 'paid' or order['refund_requested_at']):
+            rows.append((cb('🔄 Сверить платёж', f'adm:recheck:{order_id}', style='primary'),))
+    rows.extend((links, (cb('◀️ Заказы', 'adm:orders'), cb('⚠️ Что проверить', 'adm:issues'))))
     await screen(target, text, reply_markup=kb(*rows))
 
 
@@ -1913,6 +3385,21 @@ async def order_card(call: CallbackQuery, shop: Shop, db: Database):
         return await call.answer('Заказ не найден.', show_alert=True)
     await call.answer()
     await order_details(call, db, order)
+
+
+@router.callback_query(F.data.regexp(r'^adm:recheck:[a-f0-9]{32}$'))
+async def recheck_order(call: CallbackQuery, shop: Shop, payments: Payments, db: Database):
+    order_id = call.data.rsplit(':', 1)[1]
+    order = await shop.order(order_id)
+    if (not order or order['provider'] not in shop.external_providers or not order['external_id']
+            or order['status'] not in ('pending', 'expired', 'paid')):
+        return await call.answer('Сверка кассы недоступна для этого заказа.', show_alert=True)
+    await call.answer()
+    try:
+        await payments.reconcile(order)
+    except (GatewayError, ClientError, TimeoutError, ShopError) as exc:
+        log.info('Admin invoice reconciliation failed for order %s: %s', order_id, type(exc).__name__)
+    await order_details(call, db, await shop.order(order_id) or order)
 
 
 @router.callback_query(F.data.startswith('adm:refund:'))
@@ -2030,9 +3517,12 @@ async def reject_manual(call: CallbackQuery, db: Database, bot: Bot):
             await order_details(call, db, current)
 
 
+USERS_PAGE_SIZE = 5
+
+
 @router.callback_query(F.data == 'adm:users')
 @router.callback_query(F.data.regexp(r'^adm:users:[0-9]{1,6}$'))
-@router.callback_query(F.data.regexp(r'^adm:users:(recent|whales):[0-9]{1,6}$'))
+@router.callback_query(F.data.regexp(r'^adm:users:(recent|whales|greeting|direct):[0-9]{1,6}$'))
 async def user_list(call: CallbackQuery, db: Database):
     await call.answer()
     parts = call.data.split(':')
@@ -2043,40 +3533,94 @@ async def user_list(call: CallbackQuery, db: Database):
     else:
         mode, page = 'recent', 0
 
+    summary = await users_origin_summary(db)
+    total = summary['total']
+    from_greetings = summary['from_greetings']
+    direct = summary['direct']
+    via_sql = via_greeting_sql('u')
+
     if mode == 'whales':
         users = await db.read(
-            """SELECT u.*, COALESCE(SUM(o.amount_rub), 0) AS ltv
-               FROM users u
-               JOIN orders o ON o.user_id=u.user_id
-               WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-               GROUP BY u.user_id
-               HAVING ltv > 0
-               ORDER BY ltv DESC, u.last_seen DESC, u.user_id DESC
-               LIMIT ? OFFSET ?""",
-            (PAGE_SIZE + 1, page * PAGE_SIZE),
+            f"""SELECT u.*, COALESCE(SUM(o.amount_rub), 0) AS ltv,
+                       CASE WHEN {via_sql} THEN 1 ELSE 0 END AS via_greeting
+                FROM users u
+                JOIN orders o ON o.user_id=u.user_id
+                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                GROUP BY u.user_id
+                HAVING ltv > 0
+                ORDER BY ltv DESC, u.last_seen DESC, u.user_id DESC
+                LIMIT ? OFFSET ?""",
+            (USERS_PAGE_SIZE + 1, page * USERS_PAGE_SIZE),
             many=True,
         )
         rows = [(
-            cb(f"🐋 {u['ltv']} ₽ · {(u['name'] or u['username'] or 'Пользователь')[:22]} · {u['user_id']}",
+            cb(f"🐋 {u['ltv']} ₽ · {'👋' if u['via_greeting'] else '🚀'} "
+               f"{(u['name'] or u['username'] or 'Пользователь')[:19]} · {u['user_id']}",
                f"adm:user:{u['user_id']}"),
-        ) for u in users[:PAGE_SIZE]]
-        subtitle = 'Топ покупателей по LTV'
+        ) for u in users[:USERS_PAGE_SIZE]]
+        subtitle = f"Топ покупателей по LTV ({fmt_rub(summary['whales'])})"
     else:
-        users = await db.read('SELECT * FROM users ORDER BY last_seen DESC,user_id DESC LIMIT ? OFFSET ?',
-                              (PAGE_SIZE + 1, page * PAGE_SIZE), many=True)
-        rows = [(cb(f"{(u['name'] or u['username'] or 'Пользователь')[:30]} · {u['user_id']}",
-                    f"adm:user:{u['user_id']}"),) for u in users[:PAGE_SIZE]]
+        where_sql = ''
         subtitle = 'По последней активности'
+        if mode == 'greeting':
+            where_sql = f'WHERE {via_sql}'
+            subtitle = f'Пришли с приветствий ({fmt_rub(from_greetings)})'
+        elif mode == 'direct':
+            where_sql = f'WHERE NOT ({via_sql})'
+            subtitle = f'Просто с запуска бота ({fmt_rub(direct)})'
+        users = await db.read(
+            f"""SELECT u.*, CASE WHEN {via_sql} THEN 1 ELSE 0 END AS via_greeting
+                FROM users u {where_sql}
+                ORDER BY u.last_seen DESC, u.user_id DESC
+                LIMIT ? OFFSET ?""",
+            (USERS_PAGE_SIZE + 1, page * USERS_PAGE_SIZE),
+            many=True,
+        )
+        rows = [(
+            cb(f"{'👋' if u['via_greeting'] else '🚀'} "
+               f"{(u['name'] or u['username'] or 'Пользователь')[:27]} · {u['user_id']}",
+               f"adm:user:{u['user_id']}"),
+        ) for u in users[:USERS_PAGE_SIZE]]
 
-    nav_modes = (
-        cb('🕒 Активные', 'adm:users:recent:0', style='primary' if mode == 'recent' else None),
+    nav_modes_top = (
+        cb('🕒 Все', 'adm:users:recent:0', style='primary' if mode == 'recent' else None),
         cb('🐋 Киты (Топ LTV)', 'adm:users:whales:0', style='primary' if mode == 'whales' else None),
     )
-    all_rows = [nav_modes, *rows]
-    all_rows.extend((pager(f'adm:users:{mode}', page, len(users) > PAGE_SIZE),
-                     (cb('🔍 Найти', 'adm:lookupuser'), cb('🏠 Главное меню', 'adm:home'))))
-    text = f'<b>👥 Пользователи</b>\n{subtitle} · стр. {page + 1}'
-    await screen(call, text + ('' if users else '\n\nЗдесь пока пусто.'), reply_markup=kb(*all_rows))
+    nav_modes_origin = (
+        cb(f'👋 Приветки · {fmt_rub(from_greetings)}', 'adm:users:greeting:0',
+           style='primary' if mode == 'greeting' else None),
+        cb(f'🚀 С запуска · {fmt_rub(direct)}', 'adm:users:direct:0',
+           style='primary' if mode == 'direct' else None),
+    )
+    all_rows = [nav_modes_top, nav_modes_origin, *rows]
+    all_rows.extend((pager(f'adm:users:{mode}', page, len(users) > USERS_PAGE_SIZE),
+                     (cb('🔍 Найти', 'adm:lookupuser'),)))
+    note = '👋 — пришёл с приветствий · 🚀 — просто с запуска бота'
+    text = (
+        f"<b>👥 Пользователи</b>\n"
+        f"Всего в базе: <b>{fmt_rub(total)}</b>\n"
+        f"👋 С приветствий: <b>{fmt_rub(from_greetings)}</b> ({conversion(from_greetings, total)})\n"
+        f"🚀 С запуска бота: <b>{fmt_rub(direct)}</b> ({conversion(direct, total)})\n\n"
+        f"{subtitle} · стр. {page + 1}"
+        + ('' if users else '\n\nЗдесь пока пусто.')
+        + f'\n\n<i>{note}</i>'
+    )
+    stats_rows = [
+        ('Всего в базе', fmt_rub(total)),
+        ('👋 С приветствий', f'{fmt_rub(from_greetings)} ({conversion(from_greetings, total)})'),
+        ('🚀 С запуска бота', f'{fmt_rub(direct)} ({conversion(direct, total)})'),
+    ]
+    if mode == 'whales':
+        stats_rows.append(('🐋 Китов (с оплатами)', fmt_rub(summary['whales'])))
+    rich_html = (
+        '<h2>👥 Пользователи</h2>'
+        + rich_table(stats_rows)
+        + f'<p>{esc(subtitle)} · стр. {page + 1}</p>'
+        + ('' if users else '<p>Здесь пока пусто.</p>')
+        + f'<footer>{note}</footer>'
+    )
+    await screen(call, text, reply_markup=kb(*all_rows), rich_html=rich_html,
+                 rich_markup=kb(*all_rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 async def user_details(target: Message | CallbackQuery, db: Database, user: dict):
@@ -2087,25 +3631,39 @@ async def user_details(target: Message | CallbackQuery, db: Database, user: dict
             WHERE user_id=? AND status='paid' AND provider!='admin' AND refund_requested_at IS NULL) AS ltv,
         (SELECT COUNT(*) FROM purchases p JOIN orders o ON o.id=p.order_id
             WHERE p.user_id=? AND o.status='paid' AND o.refund_requested_at IS NULL
-              AND (p.expires_at IS NULL OR p.expires_at>?)) AS active""",
+              AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)) AS active""",
         (uid, uid, uid, now()))
     purchases = await db.read("""SELECT p.* FROM purchases p JOIN orders o ON o.id=p.order_id WHERE p.user_id=?
         ORDER BY CASE WHEN o.status='paid' AND o.refund_requested_at IS NULL
-            AND (p.expires_at IS NULL OR p.expires_at>?) THEN 0 ELSE 1 END,p.id DESC LIMIT 4""",
+            AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?) THEN 0 ELSE 1 END,p.id DESC LIMIT 4""",
         (uid, now()), many=True)
+    origin_row = await db.read(
+        f'SELECT CASE WHEN {via_greeting_sql("u")} THEN 1 ELSE 0 END AS via_greeting FROM users u WHERE u.user_id=?',
+        (uid,),
+    )
+    origin_label = '👋 С приветствий' if (origin_row or {}).get('via_greeting') else '🚀 С запуска бота'
     username = '@' + esc(user['username']) if user['username'] else '—'
+    partner_line = ''
+    partner_row_btn = ()
+    if user.get('source_kind') == 'partner' and user.get('source_partner_id'):
+        partner = await db.read('SELECT project_name FROM partners WHERE user_id=?', (user['source_partner_id'],))
+        pname = esc((partner or {}).get('project_name') or str(user['source_partner_id']))
+        partner_line = f"\nИсточник · 🤝 <b>{pname}</b>"
+        partner_row_btn = ((cb('🤝 Карточка партнёра', f"adm:prt:card:{user['source_partner_id']}:7"),),)
     text = (f"👤 <b>{esc(user['name'][:100]) or 'Пользователь'}</b>\n"
             f"ID <code>{uid}</code> · {username}\n"
             f"Регистрация {short_date(user['created_at'])}\n"
             f"Активность {short_date(user['last_seen'])}\n"
-            f"Промокод <code>{esc(user['active_promo']) or '—'}</code>\n\n"
+            f"Вход в бота · <b>{origin_label}</b>\n"
+            f"Промокод <code>{esc(user['active_promo']) or '—'}</code>{partner_line}\n\n"
             f"Заказов <b>{counts['orders']}</b> · активных доступов <b>{counts['active']}</b>\n"
-            f"💰 Оплачено (LTV) <b>{counts['ltv']} ₽</b>")
+            f"💰 LTV по рублёвому прайсу <b>{counts['ltv']} ₽</b>")
     rows = [(cb(f"#{purchase['id']} · {purchase['title'][:38]}", f"adm:purchase:{purchase['id']}"),)
             for purchase in purchases]
-    rows.extend(((cb('💳 Все заказы', f'adm:uorders:{uid}:0'),
+    rows.extend((*partner_row_btn,
+                 (cb('💳 Все заказы', f'adm:uorders:{uid}:0'),
                   cb('➕ Выдать доступ', f'adm:give:{uid}', style='success')),
-                 (cb('◀️ Пользователи', 'adm:users'), cb('🏠 Главное меню', 'adm:home'))))
+                 (cb('◀️ Пользователи', 'adm:users'),)))
     await screen(target, text, reply_markup=kb(*rows))
 
 
@@ -2170,9 +3728,10 @@ async def grant_menu(call: CallbackQuery, db: Database):
     rows.extend((cb(f"#{p['id']} · {p['title'][:28]} · {p['user_id']}", f"adm:purchase:{p['id']}"),)
                 for p in items[:PAGE_SIZE])
     rows.extend((pager(f'adm:grants:{mode}', page, len(items) > PAGE_SIZE),
-                 (cb('➕ Выдать доступ', 'adm:grant:new', style='success'), cb('🏠 Главное меню', 'adm:home'))))
+                 (cb('➕ Выдать доступ', 'adm:grant:new', style='success'),)))
     text = f'<b>🔑 Доступы · {ACCESS_FILTERS[mode]}</b>\nСтраница {page + 1}'
-    await screen(call, text + ('' if items else '\n\nВ этом разделе пока пусто.'), reply_markup=kb(*rows))
+    await screen(call, text + ('' if items else '\n\nВ этом разделе пока пусто.'), reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 async def purchase_record(db: Database, purchase_id: int):
@@ -2227,7 +3786,7 @@ async def purchase_details(target: Message | CallbackQuery, db: Database, purcha
         actions.append(cb('Отозвать доступ', f'adm:revoke:{pid}', style='danger'))
     rows.extend((actions, (cb('💳 Заказ', f"adm:order:{purchase['order_id']}"),
                            cb('👤 Пользователь', f"adm:user:{purchase['user_id']}")),
-                 (cb('◀️ Доступы', 'adm:grants'), cb('🏠 Главное меню', 'adm:home'))))
+                 (cb('◀️ Доступы', 'adm:grants'),)))
     await screen(target, text, reply_markup=kb(*rows))
 
 
@@ -2444,10 +4003,12 @@ async def extend(message: Message, state: FSMContext, db: Database, access: Acce
         def txn(con):
             row = con.execute("""SELECT p.*,o.status,o.refund_requested_at FROM purchases p JOIN orders o ON o.id=p.order_id
                 WHERE p.id=?""", (purchase_id,)).fetchone()
-            if not row: raise ShopError('Покупка отсутствует.')
+            if not row:
+                raise ShopError('Покупка отсутствует.')
             if row['status'] == 'refunded' or row['refund_requested_at']:
                 raise ShopError('Покупку в процессе возврата или после него нельзя продлить.')
-            if not row['expires_at']: raise ShopError('Доступ бессрочный — его не нужно продлевать.')
+            if not row['expires_at']:
+                raise ShopError('Доступ бессрочный — его не нужно продлевать.')
             current_dt = datetime.now(timezone.utc)
             was_closed = bool(row['revoked_by_admin']) or parse_date(row['expires_at']) <= current_dt
             base = max(parse_date(row['expires_at']), current_dt)
@@ -2456,6 +4017,7 @@ async def extend(message: Message, state: FSMContext, db: Database, access: Acce
                 'UPDATE purchases SET expires_at=?, revoked_by_admin=0, expiry_notice_sent=0, pre_expiry_upsell_sent=0 WHERE id=?',
                 (end, purchase_id),
             )
+            con.execute('DELETE FROM purchase_expiry_messages WHERE purchase_id=?', (purchase_id,))
             con.execute(
                 """UPDATE grants
                       SET revoke_retry_at=NULL,
@@ -2505,30 +4067,28 @@ _VIP_ORDER_SQL = (
     "ELSE (UPPER(o.title) LIKE '%ULTRA%' OR UPPER(o.title) LIKE '%DIAMOND%') END = 1)"
 )
 
-_OPT_IN_SQL = 'COALESCE(u.broadcast_opt_out, 0)=0'
-
 BROADCAST_SEGMENTS = {
     'cold': (
         '❄️ Некупившие (0 покупок)',
-        f"{_OPT_IN_SQL} AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
+        "NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
         "AND o.provider!='admin' AND o.refund_requested_at IS NULL)",
     ),
     'buyers': (
         '💳 Купившие (все с оплатой)',
-        f"{_OPT_IN_SQL} AND EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
+        "EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
         "AND o.provider!='admin' AND o.refund_requested_at IS NULL)",
     ),
-    'all': ('🌍 Все пользователи', _OPT_IN_SQL),
+    'all': ('🌍 Все пользователи', '1=1'),
     'entry': (
         '🎯 Обычные покупатели (без ULTRA/DIAMOND)',
-        f"{_OPT_IN_SQL} AND EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
+        "EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
         "AND o.provider!='admin' AND o.refund_requested_at IS NULL) "
         "AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
         f"AND o.provider!='admin' AND o.refund_requested_at IS NULL AND {_VIP_ORDER_SQL})",
     ),
     'whales': (
         '🐋 VIP и Киты (ULTRA / DIAMOND / LTV ≥ 1000 ₽)',
-        f"{_OPT_IN_SQL} AND (EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
+        "(EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id AND o.status='paid' "
         "AND o.provider!='admin' AND o.refund_requested_at IS NULL "
         f"AND {_VIP_ORDER_SQL}) "
         "OR COALESCE((SELECT SUM(o.amount_rub) FROM orders o WHERE o.user_id=u.user_id "
@@ -2537,8 +4097,19 @@ BROADCAST_SEGMENTS = {
 }
 
 _ACTIVE_BROADCASTS: dict[int, tuple[asyncio.Task, asyncio.Event]] = {}
+_BROADCAST_START_LOCK = asyncio.Lock()
 _BROADCAST_ALBUMS: dict[tuple[int, str], dict] = {}
 _BROADCAST_ALBUM_IDLE_SEC = 0.65
+
+
+def one_broadcast_at_a_time(handler):
+    @wraps(handler)
+    async def start(call, *args, **kwargs):
+        if _BROADCAST_START_LOCK.locked() or any(not task.done() for task, _ in _ACTIVE_BROADCASTS.values()):
+            return await call.answer('В данный момент уже выполняется другая рассылка. Дождитесь её окончания.', show_alert=True)
+        async with _BROADCAST_START_LOCK:
+            return await handler(call, *args, **kwargs)
+    return start
 
 
 class IncompleteBroadcastAlbum(Exception):
@@ -2554,65 +4125,84 @@ def _clear_broadcast_albums(user_id: int) -> None:
             task.cancel()
 
 
-async def _copy_broadcast_post(bot: Bot, target_chat_id: int, from_chat_id: int, msg_ids: list[int]) -> list[int]:
+async def _copy_broadcast_post(bot: Bot, target_chat_id: int, from_chat_id: int, msg_ids: list[int], *,
+                               protect_content: bool = True) -> list[int]:
     """Copy a single post or a multi-media album to target_chat_id."""
     if len(msg_ids) == 1:
-        copied = await bot.copy_message(target_chat_id, from_chat_id, msg_ids[0])
+        copied = await bot.copy_message(target_chat_id, from_chat_id, msg_ids[0], protect_content=protect_content)
         return [copied.message_id]
-    copied = await bot.copy_messages(target_chat_id, from_chat_id, msg_ids)
+    copied = await bot.copy_messages(target_chat_id, from_chat_id, msg_ids, protect_content=protect_content)
     if len(copied) != len(msg_ids):
         raise IncompleteBroadcastAlbum
     return [item.message_id for item in copied]
 
 
-async def _user_opted_out(db: Database, user_id: int) -> bool:
-    row = await db.read('SELECT broadcast_opt_out FROM users WHERE user_id=?', (user_id,))
-    return bool(row and row['broadcast_opt_out'])
-
-
 async def _run_broadcast(bot: Bot, db: Database, admin_id: int, from_chat_id: int, msg_ids: int | list[int] | tuple[int, ...],
-                         seg: str, users: list[dict], progress: Message, stop_event: asyncio.Event):
+                         seg: str, users: list[dict], progress: Message, stop_event: asyncio.Event,
+                         *, job_id: int | None = None):
     post_ids = [msg_ids] if isinstance(msg_ids, int) else [int(mid) for mid in msg_ids]
-    success = fail = skipped = 0
-    total = len(users)
+    counts = dict(sent=0, failed=0, skipped=0, unknown=0)
+    if job_id is not None:
+        counts.update({r['state']: r['n'] for r in await db.read(
+            """SELECT state,COUNT(*) AS n FROM broadcast_recipients
+               WHERE job_id=? AND state IN ('sent','failed','skipped','unknown') GROUP BY state""",
+            (job_id,), many=True)})
+    completed = sum(counts.values())
+    total = len(users) + completed
+
+    async def save_status(uid, status):
+        if job_id is not None:
+            await db.execute('UPDATE broadcast_recipients SET state=? WHERE job_id=? AND user_id=?',
+                             (status, job_id, uid))
+        if status in counts:
+            counts[status] += 1
+
     try:
-        for index, row in enumerate(users, 1):
+        for index, row in enumerate(users, 1 + completed):
             if stop_event.is_set():
                 break
             uid = row['user_id']
-            if await _user_opted_out(db, uid):
-                skipped += 1
-                continue
+            await save_status(uid, 'sending')
             try:
                 try:
                     await _copy_broadcast_post(bot, uid, from_chat_id, post_ids)
                 except TelegramRetryAfter as exc:
-                    await asyncio.sleep(exc.retry_after)
-                    if stop_event.is_set():
+                    await save_status(uid, 'pending')
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=exc.retry_after)
+                    except TimeoutError:
+                        pass
+                    else:
                         break
-                    if await _user_opted_out(db, uid):
-                        skipped += 1
-                        continue
+                    await save_status(uid, 'sending')
                     await _copy_broadcast_post(bot, uid, from_chat_id, post_ids)
-                success += 1
+            except (TimeoutError, ClientError, TelegramNetworkError, TelegramServerError):
+                await save_status(uid, 'unknown')
             except Exception:
-                fail += 1
+                await save_status(uid, 'failed')
+            else:
+                await save_status(uid, 'sent')
             if index % 25 == 0 and index < total and not stop_event.is_set():
                 try:
                     await progress.edit_text(
-                        f'⏳ Рассылка выполняется: <b>{index}/{total}</b>\n'
-                        f'Доставлено <b>{success}</b> · Ошибок <b>{fail}</b>',
+                        f"⏳ Рассылка выполняется: <b>{index}/{total}</b>\n"
+                        f"Доставлено <b>{counts['sent']}</b> · Ошибок <b>{counts['failed']}</b>",
                         reply_markup=kb((cb('🛑 Остановить рассылку', 'adm:bcast:stop', style='danger'),)),
                     )
                 except Exception:
                     pass
             await asyncio.sleep(0.07)
         stopped = stop_event.is_set()
-        await db.audit(admin_id, 'broadcast_stopped' if stopped else 'broadcast', f'{seg}:{success}/{total}')
+        if job_id is not None:
+            await db.execute('UPDATE broadcast_jobs SET state=? WHERE id=?',
+                             ('stopped' if stopped else 'done', job_id))
+        await db.audit(admin_id, 'broadcast_stopped' if stopped else 'broadcast', f"{seg}:{counts['sent']}/{total}")
         title = '🛑 <b>Рассылка остановлена</b>' if stopped else '✅ <b>Рассылка завершена</b>'
-        summary = f'{title}\n\nДоставлено <b>{success}</b>\nНе доставлено <b>{fail}</b>'
-        if skipped:
-            summary += f'\nОтписались <b>{skipped}</b>'
+        summary = f"{title}\n\nДоставлено <b>{counts['sent']}</b>\nНе доставлено <b>{counts['failed']}</b>"
+        if counts['skipped']:
+            summary += f"\nПропущено <b>{counts['skipped']}</b>"
+        if counts['unknown']:
+            summary += f"\nДоставка не подтверждена <b>{counts['unknown']}</b>"
         done_kb = form_nav('📢 Новая рассылка', 'adm:broadcast')
         try:
             await progress.edit_text(summary, reply_markup=done_kb)
@@ -2626,6 +4216,34 @@ async def _run_broadcast(bot: Bot, db: Database, admin_id: int, from_chat_id: in
             _ACTIVE_BROADCASTS.pop(admin_id, None)
 
 
+async def resume_manual_broadcast(bot: Bot, db: Database) -> asyncio.Task | None:
+    def recover(con):
+        job = con.execute("SELECT * FROM broadcast_jobs WHERE state='running' ORDER BY id LIMIT 1").fetchone()
+        if job:
+            con.execute("""UPDATE broadcast_recipients SET state='unknown'
+                WHERE job_id=? AND state='sending'""", (job['id'],))
+        return job
+
+    job = await db.atomic(recover)
+    if not job:
+        return None
+    users = await db.read("""SELECT user_id FROM broadcast_recipients
+        WHERE job_id=? AND state='pending' ORDER BY user_id""", (job['id'],), many=True)
+    progress = SimpleNamespace(edit_text=partial(bot.edit_message_text, chat_id=job['admin_id'], message_id=job['progress_id']))
+    stop = asyncio.Event()
+    task = asyncio.create_task(_run_broadcast(bot, db, job['admin_id'], job['source_chat_id'],
+        json.loads(job['message_ids']), job['segment'], users, progress, stop, job_id=job['id']))
+    _ACTIVE_BROADCASTS[job['admin_id']] = (task, stop)
+    return task
+
+
+async def stop_broadcast_tasks():
+    tasks = [task for task, _ in _ACTIVE_BROADCASTS.values() if not task.done()]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @router.callback_query(F.data == 'adm:broadcast')
 async def broadcast_start(call: CallbackQuery, state: FSMContext, db: Database):
     _clear_broadcast_albums(call.from_user.id)
@@ -2635,11 +4253,11 @@ async def broadcast_start(call: CallbackQuery, state: FSMContext, db: Database):
     for key, (label, where) in BROADCAST_SEGMENTS.items():
         count = (await db.read(f'SELECT COUNT(*) AS n FROM users u WHERE {where}'))['n']
         rows.append((cb(f'{label} · {count}', f'adm:bcast:seg:{key}', style='primary' if key in ('cold', 'buyers') else None),))
-    rows.append((cb('◀️ Назад в меню', 'adm:home'),))
     await screen(
         call,
         '<b>📢 Новая рассылка · выбор аудитории</b>\n\nВыберите сегмент получателей:',
         reply_markup=kb(*rows),
+        rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)),
     )
 
 
@@ -2661,12 +4279,18 @@ async def broadcast_choose_segment(call: CallbackQuery, state: FSMContext, db: D
 
 
 async def _flush_broadcast_album(
-    key: tuple[int, str], chat_id: int, seg: str, label: str, count: int,
-    state: FSMContext, bot: Bot, anchor_message: Message,
+    key: tuple[int, str], chat_id: int, seg: str, label: str, where: str,
+    state: FSMContext, db: Database, bot: Bot, anchor_message: Message,
 ) -> None:
     """Wait briefly for all album items to arrive, then render preview & confirmation."""
     entry = _BROADCAST_ALBUMS[key]
     try:
+        count = (await db.read(f'SELECT COUNT(*) AS n FROM users u WHERE {where}'))['n']
+        if not count:
+            if await state.get_state() == AdminState.broadcast.state:
+                await state.clear()
+                await anchor_message.answer('В выбранном сегменте пока нет пользователей.')
+            return
         loop = asyncio.get_running_loop()
         while True:
             remaining = _BROADCAST_ALBUM_IDLE_SEC - (loop.time() - entry['last_seen'])
@@ -2677,7 +4301,8 @@ async def _flush_broadcast_album(
                 return
             msg_ids = sorted(entry['msg_ids'])
             try:
-                preview_ids = await _copy_broadcast_post(bot, chat_id, chat_id, msg_ids)
+                # The private admin preview is the source of the confirmed broadcast.
+                preview_ids = await _copy_broadcast_post(bot, chat_id, chat_id, msg_ids, protect_content=False)
             except (TelegramAPIError, IncompleteBroadcastAlbum):
                 await anchor_message.answer('Telegram не может скопировать этот альбом или тип медиа.')
                 return
@@ -2731,12 +4356,11 @@ async def broadcast_preview(message: Message, state: FSMContext, db: Database, b
             return
         await state.update_data(broadcast_confirmation_id=None)
         await state.set_state(AdminState.broadcast)
-    seg = data.get('broadcast_segment') or 'all'
-    label, where = BROADCAST_SEGMENTS.get(seg, BROADCAST_SEGMENTS['all'])
-    count = (await db.read(f'SELECT COUNT(*) AS n FROM users u WHERE {where}'))['n']
-    if not count:
+    seg = data.get('broadcast_segment')
+    if seg not in BROADCAST_SEGMENTS:
         await state.clear()
-        return await message.answer('В выбранном сегменте пока нет пользователей.')
+        return await message.answer('Сегмент рассылки не найден. Выберите аудиторию заново.')
+    label, where = BROADCAST_SEGMENTS[seg]
     user_id = getattr(getattr(message, 'from_user', None), 'id', message.chat.id)
     if mgid:
         key = (user_id, str(mgid))
@@ -2754,16 +4378,21 @@ async def broadcast_preview(message: Message, state: FSMContext, db: Database, b
         entry['last_seen'] = now_t
         if entry['task'] is None or entry['task'].done():
             entry['task'] = asyncio.create_task(
-                _flush_broadcast_album(key, message.chat.id, seg, label, count, state, bot, message)
+                _flush_broadcast_album(key, message.chat.id, seg, label, where, state, db, bot, message)
             )
         return
     _clear_broadcast_albums(user_id)
+    count = (await db.read(f'SELECT COUNT(*) AS n FROM users u WHERE {where}'))['n']
+    if not count:
+        await state.clear()
+        return await message.answer('В выбранном сегменте пока нет пользователей.')
     try:
-        preview = await bot.copy_message(message.chat.id, message.chat.id, message.message_id)
+        preview = await bot.copy_message(message.chat.id, message.chat.id, message.message_id, protect_content=False)
     except TelegramAPIError:
         return await message.answer('Telegram не может скопировать этот тип сообщения.')
     confirmation = await message.answer(
-        f'📢 Сегмент: <b>{label}</b> (получателей: <b>{count}</b>). Отправить сообщение выше?',
+        f'📢 <b>Предпросмотр рассылки</b>\n\nАудитория · <b>{label}</b>\nПолучателей · <b>{count}</b>\n\n'
+        'Проверь сообщение выше перед отправкой.',
         reply_markup=kb((cb('✅ Подтвердить и отправить', 'adm:sendbroadcast', style='success'),),
                         (cb('❌ Отмена', 'adm:home'),)),
     )
@@ -2778,43 +4407,64 @@ async def broadcast_preview(message: Message, state: FSMContext, db: Database, b
 
 
 @router.callback_query(F.data == 'adm:bcast:stop')
-async def broadcast_stop(call: CallbackQuery):
+async def broadcast_stop(call: CallbackQuery, db: Database):
     active = _ACTIVE_BROADCASTS.get(call.from_user.id)
     if not active or active[0].done():
         return await call.answer('Активной рассылки сейчас нет.', show_alert=True)
     active[1].set()
+    await db.execute("UPDATE broadcast_jobs SET state='stopped' WHERE admin_id=? AND state='running'",
+                     (call.from_user.id,))
     await call.answer('Останавливаем рассылку после текущего сообщения…')
 
 
 @router.callback_query(F.data == 'adm:sendbroadcast', AdminState.broadcast_confirm)
+@one_broadcast_at_a_time
 async def broadcast_send(call: CallbackQuery, state: FSMContext, db: Database, bot: Bot):
     data = await state.get_data()
     if call.message.message_id != data.get('broadcast_confirmation_id'):
         return await call.answer('Откройте последнее подтверждение.', show_alert=True)
-    existing = _ACTIVE_BROADCASTS.get(call.from_user.id)
-    if existing and not existing[0].done():
-        return await call.answer('Дождитесь окончания текущей рассылки или остановите её.', show_alert=True)
-    seg = data.get('broadcast_segment') or 'all'
-    _, where = BROADCAST_SEGMENTS.get(seg, BROADCAST_SEGMENTS['all'])
-    await state.clear()
-    await call.answer('Рассылка запущена в фоне.')
+    seg = data.get('broadcast_segment')
+    if seg not in BROADCAST_SEGMENTS:
+        await state.clear()
+        return await call.answer('Сегмент рассылки не найден. Выберите аудиторию заново.', show_alert=True)
+    _, where = BROADCAST_SEGMENTS[seg]
     users = await db.read(f'SELECT u.user_id FROM users u WHERE {where} ORDER BY u.user_id', many=True)
+    if not users:
+        await state.clear()
+        return await call.answer('В выбранном сегменте больше нет получателей.', show_alert=True)
     progress = await call.message.answer(
         f'⏳ Рассылка выполняется (получателей: <b>{len(users)}</b>)…',
         reply_markup=kb((cb('🛑 Остановить рассылку', 'adm:bcast:stop', style='danger'),)),
     )
     stop_event = asyncio.Event()
-    msg_ids = data.get('broadcast_msg_ids') or data['broadcast_msg_id']
+    msg_ids = data.get('broadcast_msg_ids') or [data['broadcast_msg_id']]
+
+    def enqueue(con):
+        if con.execute("SELECT 1 FROM broadcast_jobs WHERE state='running'").fetchone():
+            return None
+        job_id = con.execute("""INSERT INTO broadcast_jobs(admin_id,source_chat_id,message_ids,progress_id,segment)
+            VALUES(?,?,?,?,?)""", (call.from_user.id, data['broadcast_chat_id'], json.dumps(msg_ids),
+                                    progress.message_id, seg)).lastrowid
+        con.executemany('INSERT INTO broadcast_recipients(job_id,user_id) VALUES(?,?)',
+                        ((job_id, row['user_id']) for row in users))
+        return job_id
+
+    job_id = await db.atomic(enqueue)
+    if job_id is None:
+        await progress.edit_text('Уже есть незавершённая рассылка.')
+        return await call.answer('Дождитесь окончания текущей рассылки.', show_alert=True)
+    await state.clear()
     task = asyncio.create_task(_run_broadcast(
         bot, db, call.from_user.id, data['broadcast_chat_id'], msg_ids,
-        seg, users, progress, stop_event,
+        seg, users, progress, stop_event, job_id=job_id,
     ))
     _ACTIVE_BROADCASTS[call.from_user.id] = (task, stop_event)
+    await call.answer('Рассылка запущена в фоне.')
 
 
 # --- Automated & Manual Promo / Review Push Campaigns ---
 
-_PROMO_DELAY_PRESETS = (5, 15, 30, 60, 120, 360, 1440)
+_PROMO_DELAY_PRESETS = (15, 30, 60, 120, 180, 240, 360, 1440)
 _REVIEW_DELAY_PRESETS = (15, 30, 60, 120, 360, 1440)
 _REVIEW_INTERVAL_PRESETS = (0, 6, 12, 24, 48, 72)
 _REVIEW_MAX_PRESETS = (1, 2, 3, 5, 10, 0)
@@ -2840,22 +4490,14 @@ async def _render_promo_push_screen(target: Message | CallbackQuery, db: Databas
     disc_rub, disc_pct = parse_push_discount(cfg.get('promo_push_discount'))
     disc_label = promo_discount_label({'discount': disc_rub, 'discount_percent': disc_pct})
     ttl_hours = int_setting(cfg, 'promo_push_ttl_hours', 0, minimum=0)
-    delay_min = int_setting(cfg, 'promo_push_delay_min', 30, minimum=1)
-
-    stats = await db.read(
-        f"""SELECT
-            (SELECT COUNT(*) FROM users WHERE promo_push_sent=1 AND promo_push_code!='') AS sent_cnt,
-            (SELECT COUNT(DISTINCT u.user_id) FROM users u
-             JOIN orders o ON o.user_id=u.user_id
-             WHERE u.promo_push_sent=1 AND u.promo_push_code!='' AND o.status='paid' AND o.provider!='admin'
-               AND o.refund_requested_at IS NULL
-               AND o.promo_code=u.promo_push_code AND o.paid_at>=u.promo_push_sent_at) AS conv_cnt,
-            (SELECT COUNT(*) FROM users u WHERE {PROMO_PUSH_ELIGIBLE_SQL}) AS cold_cnt""",
-        {'timestamp': now()},
-    )
-    sent_cnt = stats['sent_cnt']
-    conv_cnt = stats['conv_cnt']
-    conv_pct = f'{(conv_cnt * 100 / sent_cnt):.1f}%' if sent_cnt else '0%'
+    delay_min = int_setting(cfg, 'promo_push_delay_min', int(DEFAULT_SETTINGS['promo_push_delay_min']), minimum=1)
+    premium_delay = int_setting(cfg, 'promo_push_premium_delay_hours', 24, minimum=1)
+    premium_rub, premium_pct = parse_push_discount(cfg.get('promo_push_premium_discount'))
+    premium_label = promo_discount_label({'discount': premium_rub, 'discount_percent': premium_pct})
+    cold_enabled = cfg.get('cold_nudge_enabled') != '0'
+    winback_enabled = cfg.get('winback_push_enabled') != '0'
+    winback_label = ('Выкл.' if not winback_enabled else
+                     'Вкл.' if enabled and mode == 'personal' else 'Ожидает персональный авто-пуш')
 
     warning = ''
     promo_row = None
@@ -2868,13 +4510,16 @@ async def _render_promo_push_screen(target: Message | CallbackQuery, db: Databas
             code_line = f"Код: <code>{esc(promo_row['code'])}</code> · скидка <b>0 ₽</b>"
             warning = '\n⚠️ <b>Выбранный промокод не даёт скидку. Выберите другой код.</b>'
         else:
-            p_status = '🟢 Активен' if (promo_row['enabled'] and promo_row['used'] < promo_row['max_uses']) else '⚪ Выключен / лимит'
+            expired = bool(promo_row['expires_at'] and promo_row['expires_at'] <= now())
+            available = promo_row['enabled'] and promo_row['used'] < promo_row['max_uses'] and not expired
+            p_status = '🟢 Активен' if available else '⚪ Недоступен'
             code_line = (
                 f"Код: <code>{esc(promo_row['code'])}</code> · скидка <b>{promo_discount_label(promo_row)}</b> "
                 f"({p_status}, {promo_row['used']}/{promo_row['max_uses']})"
             )
-            if not promo_row['enabled'] or promo_row['used'] >= promo_row['max_uses']:
-                warning = '\n⚠️ <b>Выбранный промокод сейчас выключен или исчерпан.</b>'
+            if not available:
+                warning = ('\n⚠️ <b>Срок действия выбранного промокода закончился.</b>' if expired else
+                           '\n⚠️ <b>Выбранный промокод сейчас выключен или исчерпан.</b>')
         mode_block = f"Режим: <b>🏷 Общий код из админки</b>\n{code_line}"
     else:
         ttl_label = f'{ttl_hours} ч.' if ttl_hours > 0 else 'бессрочно'
@@ -2888,13 +4533,14 @@ async def _render_promo_push_screen(target: Message | CallbackQuery, db: Databas
     media_label = f"🟢 Есть ({media_row.get('media_type', 'photo')})" if has_media else "⚪ Нет"
 
     text = (
-        f"<b>🎁 Авто-пуш промокодом (дожим некупивших)</b>\n\n"
-        f"Статус: <b>{'🟢 Включён' if enabled else '⚪ Выключен'}</b>\n"
+        "<b>🎁 Автопуши</b>\n\n"
+        "Бот сам отправляет напоминания по действиям пользователя. Здесь настраиваются первое напоминание и цепочка со скидкой.\n\n"
+        f"Пуш с промокодом · <b>{'🟢 Включён' if enabled else '⚪ Выключен'}</b>\n"
         f"{mode_block}\n"
-        f"Баннер (Luxury Hub): <b>{media_label}</b>\n"
-        f"Таймер после /start: <b>{_fmt_delay_minutes(delay_min)}</b> (только если 0 покупок)\n"
-        f"Отправлено пушей: <b>{sent_cnt}</b> · Купили с кодом: <b>{conv_cnt}</b> ({conv_pct})\n"
-        f"Некупивших без пуша: <b>{stats['cold_cnt']}</b>"
+        f"Баннер: <b>{media_label}</b>\n"
+        f"Промокод после первого /start · <b>{_fmt_delay_minutes(delay_min)}</b> · Premium <b>{premium_delay} ч.</b>\n"
+        f"Первое напоминание без выбора · <b>{'Вкл.' if cold_enabled else 'Выкл.'}</b>\n"
+        f"Вторая волна со скидкой · <b>{winback_label}</b>"
         f"{warning}\n\n"
         f"<i>Текст:</i> <code>{esc(_short_preview(cfg.get('promo_push_text', '')))}</code>"
     )
@@ -2910,19 +4556,206 @@ async def _render_promo_push_screen(target: Message | CallbackQuery, db: Databas
     else:
         rows.append((cb(f'🏷 Префикс: {prefix}', 'adm:ppush:edit:prefix'), cb(f'💰 Скидка: {disc_label}', 'adm:ppush:edit:discount')))
         rows.append((cb(f"⏳ Срок: {ttl_hours} ч." if ttl_hours else '⏳ Срок: бессрочно', 'adm:ppush:edit:ttl'),))
+        rows.append((cb(f'⭐ Скидка Premium: {premium_label}', 'adm:ppush:edit:premium_discount'),
+                     cb('✏️ Текст Premium', 'adm:ppush:edit:premium_text')))
     rows.extend((
+        (cb(f'⏱ Premium: {premium_delay} ч.', 'adm:ppush:edit:premium_delay'),),
+        (cb(f"Первое напоминание: {'вкл.' if cold_enabled else 'выкл.'}", 'adm:ppush:stage:cold'),
+         cb(f"Возврат: {'вкл.' if winback_enabled else 'выкл.'}", 'adm:ppush:stage:winback')),
         (cb(f'⏱ Таймер: {_fmt_delay_minutes(delay_min)}', 'adm:ppush:delaymenu'), cb('✏️ Текст пуша', 'adm:ppush:edit:text')),
         (cb(f"🖼 Баннер ({'есть' if has_media else 'нет'})", 'adm:ppush:media'), cb('💜 Шаблон Luxury Hub', 'adm:ppush:tpl:luxury')),
         (cb('🔄 Шаблон 2026', 'adm:ppush:tpl:2026'), cb('🧪 Тест себе', 'adm:ppush:test')),
-        (cb('🚀 Разослать сейчас', 'adm:ppush:blast'), cb('🏠 Главное меню', 'adm:home')),
     ))
+    if mode == 'personal':
+        rows.append((cb('🧪 Тест Premium себе', 'adm:ppush:test:premium'),))
+    rows.append((cb('🚀 Разослать сейчас', 'adm:ppush:blast'),))
+    rows.append((cb('ℹ️ Как это работает', 'adm:pushguide:promo'),
+                 cb('📊 Отчёт по дожимам', 'adm:campaigns:30')))
+    await screen(target, text, reply_markup=kb(*rows),
+                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
+
+
+async def _micro_tariff(db: Database):
+    return await db.read("""SELECT * FROM tariffs WHERE micro_offer=1 AND id=(
+        SELECT value FROM settings WHERE key='micro_offer_tariff_id')""")
+
+
+async def _render_micro_admin(target: Message | CallbackQuery, db: Database):
+    cfg = await micro_settings(db)
+    tariff = await _micro_tariff(db)
+    back = (cb('‹ В админку', 'adm:home'),)
+    if not tariff:
+        return await screen(target, '<b>⭐ Скрытый микрооффер</b>\n\nСоздайте товар и настройте выдачу доступа.',
+                            reply_markup=kb((cb('Создать скрытый товар', 'adm:micro:create', style='primary'),), back))
+    tid = tariff['id']
+    enabled = cfg['enabled'] == '1'
+    totals = await db.read("""SELECT COUNT(sent_at) AS sent, COUNT(clicked_at) AS clicked,
+        (SELECT COUNT(*) FROM orders WHERE order_kind='micro_offer' AND status='paid'
+         AND refund_requested_at IS NULL AND provider!='admin') AS paid
+        FROM campaign_touches WHERE campaign='micro_offer'""")
+    text = (f"<b>⭐ Скрытый микрооффер · {'включён' if enabled else 'выключен'}</b>\n\n"
+            f"{esc(tariff['title'])} · <b>{fmt_rub(tariff['stars'])} ⭐ / {fmt_rub(tariff['rub'])} ₽</b>\n"
+            f"Доступ · {duration(tariff['duration_days'])}\n"
+            f"Отправлено: {totals['sent']} · Открыли: {totals['clicked']} · Оплатили: {totals['paid']}\n\n"
+            'Получатели — пользователи без покупок после Winback. Рубли доступны при включённом CryptoBot.')
+    rows = [
+        (cb('Выключить' if enabled else 'Включить', 'adm:micro:toggle', style='danger' if enabled else 'success'),),
+        (cb('⭐ Цена в Stars', f'adm:tf:{tid}:stars'), cb('₽ Цена в рублях', f'adm:tf:{tid}:rub')),
+        (cb('Товар и выдача доступа', f'adm:t:{tid}'),),
+        *((cb(f'{label} · {cfg[key]} {unit}', f'adm:micro:edit:{key}'),)
+          for key, (label, unit, _, _) in MICRO_FIELDS.items()),
+        (cb('✏️ Текст пуша', 'adm:micro:edit:text'), cb('👁 Предпросмотр пуша', 'adm:micro:preview')),
+        back,
+    ]
     await screen(target, text, reply_markup=kb(*rows))
+
+
+@router.callback_query(F.data == 'adm:micro')
+async def micro_admin(call: CallbackQuery, db: Database):
+    await call.answer()
+    await _render_micro_admin(call, db)
+
+
+@router.callback_query(F.data == 'adm:micro:create')
+async def micro_admin_create(call: CallbackQuery, db: Database):
+    def create(con):
+        row = con.execute("SELECT value FROM settings WHERE key='micro_offer_tariff_id'").fetchone()
+        if row and row['value'] and con.execute('SELECT 1 FROM tariffs WHERE id=?', (row['value'],)).fetchone():
+            return None
+        tid = con.execute("""INSERT INTO tariffs(title,description,rub,stars,duration_days,active,tier,micro_offer)
+            VALUES(?,?,149,120,7,0,'regular',1)""",
+                          ('Подборка недели', 'Доступ к закрытой подборке на неделю.')).lastrowid
+        con.execute("""INSERT INTO settings(key,value) VALUES('micro_offer_tariff_id',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(tid),))
+        return tid
+
+    tid = await db.atomic(create)
+    if tid:
+        await db.audit(call.from_user.id, 'micro_offer_create', str(tid))
+    await call.answer()
+    await _render_micro_admin(call, db)
+
+
+@router.callback_query(F.data == 'adm:micro:toggle')
+async def micro_admin_toggle(call: CallbackQuery, db: Database, bot: Bot):
+    cfg = await micro_settings(db)
+    enabled = cfg['enabled'] == '1'
+    if not enabled:
+        tariff = await _micro_tariff(db)
+        if not tariff:
+            return await call.answer('Сначала создайте скрытый товар.', show_alert=True)
+        try:
+            channels, _ = tariff_delivery(tariff)
+            if channels:
+                await validate_sale_channels(bot, channels, force=True)
+        except ValueError as exc:
+            return await call.answer(f'Настройте выдачу. {exc}'[:195], show_alert=True)
+    value = '0' if enabled else '1'
+    await db.set_setting('micro_offer_enabled', value)
+    await db.audit(call.from_user.id, 'micro_offer_enabled', value)
+    await call.answer()
+    await _render_micro_admin(call, db)
+
+
+@router.callback_query(F.data == 'adm:micro:preview')
+async def micro_admin_preview(call: CallbackQuery, db: Database, payments: Payments | None = None):
+    tariff = await _micro_tariff(db)
+    if not tariff:
+        return await call.answer('Сначала создайте скрытый товар.', show_alert=True)
+    text = micro_offer_text(await micro_settings(db), tariff, name=call.from_user.full_name,
+                            project=await db.project_name(), crypto=bool(payments and payments.crypto_enabled))
+    await call.answer()
+    markup = form_nav('‹ К микроофферу', 'adm:micro')
+    if has_product_photo(tariff) and await safe_send_media(
+            call.bot, call.from_user.id, tariff['media_id'], tariff['media_type'], text, markup):
+        return
+    await send_text(call.message.answer, text, markup)
+
+
+@router.callback_query(F.data.regexp(r'^adm:micro:edit:(?:text|delay_days|window_days|ttl_hours)$'))
+async def micro_admin_edit(call: CallbackQuery, state: FSMContext):
+    field = call.data.rsplit(':', 1)[1]
+    await state.set_state(AdminState.micro_offer_field)
+    await state.update_data(micro_offer_field=field)
+    if field == 'text':
+        prompt = ('Пришлите текст пуша. Можно использовать HTML и переменные '
+                  '<code>{title}</code>, <code>{price}</code>, <code>{stars}</code>, <code>{description}</code>, '
+                  '<code>{hours}</code>, <code>{name}</code>, <code>{project_name}</code>.\n\n'
+                  'Отправьте «-», чтобы вернуть исходный текст.')
+    else:
+        label, unit, minimum, maximum = MICRO_FIELDS[field]
+        prompt = f'{label} · {unit}\n\nПришлите число от {minimum} до {maximum}.'
+    await call.answer()
+    await screen(call, prompt, reply_markup=form_nav('‹ Отмена', 'adm:micro'))
+
+
+@router.message(AdminState.micro_offer_field, ~F.text.startswith('/'))
+async def micro_admin_save(message: Message, state: FSMContext, db: Database):
+    if not message.text:
+        return await message.answer('Пришлите значение текстом.', reply_markup=form_nav('‹ Отмена', 'adm:micro'))
+    field = (await state.get_data())['micro_offer_field']
+    try:
+        if field == 'text':
+            value = _extract_section_html(message).strip()
+            if value == '-':
+                value = DEFAULT_SETTINGS['micro_offer_text']
+            if _utf16_len(value) > 2500:
+                raise ValueError('Текст должен помещаться в 2500 символов.')
+            validate_section_html(value)
+        else:
+            _, _, minimum, maximum = MICRO_FIELDS[field]
+            raw = message.text.strip()
+            if not re.fullmatch(r'[0-9]{1,3}', raw) or not minimum <= int(raw) <= maximum:
+                raise ValueError(f'Введите целое число от {minimum} до {maximum}.')
+            value = str(int(raw))
+    except ValueError as exc:
+        return await message.answer(esc(exc), reply_markup=form_nav('‹ Отмена', 'adm:micro'))
+    await db.set_setting(f'micro_offer_{field}', value)
+    await db.audit(message.from_user.id, 'micro_offer_edit', field)
+    await state.clear()
+    await _render_micro_admin(message, db)
 
 
 @router.callback_query(F.data == 'adm:ppush')
 async def promo_push_home(call: CallbackQuery, db: Database):
     await call.answer()
     await _render_promo_push_screen(call, db)
+
+
+@router.callback_query(F.data.regexp(r'^adm:pushguide:(promo|reviews)$'))
+async def push_guide(call: CallbackQuery):
+    await call.answer()
+    if call.data.endswith(':reviews'):
+        back = 'adm:rpush'
+        text = (
+            '<b>⭐ Как работают пуши с отзывами</b>\n\n'
+            '1. Загрузите скриншоты и включите показ отзывов. В автопуш попадают активные скриншоты.\n'
+            '2. Выберите аудиторию и задержку. Для нового пользователя отсчёт идёт от входа в бота, '
+            'для покупателя — от последней оплаты.\n'
+            '3. Задайте интервал и максимум отзывов на одного человека. Интервал 0 включает только первую отправку. '
+            'Один и тот же скриншот повторно одному человеку не отправляется.\n\n'
+            'Общий текст задаёт подпись по умолчанию. Подпись отдельного отзыва можно задать в его карточке. '
+            '«Тест себе» показывает сообщение в вашем чате.'
+        )
+    else:
+        back = 'adm:ppush'
+        text = (
+            '<b>🎁 Как работают автопуши</b>\n\n'
+            '<b>Без выбора.</b> Через 20 минут от первого /start, если человек ещё не открыл карточку и не начал оформлять заказ. '
+            'Включается своим переключателем.\n'
+            '<b>После просмотра.</b> Примерно через 12 минут, если человек открыл товар и не начал оплату.\n'
+            '<b>Корзина.</b> Напоминание примерно через 15 минут после начала оплаты Stars или выставления внешнего счёта, '
+            'если оплата ещё не подтверждена.\n'
+            '<b>Промокод.</b> После заданной задержки от первого /start. Для Premium действует свой таймер. '
+            'Общий код выбирается из списка, персональный создаётся отдельно для получателя.\n'
+            '<b>Срок скидки.</b> Бот может напомнить в последний час действия персонального кода.\n'
+            '<b>Вторая волна.</b> Не раньше чем через 28 часов после первого промопуша, если человек ещё не купил '
+            'и выданная скидка больше не действует. Нужен включённый персональный авто-пуш.\n'
+            '<b>После покупки.</b> При включённой доплате бот предлагает «Всё сразу» подходящим покупателям после выдачи или входа в канал.\n\n'
+            'Между автоматическими рекламными сообщениями действует общий интервал в 2 часа. '
+            '«Тест себе» показывает, как выглядит пуш. Результаты есть в отчёте по дожимам.'
+        )
+    await screen(call, text, reply_markup=form_nav('‹ К настройкам пушей', back))
 
 
 @router.callback_query(F.data == 'adm:ppush:toggle')
@@ -2936,6 +4769,18 @@ async def promo_push_toggle(call: CallbackQuery, db: Database):
     await db.set_setting('promo_push_enabled', new_val)
     await db.audit(call.from_user.id, 'promo_push_setting', f'enabled={new_val}')
     await call.answer('Авто-пуш промокодом включён.' if new_val == '1' else 'Авто-пуш промокодом выключен.')
+    await _render_promo_push_screen(call, db)
+
+
+@router.callback_query(F.data.in_({'adm:ppush:stage:cold', 'adm:ppush:stage:winback'}))
+async def promo_push_stage_toggle(call: CallbackQuery, db: Database):
+    stage = call.data.rsplit(':', 1)[1]
+    key = 'cold_nudge_enabled' if stage == 'cold' else 'winback_push_enabled'
+    current = (await db.setting(key) or {}).get('value', '1')
+    value = '1' if current == '0' else '0'
+    await db.set_setting(key, value)
+    await db.audit(call.from_user.id, 'promo_push_setting', f'{key}={value}')
+    await call.answer('Включено' if value == '1' else 'Выключено')
     await _render_promo_push_screen(call, db)
 
 
@@ -2981,7 +4826,7 @@ async def promo_push_pick_list(call: CallbackQuery, db: Database):
     ]
     rows.extend((
         pager('adm:ppush:pick', page, len(items) > PAGE_SIZE),
-        (cb('◀️ Назад', 'adm:ppush'), cb('🏠 Меню', 'adm:home')),
+        (cb('◀️ Назад', 'adm:ppush'),),
     ))
     await screen(
         call,
@@ -3007,7 +4852,7 @@ async def promo_push_set_code(call: CallbackQuery, db: Database):
 @router.callback_query(F.data == 'adm:ppush:delaymenu')
 async def promo_push_delay_menu(call: CallbackQuery, db: Database):
     await call.answer()
-    current = int_setting(await push_settings(db), 'promo_push_delay_min', 30, minimum=1)
+    current = int_setting(await push_settings(db), 'promo_push_delay_min', int(DEFAULT_SETTINGS['promo_push_delay_min']), minimum=1)
     buttons = [
         cb(_fmt_delay_minutes(m), f'adm:ppush:delay:{m}', style='primary' if m == current else None)
         for m in _PROMO_DELAY_PRESETS
@@ -3031,15 +4876,16 @@ async def promo_push_set_delay(call: CallbackQuery, db: Database):
     await _render_promo_push_screen(call, db)
 
 
-@router.callback_query(F.data == 'adm:ppush:resettext')
+@router.callback_query(F.data.in_({'adm:ppush:resettext', 'adm:ppush:resettext:premium'}))
 async def promo_push_reset_text(call: CallbackQuery, db: Database):
-    await db.set_setting('promo_push_text', DEFAULT_SETTINGS['promo_push_text'])
-    await db.audit(call.from_user.id, 'promo_push_setting', 'reset_text')
+    key = 'promo_push_premium_text' if call.data.endswith(':premium') else 'promo_push_text'
+    await db.set_setting(key, DEFAULT_SETTINGS[key])
+    await db.audit(call.from_user.id, 'promo_push_setting', f'reset_{key}')
     await call.answer('Текст сброшен к стандартному.')
     await _render_promo_push_screen(call, db)
 
 
-@router.callback_query(F.data.regexp(r'^adm:ppush:edit:(prefix|discount|ttl|delay|text)$'))
+@router.callback_query(F.data.regexp(r'^adm:ppush:edit:(prefix|discount|ttl|delay|text|premium_discount|premium_delay|premium_text)$'))
 async def promo_push_edit_start(call: CallbackQuery, state: FSMContext, db: Database):
     field = call.data.rsplit(':', 1)[1]
     await state.set_state(AdminState.promo_push_field)
@@ -3048,11 +4894,13 @@ async def promo_push_edit_start(call: CallbackQuery, state: FSMContext, db: Data
     if field == 'prefix':
         cur = (await db.setting('promo_push_prefix') or {}).get('value') or 'VIP'
         prompt = f'<b>🏷 Префикс персональных кодов</b>\nТекущий: <code>{esc(cur)}</code>\n\nОтправьте латинский префикс (1-12 символов, например <code>VIP</code> или <code>SALE</code>).'
-    elif field == 'discount':
-        disc_rub, disc_pct = parse_push_discount((await db.setting('promo_push_discount') or {}).get('value'))
+    elif field in ('discount', 'premium_discount'):
+        key = 'promo_push_' + field
+        disc_rub, disc_pct = parse_push_discount((await db.setting(key) or {}).get('value') or DEFAULT_SETTINGS[key])
         cur_label = promo_discount_label({'discount': disc_rub, 'discount_percent': disc_pct})
+        label = 'Скидка Premium' if field == 'premium_discount' else 'Скидка персонального кода'
         prompt = (
-            f'<b>💰 Скидка персонального кода (₽ или %)</b>\nТекущая: <b>{cur_label}</b>\n\n'
+            f'<b>💰 {label} (₽ или %)</b>\nТекущая: <b>{cur_label}</b>\n\n'
             'Введите сумму в ₽ (<code>1</code>–<code>100000</code>, например <code>200</code>) '
             'или процент (<code>1%</code>–<code>99%</code>, например <code>20%</code>).'
         )
@@ -3060,23 +4908,29 @@ async def promo_push_edit_start(call: CallbackQuery, state: FSMContext, db: Data
         cur = (await db.setting('promo_push_ttl_hours') or {}).get('value') or '0'
         prompt = f'<b>⏳ Срок действия персонального кода (часов)</b>\nТекущий: <b>{esc(cur)}</b> (0 = бессрочно)\n\nВведите число часов от 0 до 720.'
     elif field == 'delay':
-        cur = (await db.setting('promo_push_delay_min') or {}).get('value') or '30'
+        cur = (await db.setting('promo_push_delay_min') or {}).get('value') or DEFAULT_SETTINGS['promo_push_delay_min']
         prompt = f'<b>⏱ Задержка пуша (минуты)</b>\nТекущая: <b>{esc(cur)} мин.</b>\n\nВведите целое число минут от 1 до 43200.'
+    elif field == 'premium_delay':
+        cur = (await db.setting('promo_push_premium_delay_hours') or {}).get('value') or '24'
+        prompt = f'<b>⏱ Задержка для Premium</b>\nТекущая: <b>{esc(cur)} ч.</b>\n\nВведите от 1 до 720 часов.'
     else:
-        cur = (await db.setting('promo_push_text') or {}).get('value') or DEFAULT_SETTINGS['promo_push_text']
+        key = 'promo_push_' + field
+        cur = (await db.setting(key) or {}).get('value') or DEFAULT_SETTINGS[key]
+        reset_cb = 'adm:ppush:resettext:premium' if field == 'premium_text' else 'adm:ppush:resettext'
+        label = 'Текст пуша для Premium' if field == 'premium_text' else 'Текст пуша с промокодом'
         prompt = (
-            '<b>✏️ Текст пуша с промокодом</b>\n\n'
+            f'<b>✏️ {label}</b>\n\n'
             'Переменные:\n'
             '• <code>{name}</code> — имя пользователя\n'
             '• <code>{project_name}</code> — название проекта\n'
             '• <code>{code}</code> — промокод\n'
-            '• <code>{discount}</code> — скидка (например 150 или 20%)\n'
+            '• <code>{discount} ₽</code> — скидка. Для процентов знак ₽ исчезнет автоматически.\n'
             '• <code>{ttl_note}</code> — срок действия (если задан)\n\n'
             f'Текущий шаблон:\n<pre>{esc(cur[:1500])}</pre>\n\nОтправьте новый текст.'
         )
         return await screen(
             call, prompt,
-            reply_markup=kb((cb('🔄 Сбросить текст', 'adm:ppush:resettext'),), (cb('◀️ Отменить', 'adm:ppush'),)),
+            reply_markup=kb((cb('🔄 Сбросить текст', reset_cb),), (cb('◀️ Отменить', 'adm:ppush'),)),
         )
     await screen(call, prompt, reply_markup=form_nav('◀️ Отменить', 'adm:ppush'))
 
@@ -3139,11 +4993,11 @@ async def promo_push_edit_save(message: Message, state: FSMContext, db: Database
                 raise ValueError('Используйте 1-12 символов A-Z, 0-9 или _.')
             await db.set_setting('promo_push_prefix', clean)
             await db.audit(message.from_user.id, 'promo_push_setting', f'prefix={clean}')
-        elif field == 'discount':
+        elif field in ('discount', 'premium_discount'):
             disc_rub, disc_pct = parse_push_discount(raw, strict=True)
             stored = f'{disc_pct}%' if disc_pct > 0 else str(disc_rub)
-            await db.set_setting('promo_push_discount', stored)
-            await db.audit(message.from_user.id, 'promo_push_setting', f'discount={stored}')
+            await db.set_setting('promo_push_' + field, stored)
+            await db.audit(message.from_user.id, 'promo_push_setting', f'{field}={stored}')
         elif field == 'ttl':
             val = int(raw)
             if not 0 <= val <= 720:
@@ -3156,11 +5010,17 @@ async def promo_push_edit_save(message: Message, state: FSMContext, db: Database
                 raise ValueError('Укажите от 1 до 43200 минут.')
             await db.set_setting('promo_push_delay_min', str(val))
             await db.audit(message.from_user.id, 'promo_push_setting', f'delay_min={val}')
-        elif field == 'text':
+        elif field == 'premium_delay':
+            val = int(raw)
+            if not 1 <= val <= 720:
+                raise ValueError('Укажите от 1 до 720 часов.')
+            await db.set_setting('promo_push_premium_delay_hours', str(val))
+            await db.audit(message.from_user.id, 'promo_push_setting', f'premium_delay_hours={val}')
+        elif field in ('text', 'premium_text'):
             html_body = _extract_section_html(message)
             validate_section_html(html_body)
-            await db.set_setting('promo_push_text', html_body)
-            await db.audit(message.from_user.id, 'promo_push_setting', 'text')
+            await db.set_setting('promo_push_' + field, html_body)
+            await db.audit(message.from_user.id, 'promo_push_setting', field)
         else:
             await state.clear()
             return
@@ -3170,9 +5030,10 @@ async def promo_push_edit_save(message: Message, state: FSMContext, db: Database
     await message.answer('✅ Настройка пуша сохранена.', reply_markup=form_nav('🎁 К авто-пушу', 'adm:ppush'))
 
 
-@router.callback_query(F.data == 'adm:ppush:test')
+@router.callback_query(F.data.in_({'adm:ppush:test', 'adm:ppush:test:premium'}))
 async def promo_push_test(call: CallbackQuery, db: Database):
-    user = {'user_id': call.from_user.id, 'name': call.from_user.full_name}
+    user = {'user_id': call.from_user.id, 'name': call.from_user.full_name,
+            'is_premium': call.data.endswith(':premium')}
     payload = await prepare_promo_push(db, user, dry_run=True)
     if not payload:
         return await call.answer('Выбранный промокод неактивен или исчерпан. Включите его или выберите другой.', show_alert=True)
@@ -3261,17 +5122,14 @@ async def promo_push_blast_confirm(call: CallbackQuery, db: Database):
 
 
 @router.callback_query(F.data == 'adm:ppush:blastgo')
+@one_broadcast_at_a_time
 async def promo_push_blast_go(call: CallbackQuery, db: Database, bot: Bot):
-    existing = _ACTIVE_BROADCASTS.get(call.from_user.id)
-    if existing and not existing[0].done():
-        return await call.answer('Дождитесь окончания текущей рассылки или остановите её.', show_alert=True)
     users = await db.read(
         f'SELECT u.* FROM users u WHERE {PROMO_PUSH_ELIGIBLE_SQL} ORDER BY u.user_id',
         {'timestamp': now()}, many=True,
     )
     if not users:
         return await call.answer('Список получателей пуст.', show_alert=True)
-    await call.answer('Запущено в фоне.')
     progress = await call.message.answer(
         f'⏳ Промо-пуш выполняется (получателей: <b>{len(users)}</b>)…',
         reply_markup=kb((cb('🛑 Остановить', 'adm:bcast:stop', style='danger'),)),
@@ -3279,6 +5137,7 @@ async def promo_push_blast_go(call: CallbackQuery, db: Database, bot: Bot):
     stop_event = asyncio.Event()
     task = asyncio.create_task(_run_promo_blast(bot, db, call.from_user.id, users, progress, stop_event))
     _ACTIVE_BROADCASTS[call.from_user.id] = (task, stop_event)
+    await call.answer('Запущено в фоне.')
 
 
 # --- Review Screenshots & Review Push Campaigns ---
@@ -3317,7 +5176,8 @@ async def _render_review_push_screen(target: Message | CallbackQuery, db: Databa
         warnings.append('⚠️ <b>Загрузите хотя бы 1 скриншот отзыва, чтобы пуши уходили.</b>')
     warning = ('\n' + '\n'.join(warnings)) if warnings else ''
     text = (
-        f"<b>⭐ Отзывы и пуши со скриншотами</b>\n\n"
+        "<b>⭐ Отзывы и пуши со скриншотами</b>\n\n"
+        "Автопуш присылает активный отзыв по расписанию выбранной аудитории.\n\n"
         f"Показ покупателям: <b>{'включён' if cfg.get('reviews_visible') == '1' else 'скрыт в настройках'}</b>\n"
         f"Авто-пуши: <b>{'🟢 Включены' if enabled else '⚪ Выключены'}</b>\n"
         f"Скриншотов в базе: <b>{counts['active_cnt']}</b> активных (всего {counts['total_cnt']})\n"
@@ -3325,11 +5185,11 @@ async def _render_review_push_screen(target: Message | CallbackQuery, db: Databa
         f"Первый пуш: <b>{_fmt_delay_minutes(delay_min)}</b> · Повтор: <b>{_rpush_interval_label(interval_hours)}</b>\n"
         f"Лимит на юзера: <b>{_rpush_max_label(max_per_user)}</b> · Порядок: <b>{'По очереди' if order_mode == 'seq' else 'Случайный'}</b>\n"
         f"Канал отзывов: <b>{'настроен' if is_https_url(reviews_url) else 'не указан (показ в боте)'}</b>\n"
-        f"Отправлено пушей: <b>{counts['sent_total']}</b> (юзеров: <b>{counts['sent_users']}</b>)"
+        f"За всё время · <b>{counts['sent_total']}</b> отправок, <b>{counts['sent_users']}</b> получателей"
         f"{warning}\n\n"
         f"<i>Текст по умолч.:</i> <code>{esc(_short_preview(cfg.get('review_push_text', '')))}</code>"
     )
-    await screen(target, text, reply_markup=kb(
+    rpush_rows = (
         (cb('⏸ Выключить авто-пуши' if enabled else '🟢 Включить авто-пуши',
             'adm:rpush:toggle', style='danger' if enabled else 'success'),),
         (cb(f"🖼 Скриншоты ({counts['active_cnt']}/{counts['total_cnt']})", 'adm:rpush:list:0', style='primary'),
@@ -3342,8 +5202,11 @@ async def _render_review_push_screen(target: Message | CallbackQuery, db: Databa
          cb('✏️ Общий текст', 'adm:rpush:edit:text')),
         (cb('⭐ Ссылка на канал отзывов', 'adm:setting:reviews_url'),),
         (cb('🧪 Тест себе', 'adm:rpush:test'), cb('🚀 Разослать сейчас', 'adm:rpush:blast:0')),
-        (cb('🏠 Главное меню', 'adm:home'),),
-    ))
+        (cb('ℹ️ Как это работает', 'adm:pushguide:reviews'),
+         cb('📊 Отчёт по дожимам', 'adm:campaigns:30')),
+    )
+    await screen(target, text, reply_markup=kb(*rpush_rows),
+                 rich_markup=kb(*rpush_rows, (cb('‹ Назад', 'adm:home'),)))
 
 
 @router.callback_query(F.data == 'adm:rpush')
@@ -3525,6 +5388,23 @@ async def review_push_edit_save(message: Message, state: FSMContext, db: Databas
     await message.answer('✅ Настройка пушей отзывов сохранена.', reply_markup=form_nav('⭐ К отзывам', 'adm:rpush'))
 
 
+_REVIEW_ALBUM_NOTICES: dict[tuple[int, str], tuple[int, asyncio.Task]] = {}
+
+
+async def _review_album_receipt(message: Message, key: tuple[int, str], active_count: int):
+    await asyncio.sleep(0.8)
+    uploaded, _ = _REVIEW_ALBUM_NOTICES.pop(key)
+    try:
+        await message.answer(
+            f'✅ Альбом сохранён · <b>{uploaded}</b> медиа\nАктивных отзывов · <b>{active_count}</b>',
+            reply_markup=kb((cb('Готово · к отзывам', 'adm:rpush:done', style='success'),),
+                            (cb('Посмотреть карусель', 'adm:rpush:gallery:0'),),
+                            (cb('◀️ Все медиа', 'adm:media'),)),
+        )
+    except TelegramAPIError:
+        log.info('Could not send album receipt to admin %s', key[0])
+
+
 @router.callback_query(F.data == 'adm:rpush:add')
 async def review_add_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(AdminState.review_add)
@@ -3532,17 +5412,18 @@ async def review_add_start(call: CallbackQuery, state: FSMContext):
     await screen(
         call,
         '<b>📸 Загрузка скриншотов отзывов</b>\n\n'
-        'Пришлите одно или несколько фото (скриншоты), видео или GIF — можно с подписью или без неё.\n'
-        'Когда закончите загрузку, нажмите «✅ Готово».',
+        'Выберите несколько фото в галерее Telegram и отправьте одним альбомом. '
+        'Также можно прислать отдельные фото, видео и GIF с подписью или без неё.\n\n'
+        'Когда закончите, нажмите «Готово».',
         reply_markup=kb(
-            (cb('✅ Готово (к списку)', 'adm:rpush:list:0', style='success'),),
-            (cb('◀️ Назад', 'adm:rpush'),),
+            (cb('Готово · к отзывам', 'adm:rpush:done', style='success'),),
+            (cb('◀️ Все медиа', 'adm:media'),),
         ),
     )
 
 
 @router.message(AdminState.review_add, ~F.text.startswith('/'))
-async def review_add_receive(message: Message, db: Database):
+async def review_add_receive(message: Message, db: Database, state: FSMContext | None = None):
     media = _extract_media_upload(message)
     if not media or not media[0]:
         return await message.answer('Пришлите фото, видео или GIF (либо нажмите «✅ Готово» или /admin).')
@@ -3562,13 +5443,48 @@ async def review_add_receive(message: Message, db: Database):
         return cur.lastrowid, total
     review_id, total_active = await db.atomic(txn)
     await db.audit(message.from_user.id, 'review_add', str(review_id))
-    len_note = ('\n⚠️ Подпись длиннее 950 символов — отправится отдельным сообщением под скриншотом.'
+    if album_id := getattr(message, 'media_group_id', None):
+        if state is not None:
+            await state.update_data(review_album=album_id, review_album_at=monotonic())
+        key = (message.from_user.id, album_id)
+        pending = _REVIEW_ALBUM_NOTICES.get(key)
+        uploaded = 1
+        if pending:
+            uploaded += pending[0]
+            pending[1].cancel()
+        task = asyncio.create_task(_review_album_receipt(message, key, total_active))
+        _REVIEW_ALBUM_NOTICES[key] = (uploaded, task)
+        return
+    len_note = ('\nВ обычном режиме длинная подпись появится отдельным сообщением под скриншотом.'
                 if _utf16_len(caption) > 950 else '')
     await message.answer(
         f'✅ Скриншот <b>#{review_id}</b> добавлен (активных в базе: <b>{total_active}</b>).{len_note}\n'
         'Отправьте следующий скриншот или нажмите «✅ Готово».',
-        reply_markup=kb((cb('✅ Готово (к списку)', 'adm:rpush:list:0', style='success'),)),
+        reply_markup=kb((cb('✅ Готово (к списку)', 'adm:rpush:done', style='success'),)),
     )
+
+
+@router.message(AdminState.review_uploaded, F.media_group_id)
+async def review_late_upload(message: Message, state: FSMContext, db: Database):
+    data = await state.get_data()
+    if data.get('review_album') == message.media_group_id and monotonic() - data.get('review_album_at', 0) < 20:
+        await review_add_receive(message, db, state)
+
+
+@router.callback_query(F.data == 'adm:rpush:done')
+async def review_upload_done(call: CallbackQuery, state: FSMContext, db: Database):
+    current = await state.get_state()
+    if current not in (None, AdminState.review_add.state, AdminState.review_uploaded.state):
+        return await call.answer('Форма загрузки отзывов закрыта.', show_alert=True)
+    if any(user_id == call.from_user.id for user_id, _ in _REVIEW_ALBUM_NOTICES):
+        return await call.answer('Альбом ещё загружается. Дождитесь подтверждения.', show_alert=True)
+    if current == AdminState.review_add.state:
+        if (await state.get_data()).get('review_album'):
+            await state.set_state(AdminState.review_uploaded)
+        else:
+            await state.clear()
+    await call.answer()
+    await _render_review_list(call, db)
 
 
 async def _render_review_list(target: Message | CallbackQuery, db: Database, page: int = 0):
@@ -3577,21 +5493,26 @@ async def _render_review_list(target: Message | CallbackQuery, db: Database, pag
         (PAGE_SIZE + 1, page * PAGE_SIZE),
         many=True,
     )
+    visible = await reviews_visible(db)
+    has_active = await db.read('SELECT 1 FROM reviews WHERE active=1 LIMIT 1')
     rows = [
         (cb(
-            f"{'🟢' if r['active'] else '⚪'} #{r['id']} · {'свой текст' if r['caption'].strip() else 'общий текст'}",
+            f"{'🟢' if r['active'] else '⚪'} #{r['id']} · {'с подписью' if r['caption'].strip() else 'без подписи'}",
             f"adm:rpush:card:{r['id']}",
         ),)
         for r in items[:PAGE_SIZE]
     ]
     rows.extend((
         pager('adm:rpush:list', page, len(items) > PAGE_SIZE),
-        (cb('➕ Загрузить скрины', 'adm:rpush:add', style='success'), cb('◀️ Настройки пушей', 'adm:rpush')),
-        (cb('🏠 Главное меню', 'adm:home'),),
+        (cb('➕ Загрузить ещё', 'adm:rpush:add', style='success'),),
+        (cb('👁 Предпросмотр карусели', 'adm:rpush:gallery:0'),) if has_active else (),
+        (cb('Скрыть отзывы' if visible else 'Показать покупателям', f'adm:rpush:publish:{int(not visible)}'),),
+        (cb('◀️ Все медиа', 'adm:media'), cb('Пуши отзывов', 'adm:rpush')),
     ))
     await screen(
         target,
-        f'<b>🖼 Скриншоты отзывов · стр. {page + 1}</b>\n'
+        f'<b>🖼 Отзывы · стр. {page + 1}</b>\n'
+        f'Карусель для покупателей · <b>{"видна" if visible else "скрыта"}</b>\n'
         + ('Выберите скриншот для предпросмотра или настройки:' if items else '\nПока не загружено ни одного скриншота.'),
         reply_markup=kb(*rows),
     )
@@ -3601,6 +5522,26 @@ async def _render_review_list(target: Message | CallbackQuery, db: Database, pag
 async def review_list(call: CallbackQuery, db: Database):
     await call.answer()
     await _render_review_list(call, db, int(call.data.rsplit(':', 1)[1]))
+
+
+@router.callback_query(F.data.regexp(r'^adm:rpush:(gallery|viewer):[0-9]{1,6}$'))
+async def review_gallery_preview(call: CallbackQuery, db: Database):
+    _, _, mode, index = call.data.split(':')
+    if await send_review_gallery(call, db, int(index), gallery=mode == 'gallery', admin_preview=True):
+        await call.answer()
+    else:
+        await call.answer('Сначала загрузите активный отзыв.', show_alert=True)
+
+
+@router.callback_query(F.data.regexp(r'^adm:rpush:publish:[01]$'))
+async def review_gallery_visibility(call: CallbackQuery, db: Database):
+    value = call.data.rsplit(':', 1)[1]
+    url = (await db.setting('reviews_url') or {}).get('value', '').strip()
+    if value == '1' and not is_https_url(url) and not await db.read('SELECT 1 FROM reviews WHERE active=1 LIMIT 1'):
+        return await call.answer('Сначала загрузите отзыв или укажите ссылку на канал.', show_alert=True)
+    await _set_visibility_setting(db, call.from_user.id, 'reviews_visible', value)
+    await call.answer('Отзывы открыты' if value == '1' else 'Отзывы скрыты')
+    await _render_review_list(call, db)
 
 
 async def _render_review_card(target: Message | CallbackQuery, db: Database, review_id: int, *, send_preview: bool = True):
@@ -3828,19 +5769,16 @@ async def review_blast_choose_segment(call: CallbackQuery, db: Database):
 
 
 @router.callback_query(F.data.regexp(r'^adm:rpush:blastgo:[0-9]{1,12}:(cold|buyers|entry|whales|all)$'))
+@one_broadcast_at_a_time
 async def review_blast_go(call: CallbackQuery, db: Database, shop: Shop, bot: Bot):
     if not await reviews_visible(db):
         return await call.answer('Включите показ отзывов в настройках перед рассылкой.', show_alert=True)
-    existing = _ACTIVE_BROADCASTS.get(call.from_user.id)
-    if existing and not existing[0].done():
-        return await call.answer('Дождитесь окончания текущей рассылки или остановите её.', show_alert=True)
     _, _, _, rid_s, seg = call.data.split(':')
     rid = int(rid_s)
     where = _review_blast_where(seg, rid)
     users = await db.read(f'SELECT u.* FROM users u WHERE {where} ORDER BY u.user_id', many=True)
     if not users:
         return await call.answer('В выбранном сегменте нет получателей для этого отзыва.', show_alert=True)
-    await call.answer('Рассылка отзывов запущена в фоне.')
     progress = await call.message.answer(
         f'⏳ Рассылка отзывов выполняется (получателей: <b>{len(users)}</b>)…',
         reply_markup=kb((cb('🛑 Остановить', 'adm:bcast:stop', style='danger'),)),
@@ -3848,3 +5786,4 @@ async def review_blast_go(call: CallbackQuery, db: Database, shop: Shop, bot: Bo
     stop_event = asyncio.Event()
     task = asyncio.create_task(_run_review_blast(bot, db, shop, call.from_user.id, rid, seg, users, progress, stop_event))
     _ACTIVE_BROADCASTS[call.from_user.id] = (task, stop_event)
+    await call.answer('Рассылка отзывов запущена в фоне.')

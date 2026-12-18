@@ -12,7 +12,7 @@ from .db import DEFAULT_PROJECT_NAME
 def get_terms_of_service(project_name: str = DEFAULT_PROJECT_NAME, *, help_label: str | None = '💬 Помощь / Отзывы') -> str:
     name = html.escape(project_name or DEFAULT_PROJECT_NAME)
     contacts_clause = (
-        f'По вопросам, связанным с использованием Сервиса, вы можете связаться с нами через кнопку «{html.escape(help_label)}» в нижнем меню бота.'
+        f'По вопросам, связанным с использованием Сервиса, вы можете связаться с нами через кнопку «{html.escape(help_label)}» в «Главном меню» бота.'
         if help_label else
         'По вопросам, связанным с использованием Сервиса, вы можете связаться с нами через команду /paysupport в боте.'
     )

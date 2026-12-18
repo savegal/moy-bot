@@ -103,7 +103,7 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
                     await menu_task
 
     async def test_rejected_stars_answer_releases_the_promo_reservation(self):
-        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls=? WHERE id=1",
+        await self.db.execute("UPDATE tariffs SET channel_ids='', duration_days=0, delivery_urls=? WHERE id=1",
                               ('["https://t.me/+test"]',))
         await self.db.register(202)
         await self.db.execute("INSERT INTO promos(code,discount,max_uses) VALUES('ONE',100,1)")
@@ -123,7 +123,7 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
         self.assertTrue(await self.shop.authorize_stars(second['id'], 202, second['amount_stars'], 'second'))
 
     async def test_ambiguous_stars_answer_keeps_reservation_and_is_not_repeated(self):
-        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls=? WHERE id=1",
+        await self.db.execute("UPDATE tariffs SET channel_ids='', duration_days=0, delivery_urls=? WHERE id=1",
                               ('["https://t.me/+test"]',))
         order = await self.shop.create_order(101, 1, 'stars')
         query = SimpleNamespace(currency='XTR', invoice_payload=order['id'], from_user=SimpleNamespace(id=101),
@@ -149,6 +149,45 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
         updated = await self.shop.create_upgrade_order(101, 5, 'stars')
         self.assertGreater(updated['amount_stars'], upgrade['amount_stars'])
         self.assertTrue(await self.shop.authorize_stars(updated['id'], 101, updated['amount_stars'], 'updated'))
+
+    async def test_fixed_upgrade_price_replaces_old_quotes_and_can_be_disabled(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111',rub=900,stars=450 WHERE id=5")
+        await self.db.register(102)
+        self.assertEqual(await self.shop.upgrade_offers(102), [])
+        first = await self.shop.create_order(101, 1, 'stars')
+        await self.shop.settle_stars(first['id'], 101, first['amount_stars'], 'regular-purchase')
+
+        old_stars = await self.shop.create_upgrade_order(101, 5, 'stars')
+        old_crypto = await self.shop.create_upgrade_order(101, 5, 'cryptopay')
+        await self.db.set_setting('upgrade_fixed_rub', '900')
+        self.assertEqual(await self.shop.upgrade_offers(101), [])
+        await self.db.set_setting('upgrade_fixed_rub', '275')
+        self.assertFalse(await self.shop.authorize_stars(old_stars['id'], 101, old_stars['amount_stars'], 'old'))
+        self.assertFalse(await self.shop.begin_external_invoice(old_crypto['id'], 'cryptopay'))
+        offer, = await self.shop.upgrade_offers(101)
+        self.assertEqual((offer['rub'], offer['stars'], offer['saved_rub']), (275, 138, 625))
+        self.assertTrue(offer['fixed_price'])
+
+        order = await self.shop.create_upgrade_order(101, 5, 'stars')
+        self.assertEqual((order['amount_rub'], order['amount_stars']), (275, 138))
+        await self.db.set_setting('upgrade_enabled', '0')
+        self.assertEqual(await self.shop.upgrade_offers(101), [])
+        self.assertFalse(await self.shop.authorize_stars(order['id'], 101, 138, 'disabled'))
+        with self.assertRaises(ShopError):
+            await self.shop.create_upgrade_order(101, 5, 'stars')
+        normal = await self.shop.create_order(101, 5, 'stars')
+        self.assertEqual((normal['amount_rub'], normal['amount_stars']), (900, 450))
+
+    async def test_turning_upgrade_off_does_not_lose_a_confirmed_payment(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111' WHERE id=5")
+        first = await self.shop.create_order(101, 1, 'stars')
+        await self.shop.settle_stars(first['id'], 101, first['amount_stars'], 'regular-purchase')
+
+        upgrade = await self.shop.create_upgrade_order(101, 5, 'stars')
+        self.assertTrue(await self.shop.authorize_stars(upgrade['id'], 101, upgrade['amount_stars'], 'accepted'))
+        await self.db.set_setting('upgrade_enabled', '0')
+        self.assertTrue(await self.shop.settle_stars(upgrade['id'], 101, upgrade['amount_stars'], 'confirmed'))
+        self.assertEqual((await self.shop.order(upgrade['id']))['status'], 'paid')
 
     async def test_crypto_webhook_recovers_missing_invoice_id_and_checks_raw_signature(self):
         order = await self.shop.create_order(101, 1, 'cryptopay')
@@ -222,6 +261,7 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
                               return_value={'paid_at': in_seconds(-10)}):
                 await reconcile_external(config, self.db, payments)
             self.assertEqual((await self.shop.order(order['id']))['status'], 'paid')
+            await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), order['id']))
             old_order = await self.external_order('cryptopay')
             await payments.configure_crypto(enabled=False)
             self.assertFalse(payments.crypto_enabled)
@@ -239,6 +279,7 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual((await self.shop.order(old_order['id']))['status'], 'paid')
 
+            await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), old_order['id']))
             pending = await self.external_order('cryptopay')
             await reconcile_external(config, self.db, payments)
             self.assertEqual((await self.shop.order(pending['id']))['status'], 'paid')
@@ -259,7 +300,8 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
 
     async def test_one_external_invoice_cannot_settle_two_orders(self):
         first = await self.external_order(paid=True)
-        second = await self.shop.create_order(101, 1, '2328')
+        await self.db.register(202)
+        second = await self.shop.create_order(202, 1, '2328')
         with self.assertRaises(ShopError):
             await self.shop.set_external(second['id'], '2328', first['external_id'], first['payment_url'])
         await self.db.execute('UPDATE orders SET external_id=? WHERE id=?', (first['external_id'], second['id']))
@@ -494,7 +536,7 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.shop.order(pending['id']))['status'], 'refunded')
 
     async def test_2328_retry_after_timeout_uses_the_same_merchant_order_id(self):
-        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls=? WHERE id=1",
+        await self.db.execute("UPDATE tariffs SET channel_ids='', duration_days=0, delivery_urls=? WHERE id=1",
                               ('["https://t.me/+test"]',))
         await self.db.set_setting('support_url', 'https://t.me/support')
 
@@ -517,7 +559,7 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.read("SELECT COUNT(*) AS n FROM orders WHERE provider='2328'"))['n'], 1)
 
     async def test_nearly_expired_2328_invoice_recovered_after_timeout_is_reused(self):
-        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls=? WHERE id=1",
+        await self.db.execute("UPDATE tariffs SET channel_ids='', duration_days=0, delivery_urls=? WHERE id=1",
                               ('["https://t.me/+test"]',))
         await self.db.set_setting('support_url', 'https://t.me/support')
         order = await self.shop.create_order(101, 1, '2328')

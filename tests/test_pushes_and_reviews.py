@@ -19,9 +19,10 @@ from aurora_bot import handlers_admin as admin
 from aurora_bot import handlers_user as public
 from aurora_bot.config import Config
 from aurora_bot.db import DEFAULT_SETTINGS, Database, in_seconds
+from aurora_bot.experiments import change_experiment
 from aurora_bot.pushes import (
-    create_personal_promo, dispatch_promo_pushes, dispatch_review_pushes,
-    push_settings, safe_send_media, send_promo_push_to_user,
+    create_personal_promo, dispatch_promo_expiry_reminders, dispatch_promo_pushes, dispatch_review_pushes,
+    dispatch_winback_pushes, prepare_promo_push, push_settings, safe_send_media, send_promo_push_to_user,
 )
 from aurora_bot.service import Shop, ShopError
 from aurora_bot.ui import validate_section_html
@@ -72,6 +73,90 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         validate_section_html(DEFAULT_SETTINGS['promo_push_text'])
         validate_section_html(DEFAULT_SETTINGS['review_push_text'])
 
+    async def test_reused_personal_promo_keeps_its_actual_deadline(self):
+        from datetime import datetime, timedelta, timezone
+
+        await self.db.set_setting('promo_push_mode', 'personal')
+        await self.db.set_setting('promo_push_ttl_hours', '3')
+        promo = await create_personal_promo(self.db, 101, 'TEST', 50, 3)
+        deadline = in_seconds(25 * 60)
+        await self.db.execute('UPDATE promos SET expires_at=? WHERE code=?', (deadline, promo['code']))
+        await self.db.execute('UPDATE users SET promo_push_code=? WHERE user_id=101', (promo['code'],))
+        user = await self.shop.profile(101)
+        text, _, code, _ = await prepare_promo_push(self.db, user)
+        self.assertEqual(code, promo['code'])
+        expected = datetime.fromisoformat(deadline).astimezone(timezone(timedelta(hours=3)))
+        self.assertIn(f'{expected:%d.%m.%Y %H:%M} МСК', text)
+        self.assertNotIn('действует 3 ч.', text)
+
+    async def test_winback_timeout_keeps_the_code_and_does_not_send_again(self):
+        await self.db.set_setting('promo_push_enabled', '1')
+        await self.db.set_setting('promo_push_mode', 'personal')
+        await self.db.execute('UPDATE users SET promo_push_sent=1, promo_push_sent_at=? WHERE user_id=101',
+                              (in_seconds(-29 * 3600),))
+        bot = NS(send_message=AsyncMock(side_effect=TimeoutError()))
+        self.assertEqual(await dispatch_winback_pushes(bot, self.db, self.shop), 0)
+        user = await self.shop.profile(101)
+        promo = await self.db.read('SELECT enabled,owner_user_id FROM promos WHERE code=?', (user['promo_push_code'],))
+        self.assertEqual(promo, {'enabled': 1, 'owner_user_id': 101})
+        self.assertEqual(await dispatch_winback_pushes(bot, self.db, self.shop), 0)
+        bot.send_message.assert_awaited_once()
+        touch = await self.db.read("SELECT sent_at FROM campaign_touches WHERE user_id=101 AND campaign='winback'")
+        self.assertIsNone(touch['sent_at'])
+
+    async def test_winback_respects_checkout_and_telegram_retry_after(self):
+        await self.db.set_setting('promo_push_enabled', '1')
+        await self.db.set_setting('promo_push_mode', 'personal')
+        await self.db.execute('UPDATE users SET promo_push_sent=1, promo_push_sent_at=? WHERE user_id=101',
+                              (in_seconds(-29 * 3600),))
+        order = await self.shop.create_order(101, 1, 'stars')
+        await self.db.execute("UPDATE orders SET checkout_id='in-progress',checkout_until=? WHERE id=?",
+                              (in_seconds(120), order['id']))
+        flood = TelegramRetryAfter(method=SendMessage(chat_id=101, text='test'), message='retry', retry_after=120)
+        bot = NS(send_message=AsyncMock(side_effect=[flood, None]))
+
+        self.assertEqual(await dispatch_winback_pushes(bot, self.db, self.shop), 0)
+        bot.send_message.assert_not_awaited()
+        await self.db.execute('UPDATE orders SET checkout_until=? WHERE id=?', (in_seconds(-1), order['id']))
+        self.assertEqual(await dispatch_winback_pushes(bot, self.db, self.shop), 0)
+        user = await self.shop.profile(101)
+        self.assertEqual(user['winback_push_sent'], 0)
+        self.assertGreater(user['promo_push_retry_at'], in_seconds(110))
+        self.assertIsNone(await self.db.read("SELECT code FROM promos WHERE owner_user_id=101 AND is_personal=1"))
+
+        reopened = Database(self.db.path)
+        self.assertEqual(await dispatch_winback_pushes(bot, reopened, Shop(reopened)), 0)
+        bot.send_message.assert_awaited_once()
+        with patch('aurora_bot.pushes.now', return_value=in_seconds(121)):
+            self.assertEqual(await dispatch_winback_pushes(bot, reopened, Shop(reopened)), 1)
+        self.assertEqual(bot.send_message.await_count, 2)
+        self.assertEqual((await self.shop.profile(101))['winback_push_sent'], 1)
+
+    async def test_automatic_promo_experiment_keeps_holdouts_and_excludes_partner_traffic(self):
+        for user_id in range(601, 611):
+            await self.db.register(user_id, via_start=True)
+        await self.db.execute('UPDATE users SET first_start_at=?', (in_seconds(-40 * 60),))
+        await self.db.execute("UPDATE users SET source_kind='partner' WHERE user_id=610")
+        await self.db.set_setting('promo_push_enabled', '1')
+        await self.db.set_setting('promo_push_mode', 'shared')
+        await self.db.set_setting('promo_push_code', 'LUXURYNEW')
+        await self.db.set_setting('promo_push_delay_min', '30')
+        await self.db.execute("UPDATE promos SET enabled=1 WHERE code='LUXURYNEW'")
+        self.assertTrue(await change_experiment(self.db, 99, 'promo'))
+        bot = NS(send_message=AsyncMock())
+        await dispatch_promo_pushes(bot, self.db, self.shop)
+        members = await self.db.read('SELECT * FROM sales_experiment_members', many=True)
+        sent = {call.args[0] for call in bot.send_message.await_args_list}
+        holdout = {row['user_id'] for row in members if row['variant'] == 'holdout'}
+        exposed = {row['user_id'] for row in members if row['exposed_at']}
+        self.assertTrue(holdout)
+        self.assertTrue(exposed)
+        self.assertEqual(sent, exposed | {610})
+        self.assertFalse(holdout & sent)
+        self.assertNotIn(610, {row['user_id'] for row in members})
+        self.assertTrue(await change_experiment(self.db, 99, 'promo', stop_id=members[0]['experiment_id']))
+        self.assertEqual(await dispatch_promo_pushes(bot, self.db, self.shop), 0)
+
     async def test_promo_push_shared_mode_timing_eligibility_and_one_click_claim(self):
         bot = NS(send_message=AsyncMock())
         # Disabled by default
@@ -114,7 +199,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as send_section:
             await public.claim_promo_one_click(claim_call, self.shop, self.db)
         buttons = [button for row in send_section.await_args.args[2].inline_keyboard for button in row]
-        self.assertTrue(any('₽' in button.text for button in buttons))
+        self.assertFalse(any('₽' in button.text for button in buttons if button.callback_data.startswith('tariff:')))
         self.assertIn('LUXURYNEW', send_section.await_args.args[1]['value'])
         self.assertEqual((await self.shop.profile(101))['active_promo'], 'LUXURYNEW')
 
@@ -133,8 +218,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         message = NS(text='/start', from_user=NS(id=101, username='alice', full_name='Alice'),
                      answer=AsyncMock(), answer_photo=AsyncMock(),
                      answer_video=AsyncMock(), answer_animation=AsyncMock())
-        with patch.object(public, 'send_welcome_message', new_callable=AsyncMock):
-            await public.welcome(message, self.db, self.shop, Config('123:mock', frozenset()), self.state)
+        await public.welcome(message, self.db, self.shop, Config('123:mock', frozenset()), self.state)
         self.assertEqual((await self.shop.profile(101))['first_start_at'], first_start)
         self.assertEqual(await dispatch_promo_pushes(bot, self.db, self.shop), 1)
         self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [101])
@@ -173,20 +257,66 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ShopError):
             await self.shop.activate_promo(101, code)
 
-    async def test_personal_promo_cannot_back_two_payable_invoices(self):
+    async def test_personal_promo_allows_tariff_and_provider_switch_until_paid(self):
         promo = await create_personal_promo(self.db, 101, 'VIP', 150, 1)
         await self.shop.activate_promo(101, promo['code'])
         external = await self.shop.create_order(101, 1, 'cryptopay')
         self.assertEqual(external['promo_code'], promo['code'])
-        with self.assertRaises(ShopError):
-            await self.shop.create_order(101, 2, '2328')
+        await self.db.execute("UPDATE orders SET external_id='cp-1', payment_url='https://t.me/cp1' WHERE id=?",
+                              (external['id'],))
+
+        switched = await self.shop.create_order(101, 2, '2328')
+        self.assertEqual(switched['promo_code'], promo['code'])
+        self.assertTrue(await self.shop.begin_external_invoice(switched['id'], '2328'))
 
         stars = await self.shop.create_order(101, 2, 'stars')
-        self.assertFalse(await self.shop.authorize_stars(stars['id'], 101, stars['amount_stars'], 'blocked'))
-        await self.db.execute('UPDATE orders SET expires_at=? WHERE id=?', (in_seconds(-60), external['id']))
+        await self.db.execute("UPDATE orders SET expires_at=? WHERE id=?", (in_seconds(-60), switched['id']))
         self.assertTrue(await self.shop.authorize_stars(stars['id'], 101, stars['amount_stars'], 'allowed'))
-        with self.assertRaises(ShopError):
-            await self.shop.create_order(101, 2, '2328')
+        self.assertTrue(await self.shop.settle_stars(stars['id'], 101, stars['amount_stars'], 'chg-pers-1'))
+
+        # Once redeemed in promo_redemptions, unpaid drafts can no longer claim the personal promo.
+        self.assertFalse(await self.shop.begin_external_invoice(external['id'], 'cryptopay'))
+        extra = await self.shop.create_order(101, 5, '2328')
+        self.assertEqual(extra['promo_code'], '')
+
+    async def test_winback_uses_last_viewed_tariff_and_arms_expiry_reminder(self):
+        await self.db.set_setting('promo_push_enabled', '1')
+        await self.db.set_setting('promo_push_mode', 'personal')
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111', active=1 WHERE id IN (1, 2, 3, 5)")
+        await self.db.execute('UPDATE tariffs SET rub=149, stars=79 WHERE id=3')
+        await self.db.execute('UPDATE tariffs SET rub=590, stars=299 WHERE id=2')
+        await self.db.execute(
+            'UPDATE users SET promo_push_sent=1, promo_push_sent_at=?, promo_expiry_reminder_sent=1, '
+            'last_viewed_tariff_id=2 WHERE user_id=101',
+            (in_seconds(-29 * 3600),),
+        )
+        await self.db.execute(
+            'UPDATE users SET promo_push_sent=1, promo_push_sent_at=?, promo_expiry_reminder_sent=1, '
+            'last_viewed_tariff_id=NULL WHERE user_id=202',
+            (in_seconds(-29 * 3600),),
+        )
+        bot = NS(send_message=AsyncMock())
+        self.assertEqual(await dispatch_winback_pushes(bot, self.db, self.shop), 2)
+
+        by_uid = {call.args[0]: call for call in bot.send_message.await_args_list}
+        cbs_101 = [b.callback_data for row in by_uid[101].kwargs['reply_markup'].inline_keyboard for b in row]
+        cbs_202 = [b.callback_data for row in by_uid[202].kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertTrue(any(':claim_pay:2:' in c for c in cbs_101))
+        self.assertTrue(any(':claim_pay:5:' in c for c in cbs_101))
+        self.assertFalse(any(':claim_pay:3:' in c for c in cbs_101))
+        self.assertTrue(any(':claim_pay:3:' in c for c in cbs_202))
+        self.assertTrue(any(':claim_pay:5:' in c for c in cbs_202))
+
+        u101 = await self.shop.profile(101)
+        self.assertEqual(u101['promo_expiry_reminder_sent'], 0)
+        await self.db.execute('UPDATE promos SET expires_at=? WHERE code=?',
+                              (in_seconds(30 * 60), u101['promo_push_code']))
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id IN (101, 202) AND campaign='winback'",
+                              (in_seconds(-11 * 3600),))
+        bot.send_message.reset_mock()
+        self.assertEqual(await dispatch_promo_expiry_reminders(bot, self.db, self.shop), 1)
+        self.assertEqual(bot.send_message.await_args.args[0], 101)
+        self.assertIn('30%', bot.send_message.await_args.args[1])
 
     async def test_review_screenshots_admin_upload_auto_retention_and_dedup(self):
         # Admin uploads 2 screenshots (one with custom caption, one using default template)
@@ -234,7 +364,9 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 0)
 
         # Age last_review_push_at by 13h -> second screenshot arrives, never repeating #1
-        await self.db.execute('UPDATE users SET last_review_push_at=? WHERE user_id=101', (in_seconds(-13 * 3600),))
+        review_at = in_seconds(-13 * 3600)
+        await self.db.execute('UPDATE users SET last_review_push_at=? WHERE user_id=101', (review_at,))
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=101 AND campaign='review'", (review_at,))
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 1)
         self.assertEqual(bot.send_photo.await_args.args[:2], (101, 'rev-pic-2'))
 
@@ -292,6 +424,8 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         sent_uids = [c.args[0] for c in blast_bot.send_message.await_args_list]
         self.assertEqual(sent_uids, [101, 303])
 
+        # The next campaign is eligible after the promo cooldown has elapsed.
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE campaign='promo'", (in_seconds(-121 * 60),))
         # Manual review blast skips Bob's already-seen reviews if targeted
         r_go_call = NS(
             data='adm:rpush:blastgo:1:cold',
@@ -342,7 +476,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
 
             migrated = Database(db_path)
             await migrated.init()
-            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 35)
             user_cols = {r['name'] for r in await migrated.read('PRAGMA table_info(users)', many=True)}
             promo_cols = {r['name'] for r in await migrated.read('PRAGMA table_info(promos)', many=True)}
             self.assertTrue({'promo_push_sent', 'promo_push_code', 'promo_push_sent_at', 'last_review_push_at'} <= user_cols)
@@ -361,7 +495,8 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         await self.db.set_setting('promo_push_mode', 'shared')
         with patch.object(admin, 'screen', new_callable=AsyncMock) as scr:
             await admin.promo_push_home(self.admin_call('adm:ppush'), self.db)
-        self.assertIn('Авто-пуш промокодом', scr.await_args.args[1])
+        self.assertIn('Пуш с промокодом', scr.await_args.args[1])
+        self.assertIn('adm:pushguide:promo', str(scr.await_args.kwargs['reply_markup']))
 
         with patch.object(admin, 'screen', new_callable=AsyncMock):
             await admin.promo_push_mode_switch(self.admin_call('adm:ppush:mode'), self.db)
@@ -388,6 +523,25 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         test_call = self.admin_call('adm:ppush:test')
         await admin.promo_push_test(test_call, self.db)
         self.assertIn('HOT_DEMO99', test_call.bot.send_message.await_args.args[1])
+
+        for field, value, key in (
+            ('premium_discount', '15%', 'promo_push_premium_discount'),
+            ('premium_delay', '18', 'promo_push_premium_delay_hours'),
+            ('premium_text', 'Premium: {discount} ₽ по коду {code}', 'promo_push_premium_text'),
+        ):
+            await self.state.set_state(admin.AdminState.promo_push_field)
+            await self.state.update_data(ppush_field=field)
+            await admin.promo_push_edit_save(self.admin_msg(value), self.state, self.db)
+            self.assertEqual((await self.db.setting(key))['value'], value)
+        premium_call = self.admin_call('adm:ppush:test:premium')
+        await admin.promo_push_test(premium_call, self.db)
+        self.assertIn('Premium: 15% по коду HOT_DEMO99', premium_call.bot.send_message.await_args.args[1])
+        with patch.object(admin, 'screen', new_callable=AsyncMock):
+            await admin.promo_push_stage_toggle(self.admin_call('adm:ppush:stage:cold'), self.db)
+            await admin.promo_push_stage_toggle(self.admin_call('adm:ppush:stage:winback'), self.db)
+        self.assertEqual((await self.db.setting('cold_nudge_enabled'))['value'], '0')
+        self.assertEqual((await self.db.setting('winback_push_enabled'))['value'], '0')
+        self.assertEqual((await self.db.setting('promo_push_enabled'))['value'], '1')
 
         # 2) Review push admin flow: upload -> edit caption -> cycle audience/order -> toggle -> delete
         await self.state.set_state(admin.AdminState.review_add)
@@ -417,8 +571,14 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         await self.db.set_setting('review_push_audience', 'cold')
         await self.db.set_setting('review_push_delay_min', '30')
         bot = NS(send_photo=AsyncMock(), send_message=AsyncMock())
+        promo_at = in_seconds(-5 * 60)
+        await self.db.execute(
+            "INSERT INTO campaign_touches(user_id,campaign,prepared_at,sent_at) VALUES(101,'promo',?,?)",
+            (promo_at, promo_at),
+        )
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 0)
-        await self.db.execute('UPDATE users SET promo_push_sent_at=? WHERE user_id=101', (in_seconds(-20 * 60),))
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=101 AND campaign='promo'",
+                              (in_seconds(-121 * 60),))
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 1)
 
         with patch.object(admin, 'screen', new_callable=AsyncMock):
@@ -507,8 +667,8 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await dispatch_promo_pushes(bot, self.db, self.shop), 1)
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 0)
-        await self.db.execute('UPDATE users SET promo_push_sent_at=? WHERE user_id=101',
-                              (in_seconds(-16 * 60),))
+        await self.db.execute("UPDATE campaign_touches SET sent_at=? WHERE user_id=101 AND campaign='promo'",
+                              (in_seconds(-121 * 60),))
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 1)
         self.assertEqual(await dispatch_review_pushes(bot, self.db, self.shop), 0)
 
@@ -620,11 +780,11 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(admin, 'screen', new_callable=AsyncMock) as mock_screen:
             await admin._render_promo_push_screen(self.admin_call('adm:ppush'), self.db)
-            self.assertIn('Отправлено пушей: <b>1</b> · Купили с кодом: <b>0</b>', mock_screen.await_args.args[1])
+            self.assertIn('adm:campaigns:30', str(mock_screen.await_args.kwargs['reply_markup']))
 
             await self.db.execute("UPDATE orders SET paid_at=?,promo_code='LUXURYNEW' WHERE id=?", (in_seconds(-10), pre_ord['id']))
-            await admin._render_promo_push_screen(self.admin_call('adm:ppush'), self.db)
-            self.assertIn('Отправлено пушей: <b>1</b> · Купили с кодом: <b>1</b>', mock_screen.await_args.args[1])
+            await admin.campaign_report(self.admin_call('adm:campaigns:all'), self.db)
+            self.assertIn('нет зафиксированных отправок', mock_screen.await_args.args[1])
 
     async def test_percentage_promos_and_pushes_and_v24_to_v25_migration(self):
         from aurora_bot import handlers_user as uhandlers
@@ -665,7 +825,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         order = await self.shop.create_order(101, 1, 'stars')
         self.assertEqual((order['amount_rub'], order['amount_stars'], order['promo_code']), (expected_rub, expected_stars, 'VIP20'))
 
-        # User /promo activation message & catalog show discounted 25% price cleanly
+        # The catalog shows the active 25% offer while keeping tariff buttons price-free.
         user303_msg = NS(
             text='VIP20',
             from_user=NS(id=303, username='charlie', full_name='Charlie'),
@@ -673,7 +833,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.state.set_state(uhandlers.UserInput.promo)
         await uhandlers.promo_finish(user303_msg, self.state, self.shop, self.db)
-        self.assertIn('<b>25%</b>', user303_msg.answer.await_args.args[0])
+        self.assertIn('<b>Скидка 25% применена</b>', user303_msg.answer.await_args.args[0])
 
         await self.db.execute(
             "INSERT INTO tariffs(title, rub, stars, duration_days, active) VALUES('Мини-пак', 490, 250, 0, 1)"
@@ -686,7 +846,8 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
             )
             await uhandlers.show_catalog(cat_msg, self.shop, self.db, page=0)
         cat_btns = [btn.text for row in usend.await_args.args[2].inline_keyboard for btn in row]
-        self.assertTrue(any('₽' in b for b in cat_btns), cat_btns)
+        self.assertIn('Мини-пак', cat_btns)
+        self.assertFalse(any('₽' in b or '250 ⭐' in b for b in cat_btns), cat_btns)
         self.assertIn('VIP20', usend.await_args.args[1]['value'])
         self.assertIn('25%', usend.await_args.args[1]['value'])
 
@@ -708,7 +869,8 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code_s, 'VIP20')
         self.assertIn('25%', text_s)
         self.assertNotIn('25% ₽', text_s)
-        self.assertIn('25% · VIP20', markup_s.inline_keyboard[0][0].text)
+        self.assertIn('25%', markup_s.inline_keyboard[0][0].text)
+        self.assertEqual(markup_s.inline_keyboard[0][0].callback_data, 'claim_promo:VIP20')
         with patch('aurora_bot.pushes.push_settings', new_callable=AsyncMock) as settings:
             settings.return_value = {
                 'promo_push_code': 'VIP20',
@@ -758,7 +920,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
             con.close()
             migrated = Database(v24_path)
             await migrated.init()
-            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 35)
             rub50 = await migrated.read("SELECT discount, discount_percent FROM promos WHERE code='RUB50'")
             self.assertEqual((rub50['discount'], rub50['discount_percent']), (50, 0))
 
@@ -779,8 +941,8 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         await self.state.update_data(broadcast_segment='buyers')
 
         bcast_bot = NS(
-            copy_message=AsyncMock(side_effect=lambda chat_id, from_id, mid: NS(message_id=mid + 1000)),
-            copy_messages=AsyncMock(side_effect=lambda chat_id, from_id, mids: [NS(message_id=m + 1000) for m in mids]),
+            copy_message=AsyncMock(side_effect=lambda chat_id, from_id, mid, **kw: NS(message_id=mid + 1000)),
+            copy_messages=AsyncMock(side_effect=lambda chat_id, from_id, mids, **kw: [NS(message_id=m + 1000) for m in mids]),
             send_message=AsyncMock(),
         )
         m1 = NS(chat=NS(id=99), from_user=NS(id=99), message_id=501, text=None, media_group_id='alb-99',
@@ -793,11 +955,12 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         try:
             await admin.broadcast_preview(m1, self.state, self.db, bcast_bot)
             await admin.broadcast_preview(m2, self.state, self.db, bcast_bot)
-            await asyncio.sleep(0.25)
+            album_task = admin._BROADCAST_ALBUMS[(99, 'alb-99')]['task']
+            await asyncio.wait_for(album_task, timeout=5)
         finally:
             admin._BROADCAST_ALBUM_IDLE_SEC = original_idle
 
-        bcast_bot.copy_messages.assert_awaited_once_with(99, 99, [501, 502])
+        bcast_bot.copy_messages.assert_awaited_once_with(99, 99, [501, 502], protect_content=False)
         self.assertEqual(await self.state.get_state(), admin.AdminState.broadcast_confirm.state)
         state_data = await self.state.get_data()
         self.assertEqual(state_data['broadcast_msg_ids'], [1501, 1502])
@@ -806,7 +969,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         confirm_call = NS(
             from_user=NS(id=99),
             data='adm:sendbroadcast',
-            message=NS(message_id=777, answer=AsyncMock(return_value=NS(edit_text=AsyncMock()))),
+            message=NS(message_id=777, answer=AsyncMock(return_value=NS(message_id=778, edit_text=AsyncMock()))),
             answer=AsyncMock(),
         )
         bcast_bot.copy_messages.reset_mock()
@@ -814,7 +977,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         task_entry = admin._ACTIVE_BROADCASTS.get(99)
         if task_entry:
             await task_entry[0]
-        bcast_bot.copy_messages.assert_awaited_once_with(202, 99, [1501, 1502])
+        bcast_bot.copy_messages.assert_awaited_once_with(202, 99, [1501, 1502], protect_content=True)
 
         # 3) Review blast segment picker also exposes 'buyers'
         await self.db.execute(
@@ -830,6 +993,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_incomplete_album_is_rejected_in_preview_and_delivery(self):
         await self.state.set_state(admin.AdminState.broadcast)
+        await self.state.update_data(broadcast_segment='all')
         bot = NS(copy_messages=AsyncMock(return_value=[NS(message_id=1001)]))
         first = self.admin_msg()
         first.message_id, first.media_group_id = 1, 'incomplete'
@@ -855,7 +1019,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         order = await self.shop.create_order(202, 1, 'stars')
         await self.shop.settle(order['id'], 'stars', charge_id='album-late-buyer')
         bot = NS(
-            copy_messages=AsyncMock(side_effect=lambda _chat, _source, ids: [
+            copy_messages=AsyncMock(side_effect=lambda _chat, _source, ids, **kw: [
                 NS(message_id=mid + 1000) for mid in ids
             ]),
         )
@@ -877,7 +1041,7 @@ class PromoAndReviewPushTests(unittest.IsolatedAsyncioTestCase):
         await self.state.set_state(admin.AdminState.broadcast)
         started = asyncio.Event()
 
-        async def copy(*args):
+        async def copy(*args, **kwargs):
             started.set()
             await asyncio.Future()
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from errno import EADDRINUSE
 import logging
 
 from aiogram import Bot, Dispatcher
@@ -16,11 +17,22 @@ from aurora_bot.db import Database
 from aurora_bot.service import Shop
 from aurora_bot.payments import Payments
 from aurora_bot.access import AccessManager
-from aurora_bot.workers import dispatch_marketing, maintain_access, reconcile_external, reconcile_stars, run_periodically
+from aurora_bot.workers import (
+    dispatch_marketing, maintain_access, notify_purchase_expiry, reconcile_external, reconcile_stars, run_periodically,
+)
 from aurora_bot.server import start_server
-from aurora_bot.greetings import retry_welcome_approvals
-from aurora_bot.handlers_admin import router as admin_router
-from aurora_bot.handlers_user import router as user_router
+from aurora_bot.greetings import WelcomeDelivery, retry_welcome_approvals
+from aurora_bot.handlers_admin import resume_manual_broadcast, router as admin_router, stop_broadcast_tasks
+from aurora_bot.handlers_partner import router as partner_router
+from aurora_bot.handlers_user import retry_payment_support, router as user_router
+from aurora_bot.ui import embed_post_buttons
+
+
+def build_bot(config: Config) -> Bot:
+    session = AiohttpSession(api=TEST) if config.telegram_test_mode else None
+    bot = Bot(config.token, session=session, default=DefaultBotProperties(parse_mode='HTML', protect_content=True))
+    bot.session.middleware(embed_post_buttons)
+    return bot
 
 
 def build_dispatcher(**workflow_data) -> Dispatcher:
@@ -29,12 +41,13 @@ def build_dispatcher(**workflow_data) -> Dispatcher:
 
     @dp.update.outer_middleware()
     async def isolate_stateful_updates(handler, update: Update, data):
-        # Pre-checkout has a Telegram deadline and does not read or write FSM state.
-        if update.pre_checkout_query is not None:
+        # Neither update uses FSM state. Join traffic should not keep a lock per applicant.
+        if update.pre_checkout_query is not None or update.chat_join_request is not None:
             return await handler(update, data)
         return await dp.fsm(handler, update, data)
 
     dp.include_router(admin_router)
+    dp.include_router(partner_router)
     dp.include_router(user_router)
     return dp
 
@@ -70,22 +83,35 @@ async def main():
     shop=Shop(db)
     payments=Payments(config,shop)
     access=AccessManager(db,shop)
-    session = AiohttpSession(api=TEST) if config.telegram_test_mode else None
-    bot = Bot(config.token, session=session, default=DefaultBotProperties(parse_mode='HTML'))
-    dp = build_dispatcher(db=db, shop=shop, payments=payments, config=config, access=access)
+    bot = build_bot(config)
+    welcome_delivery = WelcomeDelivery()
+    dp = build_dispatcher(db=db, shop=shop, payments=payments, config=config, access=access,
+                          welcome_delivery=welcome_delivery)
     runner = None
     workers = []
     try:
-        runner = await start_server(config, shop, payments)
+        try:
+            runner = await start_server(config, shop, payments)
+        except OSError as exc:
+            if exc.errno not in (EADDRINUSE, 10048):
+                raise
+            raise SystemExit(
+                f'Cannot start: 127.0.0.1:{config.http_port} is already in use. '
+                'Check for an existing bot process before launching another.'
+            ) from None
         await bot.delete_webhook(drop_pending_updates=False)
+        await resume_manual_broadcast(bot, db)
         jobs = [
             ('access', 5, maintain_access, bot, db, access, config),
-            ('marketing', 30, dispatch_marketing, bot, db, shop),
+            ('access_notices', 10, notify_purchase_expiry, bot, access),
+            ('payment_support', 15, retry_payment_support, bot, db, config),
+            ('marketing', 30, dispatch_marketing, bot, db, shop, payments),
             ('stars', config.poll_seconds, reconcile_stars, bot, db, shop),
-            ('welcome_approvals', 5, retry_welcome_approvals, bot, db),
+            ('welcome_approvals', 1, retry_welcome_approvals, bot, db),
             ('external', config.poll_seconds, reconcile_external, config, db, payments),
         ]
         workers = [asyncio.create_task(run_periodically(*job), name=job[0]) for job in jobs]
+        workers.append(asyncio.create_task(welcome_delivery.run(bot, db), name='welcome_deliveries'))
         await poll_until_stopped(dp, bot)
     finally:
         for worker in workers:
@@ -93,6 +119,7 @@ async def main():
         await asyncio.gather(*workers, return_exceptions=True)
         if runner:
             await runner.cleanup()
+        await stop_broadcast_tasks()
         await payments.close()
         await bot.session.close()
 

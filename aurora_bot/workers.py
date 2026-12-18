@@ -26,6 +26,8 @@ from .db import Database, in_seconds, now
 from .service import Shop, ShopError
 from .access import AccessManager
 from .payments import CryptoPay, GatewayError, Payments, invoice_identifier
+from .micro_offers import dispatch_micro_offers
+from .storefront import selected_layout, storefront_scope
 
 logger = logging.getLogger(__name__)
 
@@ -199,8 +201,11 @@ async def recover_crypto_invoices(db: Database, payments: Payments, crypto: Cryp
 async def reconcile_external(config: Config, db: Database, payments: Payments):
     # Disabling checkout must not interrupt reconciliation of already issued invoices.
     crypto = payments.crypto if payments.crypto.token else None
+    bank = getattr(payments, 'bank_provider', None)
     enabled = [name for name, active in (('cryptopay', crypto is not None), ('2328', config.gateway_configured))
                if active]
+    if bank:
+        enabled.append(bank)
     if not enabled:
         return
     placeholders = ','.join('?' for _ in enabled)
@@ -209,21 +214,23 @@ async def reconcile_external(config: Config, db: Database, payments: Payments):
         AND status IN ('pending','expired')
         AND (created_at>? OR (provider='2328' AND refund_requested_at IS NOT NULL))
         AND NOT (provider='cryptopay' AND refund_requested_at IS NOT NULL)
-        AND (external_id!='' OR provider='2328')
+        AND (external_id!='' OR provider='2328' OR (provider=? AND invoice_sending_at IS NOT NULL))
         AND (reconcile_at IS NULL OR reconcile_at<=?)
         ORDER BY COALESCE(reconcile_at, created_at), id LIMIT 10""",
-        (*enabled, recent, now()), many=True)
+        (*enabled, recent, bank, now()), many=True)
     # A payment made before a long outage must still be recoverable. Keep a
     # separate, small archive batch so unpaid old invoices cannot starve new ones.
     rows += await db.read(f"""SELECT * FROM orders WHERE provider IN ({placeholders})
         AND status IN ('pending','expired') AND created_at<=? AND refund_requested_at IS NULL
-        AND (external_id!='' OR (provider='2328' AND (payment_url!='' OR invoice_sending_at IS NOT NULL)))
+        AND (external_id!='' OR (provider='2328' AND (payment_url!='' OR invoice_sending_at IS NOT NULL))
+             OR (provider=? AND invoice_sending_at IS NOT NULL))
         AND (reconcile_at IS NULL OR reconcile_at<=?)
-        ORDER BY COALESCE(reconcile_at,created_at),id LIMIT 2""", (*enabled, recent, now()), many=True)
-    if config.gateway_configured:
-        rows += await db.read("""SELECT * FROM orders WHERE provider='2328' AND status='paid' AND external_id!=''
+        ORDER BY COALESCE(reconcile_at,created_at),id LIMIT 2""", (*enabled, recent, bank, now()), many=True)
+    if config.gateway_configured or bank:
+        rows += await db.read("""SELECT * FROM orders WHERE provider IN (?,?) AND status='paid' AND external_id!=''
             AND (reconcile_at IS NULL OR reconcile_at<=?)
-            ORDER BY refund_requested_at IS NULL, COALESCE(reconcile_at,paid_at),id LIMIT 5""", (now(),), many=True)
+            ORDER BY refund_requested_at IS NULL, COALESCE(reconcile_at,paid_at),id LIMIT 5""",
+            ('2328' if config.gateway_configured else None, bank, now()), many=True)
 
     async def check(order):
         paid = order['status'] == 'paid'
@@ -268,19 +275,31 @@ async def maintain_access(bot: Bot, db: Database, access: AccessManager, config:
     await dispatch_whale_alerts(bot, db, config)
 
 
-async def dispatch_marketing(bot: Bot, db: Database, shop: Shop):
+async def notify_purchase_expiry(bot: Bot, access: AccessManager):
+    await access.notify_expiry(bot, before=True)
+    await access.notify_expiry(bot, before=False)
+
+
+async def dispatch_marketing(bot: Bot, db: Database, shop: Shop, payments: Payments | None = None):
     for dispatch in (
-        dispatch_cold_start_nudges,
         dispatch_abandoned_cart_reminders,
-        dispatch_tariff_view_reminders,
-        dispatch_trial_upsell_touchpoints,
-        dispatch_promo_pushes,
         dispatch_promo_expiry_reminders,
+        dispatch_trial_upsell_touchpoints,
+        dispatch_tariff_view_reminders,
+        dispatch_cold_start_nudges,
+        dispatch_promo_pushes,
         dispatch_winback_pushes,
+        dispatch_micro_offers,
         dispatch_review_pushes,
     ):
         try:
-            await dispatch(bot, db, shop)
+            with storefront_scope(await selected_layout(db)):
+                if dispatch is dispatch_trial_upsell_touchpoints:
+                    await dispatch(bot, db, shop, include_pre_expiry=False)
+                elif dispatch is dispatch_micro_offers:
+                    await dispatch(bot, db, payments=payments)
+                else:
+                    await dispatch(bot, db, shop)
         except Exception:
             logger.exception('%s failed, will retry', dispatch.__name__)
 

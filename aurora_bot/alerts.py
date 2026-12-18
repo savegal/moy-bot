@@ -5,14 +5,20 @@ import asyncio
 import json
 import logging
 
+from .admin_ui import PROVIDERS
 from .config import Config
-from .analytics import campaign_delivered, prepare_campaign
+from .analytics import (
+    campaign_delivered, claim_marketing_touch, discard_marketing_touch, is_permanent_delivery_error,
+    mark_permanent_delivery_block, marketing_ready_sql, tracked_campaign_markup,
+)
 from .db import Database, in_seconds, now
 from .service import (
-    Shop, available_quick_promo, channels_of, price_with_promo, promo_discount_label, tariff_tier_kind,
+    Shop, available_quick_promo, channels_of, price_with_promo, promo_discount_label, tariff_is_available,
+    tariff_tier_kind, upgrade_settings,
 )
 from .ui import (
-    button_tariff_name, cb, duration_phrase, esc, fmt_rub, kb, plural_channels, tariff_channel_count,
+    button_tariff_name, cb, duration_phrase, esc, fmt_rub, kb, plural_channels, remaining_time_label,
+    tariff_channel_count,
 )
 
 log = logging.getLogger(__name__)
@@ -26,33 +32,38 @@ def _lock_for(db: Database, key: str = '_alerts_lock') -> asyncio.Lock:
     return lock
 
 
+async def _deliver_html(bot, chat_id: int, text: str, markup=None) -> bool:
+    if markup is not None:
+        try:
+            await asyncio.wait_for(bot.send_message(chat_id, text, reply_markup=markup), timeout=10)
+        except TypeError:
+            await asyncio.wait_for(bot.send_message(chat_id, text), timeout=10)
+    else:
+        await asyncio.wait_for(bot.send_message(chat_id, text), timeout=10)
+    return True
+
+
 async def safe_send(bot, chat_id: int, text: str, markup=None) -> bool:
     """Send a Telegram HTML message, falling back cleanly for minimal test doubles."""
     try:
-        if markup is not None:
-            try:
-                await asyncio.wait_for(bot.send_message(chat_id, text, reply_markup=markup), timeout=10)
-            except TypeError:
-                await asyncio.wait_for(bot.send_message(chat_id, text), timeout=10)
-        else:
-            await asyncio.wait_for(bot.send_message(chat_id, text), timeout=10)
-        return True
+        return await _deliver_html(bot, chat_id, text, markup)
     except Exception as exc:
         log.debug('Notification delivery to %s skipped/failed: %s', chat_id, type(exc).__name__)
         return False
 
 
-async def send_campaign(bot, db: Database, user_id: int, campaign: str, text: str, markup) -> bool:
-    touch_id, tracked_markup = await prepare_campaign(db, user_id, campaign, markup)
-    if not await safe_send(bot, user_id, text, tracked_markup):
+async def send_campaign(bot, db: Database, user_id: int, touch_id: int, text: str, markup) -> bool:
+    tracked_markup = tracked_campaign_markup(touch_id, markup)
+    try:
+        await _deliver_html(bot, user_id, text, tracked_markup)
+    except Exception as exc:
+        if is_permanent_delivery_error(exc):
+            await discard_marketing_touch(db, touch_id)
+            await mark_permanent_delivery_block(db, user_id)
+        log.debug('Campaign delivery to %s skipped/failed: %s', user_id, type(exc).__name__)
         return False
     await campaign_delivered(db, touch_id)
     return True
-
-
-async def _is_broadcast_opted_out(db: Database, user_id: int) -> bool:
-    row = await db.read('SELECT broadcast_opt_out FROM users WHERE user_id=?', (user_id,))
-    return bool(row and row['broadcast_opt_out'])
 
 
 def _json_items(raw) -> list:
@@ -152,7 +163,7 @@ def order_amount_label(order: dict) -> str:
     return f"{order['amount_rub']} ₽"
 
 
-async def paying_perk_rows(shop: Shop, db: Database, user_id: int) -> list[tuple]:
+async def paying_perk_rows(shop: Shop, db: Database, user_id: int, *, open_card: bool = False) -> list[tuple]:
     """Return buyer-only upgrade inline rows."""
     if not await shop.is_paying_user(user_id):
         return []
@@ -160,37 +171,45 @@ async def paying_perk_rows(shop: Shop, db: Database, user_id: int) -> list[tuple
     offers = await shop.upgrade_offers(user_id)
     for offer in offers:
         short_name = button_tariff_name(offer['tariff']['title'])
+        style = 'primary' if offer['kind'] == 'DIAMOND' else 'success'
+        if open_card:
+            rows.append((cb(f"⚡ Апгрейд до {short_name}", f"tariff:{offer['tariff']['id']}", style=style),))
+            continue
         promo_rub, _, promo_code = await shop.user_price(user_id, offer['tariff'])
         if promo_code and promo_rub < offer['rub']:
             rows.append((
                 cb(
                     f"🎁 {short_name} по промокоду — {fmt_rub(promo_rub)} ₽ ({promo_code})",
                     f"pay_options:{offer['tariff']['id']}",
-                    style='primary' if offer['kind'] == 'DIAMOND' else 'success',
+                    style=style,
                 ),
             ))
             continue
         applied_credit = offer.get('saved_rub', offer['credit_rub'])
+        credit_note = '' if offer.get('fixed_price') else f' (зачёт {fmt_rub(applied_credit)} ₽)'
         rows.append((
             cb(
-                f"⚡ Апгрейд до {short_name} — {fmt_rub(offer['rub'])} ₽ (зачёт {fmt_rub(applied_credit)} ₽)",
+                f"⚡ Апгрейд до {short_name} — {fmt_rub(offer['rub'])} ₽{credit_note}",
                 f"up_pay_options:{offer['tariff']['id']}",
-                style='primary' if offer['kind'] == 'DIAMOND' else 'success',
+                style=style,
             ),
         ))
     return rows
 
 
 async def dispatch_whale_alerts(bot, db: Database, config: Config | None) -> int:
-    """Notify admins on VIP/high-ticket payments."""
+    """Notify admins on paid purchases and flag VIP/whale payments once per order."""
     alerts_sent = 0
     async with _lock_for(db, '_whale_alerts_lock'):
+        purchase_alerts = (await db.setting('purchase_alerts_enabled') or {}).get('value', '1') == '1'
         rows = await db.read(
             """SELECT o.*, o.rowid AS ord_rowid, COALESCE(o.paid_at, o.created_at) AS ord_ts,
-                      COALESCE(t.tier, '') AS tariff_tier, u.username, u.name AS user_name
+                      COALESCE(t.tier, '') AS tariff_tier, u.username, u.name AS user_name,
+                      pt.project_name AS partner_name
                FROM orders o
                LEFT JOIN users u ON u.user_id = o.user_id
                LEFT JOIN tariffs t ON t.id = o.tariff_id
+               LEFT JOIN partners pt ON pt.user_id = o.partner_id
                WHERE o.provider!='admin'
                  AND o.status='paid'
                  AND o.refund_requested_at IS NULL
@@ -202,7 +221,7 @@ async def dispatch_whale_alerts(bot, db: Database, config: Config | None) -> int
         )
         for order in rows:
             ltv_row = await db.read(
-                """SELECT COALESCE(SUM(amount_rub), 0) AS total
+                """SELECT COALESCE(SUM(amount_rub), 0) AS total, COUNT(*) AS orders_cnt
                    FROM orders
                    WHERE user_id=? AND status='paid' AND provider!='admin' AND refund_requested_at IS NULL
                      AND (
@@ -212,6 +231,7 @@ async def dispatch_whale_alerts(bot, db: Database, config: Config | None) -> int
                 (order['user_id'], order['ord_ts'], order['ord_ts'], order['ord_rowid']),
             )
             ltv = int((ltv_row or {}).get('total') or 0)
+            orders_cnt = int((ltv_row or {}).get('orders_cnt') or 1)
             prev_ltv = ltv - int(order['amount_rub'])
             tier_kind = tariff_tier_kind(order['title'], order.get('tariff_tier', ''))
             reasons = []
@@ -222,22 +242,40 @@ async def dispatch_whale_alerts(bot, db: Database, config: Config | None) -> int
             if prev_ltv < 1500 <= ltv:
                 reasons.append('LTV ≥ 1 500 ₽')
 
-            if not reasons:
+            if not reasons and not purchase_alerts:
                 await db.execute('UPDATE orders SET whale_alert_sent=1 WHERE id=?', (order['id'],))
                 continue
             if not config or not config.admin_ids:
                 continue
 
             uname = '@' + esc(order['username']) if order.get('username') else 'без username'
-            alert_text = (
-                "🐋 <b>РАДАР КИТОВ · НОВЫЙ VIP-ПЛАТЁЖ</b>\n\n"
-                f"🏷 Триггер: <b>{esc(' · '.join(reasons))}</b>\n"
-                f"👤 Клиент: <b>{esc((order.get('user_name') or 'Пользователь')[:80])}</b> ({uname})\n"
-                f"🆔 ID: <code>{order['user_id']}</code>\n"
-                f"📦 Покупка: <b>{esc(order['title'][:120])}</b>\n"
-                f"💳 Сумма платежа: <b>{order_amount_label(order)}</b>\n"
-                f"💰 Суммарный LTV: <b>{ltv} ₽</b>"
+            provider_label = PROVIDERS.get(order['provider'], order['provider'])
+            kind_note = (
+                ' · ⚡ апгрейд' if order.get('order_kind') == 'upgrade'
+                else ' · ⭐ микрооффер' if order.get('order_kind') == 'micro_offer'
+                else ''
             )
+            lines = [
+                '🐋 <b>РАДАР КИТОВ · НОВЫЙ VIP-ПЛАТЁЖ</b>' if reasons else '💳 <b>НОВАЯ ПОКУПКА</b>',
+                '',
+            ]
+            if reasons:
+                lines.append(f"🏷 Триггер: <b>{esc(' · '.join(reasons))}</b>")
+            lines.extend([
+                f"👤 Клиент: <b>{esc((order.get('user_name') or 'Пользователь')[:80])}</b> ({uname})",
+                f"🆔 ID: <code>{order['user_id']}</code>",
+                f"📦 Покупка: <b>{esc(order['title'][:120])}</b>{kind_note}",
+                f"💳 Сумма платежа: <b>{order_amount_label(order)}</b> · {esc(provider_label)}",
+            ])
+            if order.get('promo_code'):
+                lines.append(f"🎫 Промокод: <code>{esc(order['promo_code'])}</code>")
+            if order.get('partner_id'):
+                partner_name = (order.get('partner_name') or str(order['partner_id']))[:60]
+                lines.append(
+                    f"🤝 Партнёр: <b>{esc(partner_name)}</b> ({int(order.get('partner_share_pct') or 0)}%)"
+                )
+            lines.append(f'💰 Покупок: <b>{orders_cnt}</b> · Суммарный LTV: <b>{ltv} ₽</b>')
+            alert_text = '\n'.join(lines)
             markup = kb(
                 (cb('👤 Профиль клиента', f"adm:user:{order['user_id']}"),
                  cb('💳 Открыть заказ', f"adm:order:{order['id']}")),
@@ -254,6 +292,9 @@ async def dispatch_whale_alerts(bot, db: Database, config: Config | None) -> int
 
 async def send_expiry_upsell_if_needed(bot, db: Database, shop: Shop, purchase_id: int) -> bool:
     """Push a single upgrade DM when all grants of a temporary paid purchase finish expiring."""
+    enabled, _ = await upgrade_settings(db)
+    if not enabled:
+        return False
     purchase = await db.read(
         """SELECT p.*, o.provider, o.status AS order_status, o.refund_requested_at, o.duration_days
            FROM purchases p JOIN orders o ON o.id=p.order_id
@@ -330,11 +371,15 @@ async def send_expiry_upsell_if_needed(bot, db: Database, shop: Shop, purchase_i
             if purchase.get('duration_days') == 1
             else '⏳ <b>Срок твоего доступа завершён:</b>'
         )
-        text = (
-            f"{expired_heading}\n{esc(purchase['title'])}\n\n"
+        price_intro = (
+            f"🔥 Весь пакет <b>«{esc(offer['tariff']['title'])}»</b> доступен навсегда.\n"
+            if offer.get('fixed_price') else
             f"🔥 Забирай <b>{esc(offer['tariff']['title'])}</b> <b>НАВСЕГДА</b> — "
-            f"мы уже зачли оплаченные тобой <b>{fmt_rub(applied_credit)} ₽</b>.\n"
-            f"💳 Персональная доплата по Trade-In: <b>{fmt_rub(offer['rub'])} ₽</b> "
+            f"при апгрейде зачтём <b>{fmt_rub(applied_credit)} ₽</b> из прошлых покупок.\n"
+        )
+        text = (
+            f"{expired_heading}\n{esc(purchase['title'])}\n\n{price_intro}"
+            f"💳 Твоя доплата — <b>{fmt_rub(offer['rub'])} ₽</b> "
             f"(вместо {fmt_rub(offer['tariff']['rub'])} ₽)."
         )
         markup = kb((cb(f"⚡ Забрать навсегда за {fmt_rub(offer['rub'])} ₽", f"up_pay_options:{offer['tariff']['id']}", style='success'),))
@@ -344,30 +389,23 @@ async def send_expiry_upsell_if_needed(bot, db: Database, shop: Shop, purchase_i
             "🔓 Хочешь вернуть доступ без ограничений по времени? Открой каталог и выбери постоянный тариф 👇"
         )
         markup = kb((cb('🔐 Открыть каталог', 'catalog', style='success'),))
-    return await send_campaign(bot, db, purchase['user_id'], 'expired', text, markup)
+    touch_id = await claim_marketing_touch(db, purchase['user_id'], 'expired')
+    if touch_id is None:
+        return await safe_send(bot, purchase['user_id'],
+                               f"⏳ <b>Срок доступа завершён.</b>\n{esc(purchase['title'])}")
+    return await send_campaign(bot, db, purchase['user_id'], touch_id, text, markup)
 
 
 async def _find_entry_tariff(shop: Shop) -> dict | None:
-    """Return the cheapest deliverable short trial, falling back to the cheapest deliverable tariff."""
-    deliverable = [
-        t for t in await shop.catalogs()
-        if t['channel_ids'] or t['delivery_urls'] != '[]'
-    ]
-    if not deliverable:
-        return None
-    trial = next((t for t in deliverable if 1 <= t['duration_days'] <= 3), None)
-    return trial or min(deliverable, key=lambda t: (t['rub'], t['stars'], t['id']))
-
-
-async def _find_trial_tariff(shop: Shop) -> dict | None:
-    return await _find_entry_tariff(shop)
+    """Return the cheapest available tariff in the catalog."""
+    deliverable = (tariff for tariff in await shop.catalogs() if tariff_is_available(tariff))
+    return min(deliverable, key=lambda tariff: (tariff['rub'], tariff['stars'], tariff['id']), default=None)
 
 
 def _find_ultra_tariff(tariffs: list[dict]) -> dict | None:
     return next(
         (t for t in tariffs
-         if tariff_tier_kind(t['title'], t.get('tier', '')) == 'ultra'
-         and (t['channel_ids'] or t['delivery_urls'] != '[]')),
+         if tariff_tier_kind(t['title'], t.get('tier', '')) == 'ultra' and tariff_is_available(t)),
         None,
     )
 
@@ -386,90 +424,191 @@ def _upgrade_offer_buttons(offers: list[dict]) -> list[tuple]:
     return rows
 
 
+def _target_tier_sql(alias: str) -> str:
+    return f"""CASE LOWER(COALESCE({alias}.tier, ''))
+        WHEN 'regular' THEN ''
+        WHEN 'ultra' THEN 'ultra'
+        WHEN 'diamond' THEN 'diamond'
+        ELSE CASE
+            WHEN UPPER(COALESCE({alias}.title, '')) LIKE '%DIAMOND%'
+              OR UNICODE_UPPER(COALESCE({alias}.title, '')) LIKE '%VIP MAX%' THEN 'diamond'
+            WHEN UPPER(COALESCE({alias}.title, '')) LIKE '%ULTRA%'
+              OR REPLACE(UNICODE_UPPER(COALESCE({alias}.title, '')), 'Ё', 'Е') LIKE '%ВСЕ СРАЗУ%' THEN 'ultra'
+            ELSE ''
+        END
+    END"""
+
+
+_OWNED_COVER_TIER_SQL = """CASE LOWER(COALESCE(t2.tier, ''))
+    WHEN 'regular' THEN (
+        CASE WHEN p2.expires_at IS NULL AND (
+            UPPER(p2.title) LIKE '%BLACK%' OR COALESCE(t2.rub, o2.amount_rub, 0) >= 2490
+        ) THEN 'diamond' ELSE '' END
+    )
+    WHEN 'ultra' THEN 'ultra'
+    WHEN 'diamond' THEN 'diamond'
+    ELSE CASE
+        WHEN UPPER(p2.title) LIKE '%DIAMOND%' OR UNICODE_UPPER(p2.title) LIKE '%VIP MAX%' THEN 'diamond'
+        WHEN p2.expires_at IS NULL AND (
+            UPPER(p2.title) LIKE '%BLACK%' OR COALESCE(t2.rub, o2.amount_rub, 0) >= 2490
+        ) THEN 'diamond'
+        WHEN UPPER(p2.title) LIKE '%ULTRA%'
+          OR REPLACE(UNICODE_UPPER(p2.title), 'Ё', 'Е') LIKE '%ВСЕ СРАЗУ%' THEN 'ultra'
+        ELSE ''
+    END
+END"""
+
+
+def _tariff_eligible_for_user_sql(user_id_sql: str, tariff_alias: str) -> str:
+    target_tier = _target_tier_sql(tariff_alias)
+    return f"""NOT EXISTS (
+        SELECT 1 FROM orders rv WHERE rv.user_id={user_id_sql} AND rv.status='review'
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM purchases p2
+        JOIN orders o2 ON o2.id=p2.order_id
+        LEFT JOIN tariffs t2 ON t2.id=p2.tariff_id
+        WHERE p2.user_id={user_id_sql}
+          AND p2.revoked_by_admin=0
+          AND o2.status='paid'
+          AND o2.provider!='admin'
+          AND o2.refund_requested_at IS NULL
+          AND (p2.expires_at IS NULL OR p2.expires_at>:now)
+          AND (
+              p2.tariff_id={tariff_alias}.id
+              OR ({_OWNED_COVER_TIER_SQL})='diamond'
+              OR (({_OWNED_COVER_TIER_SQL})='ultra' AND ({target_tier})!='diamond')
+          )
+    )"""
+
+
+def _cart_started_at(alias: str) -> str:
+    # A reserved Stars checkout must finish before a cart reminder can be sent.
+    return f"""CASE
+        WHEN {alias}.provider='stars' AND {alias}.checkout_id!='' AND {alias}.checkout_until IS NOT NULL
+            THEN {alias}.checkout_until
+        WHEN {alias}.provider='stars' THEN {alias}.checkout_shown_at
+        WHEN {alias}.provider NOT IN ('manual', 'admin') AND {alias}.external_id!='' AND {alias}.payment_url!=''
+            THEN COALESCE({alias}.invoice_sent_at, {alias}.created_at)
+    END"""
+
+
 async def dispatch_abandoned_cart_reminders(
-    bot, db: Database, shop: Shop, *, min_age_seconds: int = 240, limit: int = 10
+    bot, db: Database, shop: Shop, *, min_age_seconds: int = 900, limit: int = 10
 ) -> int:
-    """Remind first-time users after 4 minutes if their checkout stayed unpaid."""
+    """Follow up on displayed Stars checkouts and issued external invoices."""
+    attempted = _cart_started_at('o')
+    newer_attempted = _cart_started_at('o2')
+    due = f"""{attempted} BETWEEN :max_age AND CASE
+        WHEN o.provider='stars' AND o.checkout_id!='' AND o.checkout_until IS NOT NULL THEN :now
+        ELSE :min_age END"""
     min_age = in_seconds(-min_age_seconds)
     max_age = in_seconds(-4 * 3600)
     day_cutoff = in_seconds(-86400)
     sent = 0
     async with _lock_for(db):
         rows = await db.read(
-            """SELECT o.*
+            f"""SELECT o.*
                FROM orders o
                JOIN users u ON u.user_id=o.user_id
-               WHERE COALESCE(u.broadcast_opt_out, 0)=0
+               JOIN tariffs t ON t.id=o.tariff_id AND t.active=1
+               WHERE {marketing_ready_sql('u.user_id')}
+                 AND (u.promo_push_retry_at IS NULL OR u.promo_push_retry_at<=:now)
+                 AND {due}
+                 AND o.cart_reminder_sent=0 AND o.refund_requested_at IS NULL
                  AND o.id = (
                    SELECT o2.id FROM orders o2
                    WHERE o2.user_id=o.user_id
                      AND o2.status IN ('pending', 'expired')
-                     AND o2.provider IN ('stars', 'cryptopay', '2328')
+                     AND {newer_attempted} IS NOT NULL
                      AND o2.order_kind IN ('tariff', 'upgrade')
-                     AND o2.cart_reminder_sent=0
-                     AND o2.created_at BETWEEN ? AND ?
                    ORDER BY o2.created_at DESC, o2.rowid DESC
                    LIMIT 1
                )
-               AND NOT EXISTS (
-                   SELECT 1 FROM orders p
-                   WHERE p.user_id=o.user_id AND p.status='paid'
-                     AND p.provider!='admin' AND p.refund_requested_at IS NULL
-               )
+               AND {_tariff_eligible_for_user_sql('o.user_id', 't')}
                AND NOT EXISTS (
                    SELECT 1 FROM orders r
                    WHERE r.user_id=o.user_id AND r.cart_reminder_sent=1
-                     AND r.created_at>=?
+                     AND r.created_at>=:day_cutoff
                )
-               ORDER BY o.created_at ASC
-               LIMIT ?""",
-            (max_age, min_age, day_cutoff, limit),
+               AND NOT EXISTS (
+                   SELECT 1 FROM campaign_touches c
+                   WHERE c.user_id=o.user_id AND c.campaign='cart' AND c.sent_at>=:day_cutoff
+               )
+               ORDER BY {attempted} ASC
+               LIMIT :limit""",
+            {'max_age': max_age, 'min_age': min_age, 'now': now(), 'day_cutoff': day_cutoff, 'limit': limit},
             many=True,
         )
         if not rows:
             return 0
-        catalogs = await shop.catalogs()
         entry = await _find_entry_tariff(shop)
-        ultra = _find_ultra_tariff(catalogs)
         for order in rows:
-            if await _is_broadcast_opted_out(db, order['user_id']):
+            tariff = await shop.get_tariff(order['tariff_id'])
+            if not tariff_is_available(tariff):
                 continue
-            claimed = await db.execute(
-                "UPDATE orders SET cart_reminder_sent=1 WHERE user_id=? AND status IN ('pending', 'expired') AND cart_reminder_sent=0",
-                (order['user_id'],),
+            claimed = await claim_marketing_touch(
+                db, order['user_id'], 'cart',
+                f"""UPDATE orders AS o SET cart_reminder_sent=1
+                   WHERE id=:id AND status IN ('pending', 'expired')
+                   AND cart_reminder_sent=0 AND refund_requested_at IS NULL
+                   AND {due}
+                   AND EXISTS (
+                       SELECT 1 FROM tariffs t WHERE t.id=o.tariff_id AND t.active=1
+                         AND {_tariff_eligible_for_user_sql('o.user_id', 't')}
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM orders o2 WHERE o2.user_id=o.user_id AND
+                       (o2.status='review'
+                        OR (o2.status IN ('pending', 'expired') AND o2.order_kind IN ('tariff', 'upgrade')
+                            AND {newer_attempted} IS NOT NULL
+                            AND (o2.created_at>o.created_at OR
+                                 (o2.created_at=o.created_at AND o2.rowid>o.rowid)))))""",
+                {'id': order['id'], 'max_age': max_age, 'min_age': min_age, 'now': now()},
             )
             if not claimed:
                 continue
             buttons: list[tuple] = []
             promo_note = ''
             quick_promo = None
+            current_rub, current_stars, active_code = await shop.user_price(order['user_id'], tariff)
+            upgrades = await shop.upgrade_offers(order['user_id'])
+            upgrade = next((item for item in upgrades if item['tariff']['id'] == tariff['id']), None)
+            is_upgrade = order['order_kind'] == 'upgrade'
+            if is_upgrade:
+                if not upgrade:
+                    await discard_marketing_touch(db, claimed)
+                    continue
+                current_rub, current_stars = upgrade['rub'], upgrade['stars']
+            elif upgrade and upgrade['rub'] < current_rub:
+                is_upgrade = True
+                current_rub, current_stars = upgrade['rub'], upgrade['stars']
+            disc_rub = current_rub
             if order['tariff_id']:
                 pay_cb = (
                     f"up_pay_options:{order['tariff_id']}"
-                    if order.get('order_kind') == 'upgrade' else f"pay_options:{order['tariff_id']}"
+                    if is_upgrade else f"pay_options:{order['tariff_id']}"
                 )
-                disc_rub = order['amount_rub']
-                if (not order['promo_code'] and order.get('order_kind') != 'upgrade'
-                        and not await shop.user_promo(order['user_id'])):
+                if not is_upgrade and not active_code:
                     quick_promo, _, _ = await available_quick_promo(db, order['user_id'])
                     if quick_promo:
                         disc_rub, _ = price_with_promo(
-                            order['amount_rub'], order['amount_stars'],
+                            current_rub, current_stars,
                             quick_promo['discount'], int(quick_promo.get('discount_percent') or 0),
                         )
-                if quick_promo and disc_rub < order['amount_rub']:
+                if quick_promo and disc_rub < current_rub:
                     d_label = promo_discount_label(quick_promo)
                     promo_note = (
                         f"\n\n🎁 <b>Скидка {d_label} по коду <code>{esc(quick_promo['code'])}</code>:</b> "
-                        f"итого <b>{fmt_rub(disc_rub)} ₽</b> вместо {fmt_rub(order['amount_rub'])} ₽."
+                        f"итого <b>{fmt_rub(disc_rub)} ₽</b> вместо {fmt_rub(current_rub)} ₽."
                     )
                     buttons.append((cb(
-                        f"🎁 Завершить оплату со скидкой · {fmt_rub(disc_rub)} ₽",
+                        f"🎁 К оплате со скидкой · {fmt_rub(disc_rub)} ₽",
                         f"claim_pay:{order['tariff_id']}:{quick_promo['code']}",
                         style='success',
                     ),))
                 else:
-                    buttons.append((cb(f"💳 Завершить оплату · {fmt_rub(order['amount_rub'])} ₽", pay_cb, style='success'),))
+                    cta_prefix = '⚡ Завершить апгрейд' if is_upgrade else '💳 К оплате'
+                    buttons.append((cb(f"{cta_prefix} · {fmt_rub(current_rub)} ₽", pay_cb, style='success'),))
             entry_rub = (await shop.user_price(order['user_id'], entry))[0] if entry else 0
             entry_cb = f"pay_options:{entry['id']}" if entry else ''
             if entry and quick_promo:
@@ -480,18 +619,23 @@ async def dispatch_abandoned_cart_reminders(
                 if entry_disc_rub < entry_rub:
                     entry_rub = entry_disc_rub
                     entry_cb = f"claim_pay:{entry['id']}:{quick_promo['code']}"
-            has_entry = bool(entry and entry['id'] != order['tariff_id'] and entry_rub < order['amount_rub'])
+            has_entry = bool(
+                entry and entry['id'] != order['tariff_id'] and 0 < entry_rub < disc_rub
+                and not await shop.purchase_block(order['user_id'], entry['id'])
+            )
             if has_entry:
-                entry_name = button_tariff_name(entry['title'], 'пропуск')
-                buttons.append((cb(f"⚡ Или взять «{entry_name}» · {fmt_rub(entry_rub)} ₽", entry_cb, style='primary'),))
+                entry_name = button_tariff_name(entry['title'], 'Другой раздел', max_len=20)
+                buttons.append((cb(f"{entry_name} · {fmt_rub(entry_rub)} ₽", entry_cb),))
             buttons.append((cb('📂 Вернуться в каталог', 'catalog'),))
+            if is_upgrade and upgrade and not upgrade.get('fixed_price'):
+                applied_credit = upgrade.get('saved_rub', upgrade['credit_rub'])
+                promo_note = f"\n\n⚡ Зачёт прошлых оплат · <b>{fmt_rub(applied_credit)} ₽</b>."
             text = (
-                f"👀 <b>Ссылка в «{esc(order['title'])}» уже сформирована</b>\n"
-                "Осталось подтвердить вход. Оплата строго разовая — <b>никаких автосписаний и скрытых подписок</b>.\n"
-                "⚡ Персональное приглашение в закрытый канал появится в этом чате сразу после оплаты."
+                f"💳 <b>Оплата пока не подтверждена</b>\n\n{esc(tariff['title'])}\n"
+                "Открой оформление, чтобы продолжить или выбрать способ оплаты."
                 f"{promo_note}"
             )
-            if await send_campaign(bot, db, order['user_id'], 'cart', text, kb(*buttons)):
+            if await send_campaign(bot, db, order['user_id'], claimed, text, kb(*buttons)):
                 sent += 1
     return sent
 
@@ -520,100 +664,130 @@ async def dispatch_tariff_view_reminders(
     min_age_seconds: int = 720,
     limit: int = 20,
 ) -> int:
-    """Follow up with users who viewed a tariff card 12m+ ago without starting checkout."""
+    """Follow up after a tariff or payment screen view without an actual payment attempt."""
+    order_eligible = f"""NOT EXISTS (
+        SELECT 1 FROM orders p WHERE p.user_id=u.user_id
+          AND (p.status='review' OR (
+              p.status IN ('pending','expired') AND p.order_kind IN ('tariff','upgrade')
+              AND {_cart_started_at('p')} IS NOT NULL AND (
+                  {_cart_started_at('p')}>=u.last_viewed_at
+                  OR (p.status='pending' AND p.created_at>=:recent_checkout)
+                  OR (p.cart_reminder_sent=1 AND p.created_at>=:max_age)
+              )
+          ))
+    )"""
     sent = 0
     async with _lock_for(db):
-        min_age = in_seconds(-min_age_seconds)
-        max_age = in_seconds(-24 * 3600)
+        window = {
+            'min_age': in_seconds(-min_age_seconds), 'max_age': in_seconds(-24 * 3600),
+            'recent_checkout': in_seconds(-4 * 3600), 'now': now(),
+        }
         rows = await db.read(
-            """SELECT u.user_id, u.last_viewed_tariff_id, u.last_viewed_at,
-                      t.title AS tariff_title, t.rub AS tariff_rub,
-                      t.stars AS tariff_stars, t.tier AS tariff_tier
+            f"""SELECT u.user_id, u.last_viewed_tariff_id, u.last_viewed_at
                FROM users u
                JOIN tariffs t ON t.id=u.last_viewed_tariff_id AND t.active=1
                WHERE u.view_reminder_sent=0
-                 AND COALESCE(u.broadcast_opt_out, 0)=0
-                 AND u.last_viewed_tariff_id IS NOT NULL
-                 AND u.last_viewed_at BETWEEN ? AND ?
-                 AND NOT EXISTS (
-                     SELECT 1 FROM orders p
-                     WHERE p.user_id=u.user_id
-                       AND (p.status IN ('paid', 'review')
-                            OR p.created_at>=u.last_viewed_at
-                            OR (p.status='pending' AND p.order_kind IN ('tariff', 'upgrade') AND p.created_at>=?)
-                            OR (p.cart_reminder_sent=1 AND p.created_at>=?))
-                 )
+                 AND u.last_viewed_at BETWEEN :max_age AND :min_age
+                 AND {order_eligible}
+                 AND {_tariff_eligible_for_user_sql('u.user_id', 't')}
+                 AND {marketing_ready_sql('u.user_id')}
                ORDER BY u.last_viewed_at ASC
-               LIMIT ?""",
-            (max_age, min_age, in_seconds(-4 * 3600), max_age, limit),
+               LIMIT :limit""",
+            {**window, 'limit': limit},
             many=True,
         )
         if not rows:
             return 0
         catalogs = await shop.catalogs()
-        entry = await _find_entry_tariff(shop)
         ultra = _find_ultra_tariff(catalogs)
         for row in rows:
-            if await _is_broadcast_opted_out(db, row['user_id']):
+            tid = row['last_viewed_tariff_id']
+            tariff = await shop.get_tariff(tid)
+            if not tariff_is_available(tariff):
                 continue
-            claimed = await db.execute(
-                'UPDATE users SET view_reminder_sent=1, view_reminder_sent_at=? WHERE user_id=? AND view_reminder_sent=0 AND last_viewed_at<=?',
-                (now(), row['user_id'], min_age),
+            claimed = await claim_marketing_touch(
+                db, row['user_id'], 'view',
+                f"""UPDATE users AS u SET view_reminder_sent=1, view_reminder_sent_at=:timestamp
+                   WHERE user_id=:user_id AND view_reminder_sent=0
+                     AND last_viewed_tariff_id=:last_viewed_tariff_id AND last_viewed_at=:last_viewed_at
+                     AND {order_eligible}
+                     AND EXISTS (
+                         SELECT 1 FROM tariffs t WHERE t.id=u.last_viewed_tariff_id AND t.active=1
+                           AND {_tariff_eligible_for_user_sql('u.user_id', 't')}
+                     )""",
+                {**window, **row, 'timestamp': now()},
             )
             if not claimed:
                 continue
-            tid = row['last_viewed_tariff_id']
-            viewed_rub, viewed_stars, active_code = await shop.user_price(
-                row['user_id'],
-                {'id': tid, 'rub': row['tariff_rub'], 'stars': row['tariff_stars'],
-                 'title': row['tariff_title'], 'tier': row['tariff_tier']},
-            )
-            entry_rub = (await shop.user_price(row['user_id'], entry))[0] if entry else 0
-            viewed_name = button_tariff_name(row['tariff_title'], 'тариф', max_len=26)
+            viewed_rub, viewed_stars, active_code = await shop.user_price(row['user_id'], tariff)
+            upgrades = await shop.upgrade_offers(row['user_id'])
+            is_paying = await shop.is_paying_user(row['user_id'])
+            upgrade = next((item for item in upgrades if item['tariff']['id'] == tid), None)
+            effective_upgrade = upgrade if (upgrade and upgrade['rub'] < viewed_rub) else None
+            ultra_offer = next((item for item in upgrades if item['kind'] == 'ULTRA'), None)
+            already_has_ultra_or_above = is_paying and ultra_offer is None
             buttons: list[tuple] = []
-            promo_note = ''
-            quick_promo = None
-            disc_rub = viewed_rub
-            if not active_code and viewed_rub:
-                quick_promo, _, _ = await available_quick_promo(db, row['user_id'])
-                if quick_promo:
-                    disc_rub, _ = price_with_promo(
-                        viewed_rub, viewed_stars,
-                        quick_promo['discount'], int(quick_promo.get('discount_percent') or 0),
-                    )
-            if quick_promo and disc_rub < viewed_rub:
-                d_label = promo_discount_label(quick_promo)
-                promo_note = (
-                    f"\n\n🎁 <b>Скидка {d_label} по коду <code>{esc(quick_promo['code'])}</code>:</b> "
-                    f"доступ выйдет <b>{fmt_rub(disc_rub)} ₽</b> вместо {fmt_rub(viewed_rub)} ₽."
+            if effective_upgrade:
+                applied_credit = effective_upgrade.get('saved_rub', effective_upgrade['credit_rub'])
+                credit_note = (
+                    '' if effective_upgrade.get('fixed_price') else
+                    f' с зачётом <b>{fmt_rub(applied_credit)} ₽</b> из прошлых оплат'
                 )
                 buttons.append((cb(
-                    f"🎁 Забрать со скидкой {d_label} · {fmt_rub(disc_rub)} ₽",
-                    f"claim_pay:{tid}:{quick_promo['code']}",
+                    f"⚡ Оформить апгрейд · {fmt_rub(effective_upgrade['rub'])} ₽",
+                    f'up_pay_options:{tid}',
                     style='success',
                 ),))
+                text = (
+                    f"👀 <b>Ты смотрел апгрейд</b>\n\n{esc(tariff['title'])}\n"
+                    f"Можно доплатить <b>{fmt_rub(effective_upgrade['rub'])} ₽</b>{credit_note} "
+                    f"(вместо {fmt_rub(tariff['rub'])} ₽)."
+                )
             else:
-                buttons.append((cb(
-                    f"💳 Забрать «{viewed_name}» · {fmt_rub(viewed_rub)} ₽",
-                    f'pay_options:{tid}',
-                    style='success',
-                ),))
-            if ultra and ultra['id'] != tid:
-                ultra_rub = (await shop.user_price(row['user_id'], ultra))[0]
-                buttons.append((cb(
-                    f"🔥 Или «{button_tariff_name(ultra['title'])}» · {fmt_rub(ultra_rub)} ₽",
-                    f"pay_options:{ultra['id']}",
-                    style='primary',
-                ),))
+                promo_note = ''
+                quick_promo = None
+                disc_rub = viewed_rub
+                if not active_code and viewed_rub:
+                    quick_promo, _, _ = await available_quick_promo(db, row['user_id'])
+                    if quick_promo:
+                        disc_rub, _ = price_with_promo(
+                            viewed_rub, viewed_stars,
+                            quick_promo['discount'], int(quick_promo.get('discount_percent') or 0),
+                        )
+                if quick_promo and disc_rub < viewed_rub:
+                    d_label = promo_discount_label(quick_promo)
+                    promo_note = (
+                        f"\n\n🎁 <b>Скидка {d_label} по коду <code>{esc(quick_promo['code'])}</code>:</b> "
+                        f"доступ выйдет <b>{fmt_rub(disc_rub)} ₽</b> вместо {fmt_rub(viewed_rub)} ₽."
+                    )
+                    buttons.append((cb(
+                        f"🎁 Забрать со скидкой {d_label} · {fmt_rub(disc_rub)} ₽",
+                        f"claim_pay:{tid}:{quick_promo['code']}",
+                        style='success',
+                    ),))
+                else:
+                    buttons.append((cb(
+                        f"💳 Вернуться к оплате · {fmt_rub(viewed_rub)} ₽",
+                        f'pay_options:{tid}',
+                        style='success',
+                    ),))
+                if ultra and ultra['id'] != tid and not already_has_ultra_or_above:
+                    ultra_rub = (await shop.user_price(row['user_id'], ultra))[0]
+                    ultra_cb = f"pay_options:{ultra['id']}"
+                    if ultra_offer and ultra_offer['tariff']['id'] == ultra['id'] and ultra_offer['rub'] < ultra_rub:
+                        ultra_rub = ultra_offer['rub']
+                        ultra_cb = f"up_pay_options:{ultra['id']}"
+                    buttons.append((cb(
+                        f"👑 {button_tariff_name(ultra['title'], max_len=23)} · {fmt_rub(ultra_rub)} ₽",
+                        ultra_cb,
+                    ),))
+                text = (
+                    f"👀 <b>Ты смотрел этот раздел</b>\n\n{esc(tariff['title'])}\n"
+                    "Можно вернуться к оформлению и посмотреть доступные способы оплаты."
+                    f"{promo_note}"
+                )
             buttons.append((cb('📂 Открыть каталог', 'catalog'),))
-            text = (
-                f"🔥 <b>В «{esc(row['tariff_title'])}» уже выложены сегодняшние новинки</b>\n"
-                "Все ролики в HD и со звуком — без цензуры, смайлов и переходов по сторонним сайтам.\n"
-                "• Ссылка в канал приходит сразу после оплаты\n"
-                "• Разовый доступ — без скрытых списаний"
-                f"{promo_note}"
-            )
-            if await send_campaign(bot, db, row['user_id'], 'view', text, kb(*buttons)):
+            if await send_campaign(bot, db, row['user_id'], claimed, text, kb(*buttons)):
                 sent += 1
     return sent
 
@@ -624,29 +798,43 @@ async def dispatch_trial_upsell_touchpoints(
     shop: Shop,
     *,
     post_join_delay_seconds: int = 1200,
+    unjoined_delay_seconds: int = 2 * 3600,
     pre_expiry_window_seconds: int = 10800,
+    long_pass_expiry_window_seconds: int = 86400,
     limit: int = 20,
+    include_pre_expiry: bool = True,
 ) -> int:
-    """Send 20m post-join upgrade push for entry/trial buyers and 3h pre-expiry alert."""
+    """Send a post-join upgrade offer and a reminder before a paid pass expires."""
+    enabled, _ = await upgrade_settings(db)
+    if not enabled:
+        return 0
     sent = 0
     async with _lock_for(db):
         current = now()
         joined_cutoff = in_seconds(-post_join_delay_seconds)
+        unjoined_cutoff = in_seconds(-unjoined_delay_seconds)
         pre_expiry_cutoff = in_seconds(pre_expiry_window_seconds)
 
-        # 1) ~20 minutes after joining/receiving an entry or trial tariff without flagship tier yet
+        # 1) ~20m after joining, or 2h after notice_sent_at if links weren't used yet
         post_join_rows = await db.read(
-            """SELECT p.id, p.user_id, p.title, p.expires_at,
-                      o.channels AS order_channels, o.delivery_urls AS order_urls
+            f"""SELECT p.id, p.user_id, p.title, p.expires_at,
+                      o.channels AS order_channels, o.delivery_urls AS order_urls,
+                      CASE
+                          WHEN o.delivery_urls='[]' AND NOT EXISTS (
+                              SELECT 1 FROM grants g
+                              WHERE g.purchase_id=p.id AND (g.state='joined' OR g.joined_at IS NOT NULL)
+                          ) THEN 1
+                          ELSE 0
+                      END AS not_joined_yet
                FROM purchases p
                JOIN users u ON u.user_id=p.user_id
                JOIN orders o ON o.id=p.order_id
                LEFT JOIN tariffs t ON t.id=p.tariff_id
-               WHERE COALESCE(u.broadcast_opt_out, 0)=0
-                 AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-                 AND o.order_kind='tariff'
+               WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                 AND o.order_kind IN ('tariff', 'micro_offer')
                  AND p.revoked_by_admin=0
                  AND p.post_join_upsell_sent=0
+                 AND {marketing_ready_sql('u.user_id')}
                  AND LOWER(COALESCE(t.tier, '')) NOT IN ('ultra', 'diamond')
                  AND UPPER(p.title) NOT LIKE '%ULTRA%'
                  AND UPPER(p.title) NOT LIKE '%DIAMOND%'
@@ -663,17 +851,28 @@ async def dispatch_trial_upsell_touchpoints(
                          WHERE g.purchase_id=p.id AND g.state='joined'
                            AND g.joined_at IS NOT NULL AND g.joined_at<=?
                      )
-                     OR (o.delivery_urls!='[]' AND p.started_at<=?)
+                     OR (
+                         o.delivery_urls='[]' AND o.notice_sent=1 AND o.notice_sent_at IS NOT NULL
+                         AND o.notice_sent_at<=?
+                         AND EXISTS (
+                             SELECT 1 FROM grants g
+                             WHERE g.purchase_id=p.id AND g.state NOT IN ('expired','revoked')
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM grants g
+                             WHERE g.purchase_id=p.id AND (g.state='joined' OR g.joined_at IS NOT NULL)
+                         )
+                     )
+                     OR (o.delivery_urls!='[]' AND o.notice_sent=1 AND COALESCE(o.notice_sent_at,p.started_at)<=?)
                  )
                ORDER BY p.id ASC
                LIMIT ?""",
-            (pre_expiry_cutoff, pre_expiry_cutoff, joined_cutoff, joined_cutoff, limit),
+            (pre_expiry_cutoff, pre_expiry_cutoff, joined_cutoff, unjoined_cutoff, joined_cutoff, limit),
             many=True,
         )
         for row in post_join_rows:
-            if await _is_broadcast_opted_out(db, row['user_id']):
-                continue
-            claimed = await db.execute(
+            claimed = await claim_marketing_touch(
+                db, row['user_id'], 'post_join',
                 'UPDATE purchases SET post_join_upsell_sent=1 WHERE id=? AND post_join_upsell_sent=0',
                 (row['id'],),
             )
@@ -681,60 +880,123 @@ async def dispatch_trial_upsell_touchpoints(
                 continue
             offers = await shop.upgrade_offers(row['user_id'])
             if not offers:
+                await discard_marketing_touch(db, claimed)
                 continue
             top = next((item for item in offers if item['kind'] == 'ULTRA'), offers[0])
             credit = top.get('saved_rub', top['credit_rub'])
             top_title = esc(top['tariff']['title'])
             top_base_rub = top['tariff'].get('rub', top['rub'] + credit)
+            heading = (
+                '⚡ <b>Доплата за полный доступ после покупки</b>'
+                if top.get('fixed_price') else
+                f"⚡ <b>При апгрейде зачтём {fmt_rub(credit)} ₽ из прошлых покупок</b>"
+            )
+            unjoined_note = (
+                '\n🔗 <i>Ссылки на уже оплаченный канал всегда ждут в разделе «🔓 Мои доступы».</i>\n'
+                if row.get('not_joined_yet') else ''
+            )
             text = (
-                f"⚡ <b>Все {fmt_rub(credit)} ₽ сохранены на твоём балансе</b>\n"
-                f"Если решишь забрать <b>«{top_title}» навсегда</b>, эта сумма зачтётся в полном объёме — "
-                f"доплатишь всего <b>{fmt_rub(top['rub'])} ₽</b> вместо {fmt_rub(top_base_rub)} ₽.\n"
-                "Все каналы резерва останутся у тебя навсегда без каких-либо доплат.\n"
+                f"{heading}\n"
+                f"Бессрочный доступ <b>«{top_title}»</b> обойдётся в "
+                f"<b>{fmt_rub(top['rub'])} ₽</b> вместо {fmt_rub(top_base_rub)} ₽.\n"
+                f"{unjoined_note}"
                 "👇 <b>Забрать доступ навсегда:</b>"
             )
-            if await send_campaign(bot, db, row['user_id'], 'post_join', text, kb(*_upgrade_offer_buttons(offers))):
+            buttons = list(_upgrade_offer_buttons(offers))
+            if row.get('not_joined_yet'):
+                buttons.append((cb('🔓 Мои доступы', 'accesses'),))
+            if await send_campaign(bot, db, row['user_id'], claimed, text, kb(*buttons)):
                 sent += 1
 
-        # 2) ~3 hours BEFORE pass/trial expiry (Loss Aversion)
+        if not include_pre_expiry:
+            return sent
+
+        # Short passes get a 3h notice. Longer passes get a day to decide.
         pre_expiry_rows = await db.read(
-            """SELECT p.id, p.user_id, p.title
+            f"""SELECT p.id, p.user_id, p.title, p.expires_at
                FROM purchases p
                JOIN users u ON u.user_id=p.user_id
                JOIN orders o ON o.id=p.order_id
-               LEFT JOIN tariffs t ON t.id=p.tariff_id
-               WHERE COALESCE(u.broadcast_opt_out, 0)=0
-                 AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-                 AND o.order_kind='tariff'
-                 AND o.duration_days BETWEEN 1 AND 3
-                 AND p.revoked_by_admin=0
-                 AND p.pre_expiry_upsell_sent=0
-                 AND p.expires_at IS NOT NULL AND p.expires_at>? AND p.expires_at<=?
+               WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                 AND o.order_kind IN ('tariff', 'micro_offer') AND o.duration_days>0
+                 AND p.revoked_by_admin=0 AND p.pre_expiry_upsell_sent=0
+                 AND {marketing_ready_sql('u.user_id')}
+                 AND p.expires_at>? AND p.expires_at<=CASE WHEN o.duration_days<=3 THEN ? ELSE ? END
+                 AND NOT EXISTS (
+                     SELECT 1 FROM purchases renewed
+                     JOIN orders renewal ON renewal.id=renewed.order_id
+                     WHERE renewed.user_id=p.user_id AND renewed.tariff_id=p.tariff_id
+                       AND renewed.revoked_by_admin=0 AND renewal.status='paid' AND renewal.refund_requested_at IS NULL
+                       AND (renewed.expires_at>p.expires_at OR renewed.expires_at IS NULL)
+                 )
                ORDER BY p.expires_at ASC
                LIMIT ?""",
-            (current, pre_expiry_cutoff, limit),
+            (current, pre_expiry_cutoff, in_seconds(long_pass_expiry_window_seconds), limit),
             many=True,
         )
         for row in pre_expiry_rows:
-            if await _is_broadcast_opted_out(db, row['user_id']):
-                continue
-            claimed = await db.execute(
+            claimed = await claim_marketing_touch(
+                db, row['user_id'], 'pre_expiry',
                 'UPDATE purchases SET pre_expiry_upsell_sent=1 WHERE id=? AND pre_expiry_upsell_sent=0',
                 (row['id'],),
             )
             if not claimed:
                 continue
+            has_active_cover = await db.read(
+                """SELECT 1 FROM purchases p2
+                   JOIN orders o2 ON o2.id=p2.order_id
+                   LEFT JOIN tariffs t2 ON t2.id=p2.tariff_id
+                   WHERE p2.user_id=? AND p2.id!=?
+                     AND p2.revoked_by_admin=0
+                     AND o2.status='paid' AND o2.refund_requested_at IS NULL
+                     AND (p2.expires_at IS NULL OR p2.expires_at>?)
+                     AND (
+                         CASE LOWER(COALESCE(t2.tier, ''))
+                             WHEN 'ultra' THEN 1
+                             WHEN 'diamond' THEN 1
+                             WHEN 'regular' THEN (
+                                 CASE WHEN p2.expires_at IS NULL AND (
+                                     UPPER(p2.title) LIKE '%BLACK%'
+                                     OR COALESCE(t2.rub, o2.amount_rub, 0) >= 2490
+                                 ) THEN 1 ELSE 0 END
+                             )
+                             ELSE (
+                                 UNICODE_UPPER(p2.title) LIKE '%ULTRA%'
+                                 OR UNICODE_UPPER(p2.title) LIKE '%DIAMOND%'
+                                 OR UNICODE_UPPER(p2.title) LIKE '%VIP MAX%'
+                                 OR REPLACE(UNICODE_UPPER(p2.title), 'Ё', 'Е') LIKE '%ВСЕ СРАЗУ%'
+                                 OR (p2.expires_at IS NULL AND (
+                                     UPPER(p2.title) LIKE '%BLACK%'
+                                     OR COALESCE(t2.rub, o2.amount_rub, 0) >= 2490
+                                 ))
+                             )
+                         END = 1
+                     )
+                   LIMIT 1""",
+                (row['user_id'], row['id'], current),
+            )
+            if has_active_cover:
+                await discard_marketing_touch(db, claimed)
+                continue
             offers = await shop.upgrade_offers(row['user_id'])
             if not offers:
+                await discard_marketing_touch(db, claimed)
                 continue
             top = next((item for item in offers if item['kind'] == 'ULTRA'), offers[0])
-            text = (
-                f"⏳ <b>Твой пропуск в {esc(row['title'])} истекает через 3 часа</b>\n"
-                "После этого ссылка будет деактивирована.\n"
-                f"💡 Чтобы не терять доступ и открыть остальные 3 канала со скидкой за прошлую оплату — "
-                f"обновись до <b>«{esc(top['tariff']['title'])}» навсегда</b>:"
+            remaining = remaining_time_label(row['expires_at'])
+            if not remaining:
+                await discard_marketing_touch(db, claimed)
+                continue
+            credit_note = (
+                '' if top.get('fixed_price') else
+                f" с зачётом <b>{fmt_rub(top['saved_rub'])} ₽</b> из прошлых оплат"
             )
-            if await send_campaign(bot, db, row['user_id'], 'pre_expiry', text, kb(*_upgrade_offer_buttons(offers))):
+            text = (
+                f"⏳ <b>Твой пропуск в «{esc(row['title'])}» истекает через {remaining}</b>\n"
+                f"💡 Бессрочный пакет <b>«{esc(top['tariff']['title'])}»</b>{credit_note}. "
+                f"Доплата — <b>{fmt_rub(top['rub'])} ₽</b>."
+            )
+            if await send_campaign(bot, db, row['user_id'], claimed, text, kb(*_upgrade_offer_buttons(offers))):
                 sent += 1
     return sent
 
@@ -748,55 +1010,72 @@ async def dispatch_cold_start_nudges(
     max_age_seconds: int = 3 * 3600,
     limit: int = 15,
 ) -> int:
-    """Nudge cold /start leads who opened zero tariff cards after 20 minutes while impulse is still warm."""
+    """Nudge cold /start leads who opened zero tariff cards after 20 minutes."""
+    if (await db.setting('cold_nudge_enabled') or {}).get('value') == '0':
+        return 0
     min_age = in_seconds(-min_age_seconds)
     max_age = in_seconds(-max_age_seconds)
     sent = 0
     async with _lock_for(db):
         rows = await db.read(
-            """SELECT u.user_id, u.name
+            f"""SELECT u.user_id, u.name, COALESCE(u.is_premium, 0) AS is_premium
                FROM users u
-               WHERE COALESCE(u.broadcast_opt_out, 0)=0
+               WHERE {marketing_ready_sql('u.user_id')}
                  AND COALESCE(u.cold_nudge_sent, 0)=0
                  AND COALESCE(u.promo_push_sent, 0)=0
+                 AND (u.promo_push_retry_at IS NULL OR u.promo_push_retry_at<=?)
                  AND u.last_viewed_tariff_id IS NULL
                  AND u.first_start_at IS NOT NULL
                  AND u.first_start_at BETWEEN ? AND ?
                  AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.user_id)
                ORDER BY u.first_start_at ASC, u.user_id
                LIMIT ?""",
-            (max_age, min_age, limit),
+            (now(), max_age, min_age, limit),
             many=True,
         )
         if not rows:
             return 0
         catalogs = await shop.catalogs()
-        entry = await _find_entry_tariff(shop)
         ultra = _find_ultra_tariff(catalogs)
-        if not entry and not ultra:
-            return 0
+        by_id = {tariff['id']: tariff for tariff in catalogs if tariff_is_available(tariff)}
+        featured = [by_id[tariff_id] for tariff_id in (5, 1) if tariff_id in by_id]
         for row in rows:
-            if await _is_broadcast_opted_out(db, row['user_id']):
+            is_prem = bool(row.get('is_premium'))
+            if not featured and not (is_prem and ultra):
                 continue
-            claimed = await db.execute(
+            claimed = await claim_marketing_touch(
+                db, row['user_id'], 'cold_nudge',
                 """UPDATE users SET cold_nudge_sent=1
-                   WHERE user_id=? AND COALESCE(cold_nudge_sent, 0)=0 AND last_viewed_tariff_id IS NULL""",
-                (row['user_id'],),
+                   WHERE user_id=? AND cold_nudge_sent=0 AND promo_push_sent=0
+                     AND (promo_push_retry_at IS NULL OR promo_push_retry_at<=?)
+                     AND last_viewed_tariff_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.user_id=users.user_id)""",
+                (row['user_id'], now()),
             )
             if not claimed:
                 continue
+            user_name = esc(row['name']) if row.get('name') else 'друг'
             buttons: list[tuple] = []
-            lines = ['👋 <b>Не определился с разделом?</b>', 'Вот варианты доступа:']
-            featured = {tariff['id']: tariff for tariff in (entry, ultra) if tariff}
-            for tariff in featured.values():
-                rub, _, _ = await shop.user_price(row['user_id'], tariff)
-                name = button_tariff_name(tariff['title'])
-                label = f"{name} · {fmt_rub(rub)} ₽"
-                style = 'success' if tariff is ultra else None
-                buttons.append((cb(label, f"pay_options:{tariff['id']}", style=style),))
-                lines.append(f"• <b>{esc(tariff['title'])}</b> — {fmt_rub(rub)} ₽")
-            buttons.append((cb('📂 Открыть полный каталог', 'catalog'),))
-            text = '\n'.join(lines)
-            if await send_campaign(bot, db, row['user_id'], 'cold_nudge', text, kb(*buttons)):
+            if is_prem and ultra:
+                rub, stars, _ = await shop.user_price(row['user_id'], ultra)
+                text = (
+                    f"⭐️ <b>{user_name}, рекомендуем полный доступ ко всей базе</b>\n\n"
+                    f"👑 <b>{esc(ultra['title'])}</b> · {duration_phrase(ultra['duration_days'])}.\n\n"
+                    f"⚡ Разовая оплата: <b>{fmt_rub(rub)} ₽</b> (или {stars} ⭐)."
+                )
+                buttons.append((cb(f"🔥 Забрать «ВСЁ СРАЗУ» · {fmt_rub(rub)} ₽", f"tariff:{ultra['id']}", style='success'),))
+                buttons.append((cb('📂 Открыть полный каталог', 'catalog'),))
+            else:
+                lines = ['👋 <b>Не определился с разделом?</b>', 'Вот варианты доступа:']
+                for tariff in featured:
+                    rub, _, _ = await shop.user_price(row['user_id'], tariff)
+                    name = button_tariff_name(tariff['title'])
+                    label = f"{name} · {fmt_rub(rub)} ₽"
+                    style = 'success' if tariff['id'] == 5 else None
+                    buttons.append((cb(label, f"tariff:{tariff['id']}", style=style),))
+                    lines.append(f"• <b>{esc(tariff['title'])}</b> — {fmt_rub(rub)} ₽")
+                buttons.append((cb('📂 Открыть полный каталог', 'catalog'),))
+                text = '\n'.join(lines)
+            if await send_campaign(bot, db, row['user_id'], claimed, text, kb(*buttons)):
                 sent += 1
     return sent

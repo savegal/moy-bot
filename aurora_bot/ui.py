@@ -9,16 +9,22 @@ import re
 from typing import Literal
 from urllib.parse import urlparse
 
-from aiogram.exceptions import TelegramBadRequest
+from aiogram import Bot
+from aiogram.client.default import Default
+from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
+from aiogram.methods import EditMessageText, SendAnimation, SendMessage, SendPhoto, SendRichMessage, SendVideo
 from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton,
+    InputFile, InputMediaAnimation, InputMediaPhoto, InputMediaVideo, InputRichMessage, InputRichMessageMedia,
     ReplyKeyboardMarkup, KeyboardButton, Message,
 )
 
 from .db import DEFAULT_PROJECT_NAME, Database, DEFAULT_SETTINGS
-from .service import channels_of, tariff_tier_kind
+from .service import channels_of
+from .storefront import INLINE_LAYOUT, storefront_layout_for
 
 MENU_CATALOG = '📂 Каталог фуллов'
+MENU_HOME = '🏠 Главное меню'
 MENU_ACCESS = '🔓 Мои доступы'
 MENU_REVIEWS = '⭐ Отзывы и обновления'
 MENU_HELP = '💬 Помощь / Промо'
@@ -30,7 +36,7 @@ MENU_INFO = '💎 Гарантии клуба'
 MENU_STATS_PREFIX = '🔥 Live-покупки'
 
 _MENU_EXACT_ITEMS = frozenset({
-    MENU_CATALOG, MENU_ACCESS, MENU_REVIEWS, MENU_HELP,
+    MENU_HOME, MENU_CATALOG, MENU_ACCESS, MENU_REVIEWS, MENU_HELP,
     MENU_LEGACY_CATALOG, MENU_PROFILE, MENU_HELP_SIMPLE, MENU_INFO,
     '📂 Каталог фуллов', '🔓 Мои доступы', '⭐ Отзывы и обновления', '💬 Помощь / Промо',
     '🔞 Каталог фуллов', '👤 Профиль / Промокод', '💬 Помощь / Отзывы', '💎 Гарантии клуба',
@@ -65,6 +71,14 @@ async def rendered_section(db: Database, key: str, **values: str) -> dict:
     return {**row, 'value': content}
 
 
+def display_date(value: str | None) -> str:
+    date = (value or '')[:10]
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
+        return '—'
+    year, month, day = date.split('-')
+    return f'{day}.{month}.{year}'
+
+
 def duration(days: int) -> str:
     return f'{days} дн.' if days else 'НАВСЕГДА'
 
@@ -89,6 +103,15 @@ def tariff_view_media(tariff: dict, *, details: bool = False) -> tuple[str, str]
 def fmt_rub(amount: int | float) -> str:
     """Format RUB amount with space thousands separators for scannable buttons."""
     return f'{int(amount):,}'.replace(',', ' ')
+
+
+def fmt_money(amount: int | float) -> str:
+    """Format RUB amount keeping decimals only when non-integer."""
+    rounded = round(float(amount or 0), 2)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return fmt_rub(round(rounded))
+    whole, _, frac = f'{rounded:,.2f}'.partition('.')
+    return f"{whole.replace(',', ' ')}.{frac.rstrip('0')}"
 
 
 def _utf16_len(text: str) -> int:
@@ -199,77 +222,77 @@ def button_tariff_name(title: str | None, fallback: str = 'тариф', max_len:
     return short_tariff_name(clean or title, fallback, max_len=max_len)
 
 
-def _conversion_nudge(tariff: dict, rub_price: int | None, upgrade: dict | None,
-                      *, allow_vip_nudge: bool = True) -> str:
-    """Return empty string; 2026 texts integrate hints into descriptions directly."""
-    del tariff, rub_price, upgrade, allow_vip_nudge
+def channel_entry_label(title: str | None, *, fallback: str = '🔗 Войти в канал',
+                        prefix: str = '🔗 Войти · ', max_len: int = 28) -> str:
+    """Format an inline button label for entering or refreshing a specific paid channel."""
+    clean = ' '.join((title or '').split()).strip()
+    if not clean:
+        return fallback
+    return f'{prefix}{short_tariff_name(clean, max_len=max_len)}'
+
+
+def _ultra_price_anchor(tariff: dict, rub: int | None, separate_rub: int | None) -> str:
+    if tariff.get('tier') == 'ultra' and rub and separate_rub and separate_rub > rub:
+        return f' <s>{fmt_rub(separate_rub)} ₽</s> по отдельности'
     return ''
 
 
-def product_text(tariff: dict, stars: int, *, buyers: int | None = None, promo: str = '',
+def product_text(tariff: dict, stars: int, *, details: bool = False, promo: str = '',
                  rub: int | None = None, upgrade: dict | None = None,
-                 allow_vip_nudge: bool = True, project_name: str = DEFAULT_PROJECT_NAME) -> str:
+                 allow_vip_nudge: bool = True, project_name: str = DEFAULT_PROJECT_NAME,
+                 separate_rub: int | None = None) -> str:
     del allow_vip_nudge
-    details = buyers is None
     title = esc(tariff['title'])
-    heading = f'👀 <b>Что внутри «{title}»?</b>' if details else f'🔐 <b>{title}</b>'
-    description_key = 'preview_description' if details else 'description'
-    description = (tariff.get(description_key) or '').strip().replace('{project_name}', project_name)
+    heading = f'<b>Что внутри</b>\n{title}' if details else f'<b>{title}</b>'
+    description = tariff_description(tariff, details=details, project_name=project_name)
     blocks = [heading]
     if description:
         blocks.append(f'<blockquote>{esc(description)}</blockquote>')
 
-    term = duration(tariff.get('duration_days', 0))
-    rub_price = tariff.get('rub') if rub is None else rub
+    final_rub = tariff.get('rub') if rub is None else rub
+    final_stars = stars
+    if upgrade:
+        final_rub, final_stars = upgrade['rub'], upgrade['stars']
+    payment = f'{fmt_rub(final_stars)} ⭐'
+    if final_rub:
+        payment = f'{fmt_rub(final_rub)} ₽ или {payment}'
+    payment = f'<b>{payment}</b>'
+    anchor = _ultra_price_anchor(tariff, final_rub, separate_rub)
+    if anchor:
+        payment = f'<b>{fmt_rub(final_rub)} ₽</b>{anchor} или <b>{fmt_rub(final_stars)} ⭐</b>'
+    price_lines = [
+        f"Срок доступа · <b>{duration_phrase(tariff.get('duration_days'))}</b>",
+        f"{'Цена апгрейда' if upgrade else 'Стоимость'} · {payment}",
+    ]
     base_rub = tariff.get('rub')
     base_stars = tariff.get('stars', stars)
-
-    if upgrade:
-        applied_credit = upgrade.get('saved_rub', upgrade.get('credit_rub', 0))
-        price = (
-            f'🕘 Доступ: <b>{term}</b>\n'
-            f'💳 Обычная цена: <s>{base_stars} Stars (~{fmt_rub(base_rub)} ₽)</s>\n'
-            f"⚡ <b>Цена апгрейда: {fmt_rub(upgrade['rub'])} ₽</b> <i>(или {upgrade['stars']} ⭐)</i>\n"
-            f'💡 Твоя оплата за предыдущий раздел зачтена (скидка {fmt_rub(applied_credit)} ₽)'
-        )
-    else:
-        if promo and rub_price:
-            if base_rub and base_rub > rub_price:
-                price = (
-                    f'🕘 Доступ: <b>{term}</b>\n'
-                    f'💳 Стоимость: <b>{fmt_rub(rub_price)} ₽</b> <i>(или {stars} ⭐)</i> <s>{fmt_rub(base_rub)} ₽</s>\n'
-                    f'🏷 Промокод <b>{esc(promo)}</b>'
-                )
-            else:
-                price = (
-                    f'🕘 Доступ: <b>{term}</b>\n'
-                    f'💳 Стоимость: <b>{fmt_rub(rub_price)} ₽</b> <i>(или {stars} ⭐)</i>\n'
-                    f'🏷 Промокод <b>{esc(promo)}</b>'
-                )
-        elif rub_price:
-            price = (
-                f'🕘 Доступ: <b>{term}</b>\n'
-                f'💳 Стоимость: <b>{fmt_rub(rub_price)} ₽</b> <i>(или {stars} ⭐)</i>'
-            )
+    if upgrade or promo:
+        if final_rub and base_rub and base_rub > final_rub:
+            price_lines.append(f'Обычная цена · <s>{fmt_rub(base_rub)} ₽ или {fmt_rub(base_stars)} ⭐</s>')
+        elif base_stars > final_stars:
+            price_lines.append(f'Обычная цена · <s>{fmt_rub(base_stars)} ⭐</s>')
+        if upgrade:
+            credit = upgrade.get('saved_rub', upgrade.get('credit_rub', 0))
+            label = 'Скидка после покупки' if upgrade.get('fixed_price') else 'Зачтено из прошлых оплат'
+            price_lines.append(f'{label} · <b>{fmt_rub(credit)} ₽</b>')
         else:
-            price = (
-                f'🕘 Доступ: <b>{term}</b>\n'
-                f'💳 Стоимость: <b>{stars} ⭐</b>'
-            )
-            if promo:
-                price += f'\n🏷 Промокод <b>{esc(promo)}</b>'
-    blocks.append(price)
-
-    if buyers is not None:
-        count = f'{buyers:,}'.replace(',', ' ')
-        blocks.append(f'👥 Внутри уже: <b>{count} чел.</b>')
-
-    if details:
-        blocks.append('⚡ Ссылка в закрытый канал приходит сразу после оплаты.')
-    else:
-        blocks.append('⚡ Ссылка в чат за 5 секунд · Разовая оплата без подписок')
-
+            price_lines.append(f'Промокод · <code>{esc(promo)}</code>')
+    blocks.append('\n'.join(price_lines))
+    blocks.append(product_delivery_note(tariff))
     return '\n\n'.join(blocks)
+
+
+def product_delivery_note(tariff: dict) -> str:
+    if tariff.get('allow_no_channel') and not tariff_channel_count(tariff):
+        return 'Разовая оплата · покупка появится в «Моих покупках»'
+    return 'Разовая оплата · ссылка появится в «Моих доступах»'
+
+
+def has_tariff_preview(tariff: dict) -> bool:
+    description = (tariff.get('description') or '').strip()
+    preview = (tariff.get('preview_description') or '').strip()
+    return bool((preview and preview != description)
+                or tariff_view_media(tariff, details=True) != tariff_view_media(tariff))
 
 
 def kb(*rows) -> InlineKeyboardMarkup:
@@ -296,20 +319,8 @@ def is_https_url(value: str) -> bool:
         return False
 
 
-def menu(project_name: str = DEFAULT_PROJECT_NAME, *, show_reviews: bool = True,
-         show_help: bool = True) -> ReplyKeyboardMarkup:
-    del project_name
-    second_row = []
-    if show_reviews:
-        second_row.append(KeyboardButton(text=MENU_REVIEWS))
-    if show_help:
-        second_row.append(KeyboardButton(text=MENU_HELP))
-    rows = [
-        [KeyboardButton(text=MENU_CATALOG, style='success'), KeyboardButton(text=MENU_ACCESS)],
-    ]
-    if second_row:
-        rows.append(second_row)
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
+def menu() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=MENU_HOME)]], resize_keyboard=True, is_persistent=True)
 
 
 class _PlainHTML(HTMLParser):
@@ -464,10 +475,257 @@ async def send_text(sender, content: str, markup=None, **kwargs):
     return result
 
 
-async def send_section(message: Message, row: dict | None, markup=None, fallback: str = ''):
+def rich_paragraphs(content: str) -> str:
+    if not content:
+        return ''
+    # Quotes and code are blocks in rich HTML. Keep them outside paragraphs and
+    # avoid inserting paragraph breaks into multi-line bold text or links.
+    content = re.sub(r'<span\s+class=["\']tg-spoiler["\']\s*>', '<tg-spoiler>', content, flags=re.I)
+    content = re.sub(r'</span\s*>', '</tg-spoiler>', content, flags=re.I)
+    blocks = re.split(r'(<(?:blockquote|pre)\b[^>]*>.*?</(?:blockquote|pre)\s*>)', content,
+                      flags=re.I | re.S)
+    result = []
+    for index, block in enumerate(blocks):
+        if not block.strip():
+            continue
+        if index % 2:
+            html_block = block if block.lower().startswith('<pre') else block.replace('\n', '<br>')
+        else:
+            html_block = '<p>' + block.strip().replace('\n', '<br>') + '</p>'
+        result.append(html_block)
+    return ''.join(result)
+
+
+def rich_section_heading(content: str, default: str) -> tuple[str, str]:
+    """Use a configured standalone title as the Rich heading."""
+    first, _, rest = content.partition('\n\n')
+    title = re.fullmatch(r'([^<>\n]*)<b>([^<>\n]+)</b>([^<>\n]*)', first.strip())
+    if title:
+        return f"<h2>{''.join(title.groups()).strip()}</h2>", rest
+    return f'<h2>{esc(default)}</h2>', content
+
+
+def rich_table(rows: list[tuple[str, str | int]]) -> str:
+    cells = ''.join(f'<tr><td>{esc(label)}</td><td><b>{html.escape(str(value))}</b></td></tr>'
+                    for label, value in rows)
+    return f'<table bordered compact>{cells}</table>'
+
+
+def rich_media(media_id: str | InputFile, media_type: str, key: str):
+    if not media_id or media_type not in MEDIA_TYPES:
+        return '', None
+    media_class = {'photo': InputMediaPhoto, 'video': InputMediaVideo, 'animation': InputMediaAnimation}[media_type]
+    if media_type == 'photo':
+        tag = f'<img src="tg://photo?id={key}"/>'
+    else:
+        tag = f'<video src="tg://video?id={key}"></video>'
+    return tag, InputRichMessageMedia(id=key, media=media_class(media=media_id))
+
+
+def tariff_description(tariff: dict, *, details: bool, project_name: str) -> str:
+    preview = (tariff.get('preview_description') or '').strip() if details else ''
+    description = preview or (tariff.get('description') or '').strip()
+    return description.replace('{project_name}', project_name)
+
+
+async def send_rich_card(message: Message, content: str, markup=None, media=(), *, edit: bool = False) -> bool:
+    if not isinstance(message, Message) or message.bot is None:
+        return False
+    inline = storefront_layout_for(message.chat.id) == INLINE_LAYOUT
+    rich = build_rich_post(content, None if inline else markup, media)
+    if rich is None:
+        return False
+    reply_markup = markup if inline else None
+    # Edit a card in place only when its keyboard is already in the selected format.
+    if edit and message.rich_message and bool(message.reply_markup) == bool(reply_markup):
+        try:
+            await message.edit_text(rich_message=rich, reply_markup=reply_markup, parse_mode=None)
+            return True
+        except (TelegramBadRequest, TelegramNotFound) as exc:
+            if 'message is not modified' in exc.message.lower():
+                return True
+    try:
+        await message.bot.send_rich_message(chat_id=message.chat.id, rich_message=rich,
+                                            reply_markup=reply_markup,
+                                            message_thread_id=message.message_thread_id if message.is_topic_message else None,
+                                            business_connection_id=message.business_connection_id)
+    except (TelegramBadRequest, TelegramNotFound):
+        return False
+    return True
+
+
+def rich_button_rows(markup: InlineKeyboardMarkup | None) -> str | None:
+    """Convert supported actions to Telegram button blocks without losing actions in fallback."""
+    if markup is None:
+        return ''
+    rows = []
+    for row in markup.inline_keyboard:
+        if not row:
+            continue
+        if len(row) > 8:
+            return None
+        buttons = []
+        for button in row:
+            if button.callback_data is not None:
+                attrs = f'type="callback_data" data="{esc(button.callback_data)}"'
+            elif button.url is not None:
+                attrs = f'type="url" url="{esc(button.url)}"'
+            elif button.copy_text is not None:
+                attrs = f'type="copy_text" text="{esc(button.copy_text.text)}"'
+            else:
+                return None
+            if button.style:
+                attrs += f' style="{esc(button.style)}"'
+            icon = (f'<tg-emoji emoji-id="{esc(button.icon_custom_emoji_id)}">▫️</tg-emoji> '
+                    if button.icon_custom_emoji_id else '')
+            buttons.append(f'<tg-button {attrs}>{icon}{esc(button.text)}</tg-button>')
+        rows.append('<tg-button-row>' + ''.join(buttons) + '</tg-button-row>')
+    return ''.join(rows)
+
+
+def build_rich_post(content: str, markup=None, media=()) -> InputRichMessage | None:
+    buttons = rich_button_rows(markup)
+    if buttons is None:
+        return None
+    return InputRichMessage(html=content + buttons, media=list(media) or None)
+
+
+_POST_MEDIA = {SendPhoto: 'photo', SendVideo: 'video', SendAnimation: 'animation'}
+_POST_DELIVERY_FIELDS = (
+    'chat_id', 'business_connection_id', 'message_thread_id', 'direct_messages_topic_id', 'disable_notification',
+    'protect_content', 'allow_paid_broadcast', 'message_effect_id', 'suggested_post_parameters', 'reply_parameters',
+    'ephemeral_message_parameters',
+)
+
+
+def _as_rich_post(bot: Bot, method):
+    if not isinstance(method, (SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation)):
+        return None
+    if not isinstance(method.reply_markup, InlineKeyboardMarkup):
+        return None
+    buttons = rich_button_rows(method.reply_markup)
+    if not buttons:
+        return None
+    mode = method.parse_mode
+    if isinstance(mode, Default):
+        mode = bot.default[mode.name]
+    if mode not in ('HTML', None):
+        return None
+
+    media_type = _POST_MEDIA.get(type(method))
+    tag, media = '', None
+    if media_type:
+        if any(getattr(method, field, None) for field in (
+            'caption_entities', 'has_spoiler', 'thumbnail', 'cover', 'start_timestamp',
+        )):
+            return None
+        tag, media = rich_media(getattr(method, media_type), media_type, 'post_media')
+        content = method.caption or ''
+    else:
+        if method.entities or getattr(method, 'rich_message', None):
+            return None
+        content = method.text or ''
+    content = rich_paragraphs(content if mode == 'HTML' else esc(content))
+    caption_above = getattr(method, 'show_caption_above_media', None)
+    if isinstance(caption_above, Default):
+        caption_above = bot.default[caption_above.name]
+    if caption_above:
+        body = content + tag
+    else:
+        body = tag + content
+    rich = InputRichMessage(html=body + buttons, media=[media] if media else None)
+
+    if isinstance(method, EditMessageText):
+        return EditMessageText(chat_id=method.chat_id, message_id=method.message_id,
+                               inline_message_id=method.inline_message_id,
+                               business_connection_id=method.business_connection_id,
+                               rich_message=rich, parse_mode=None)
+    if any(getattr(method, field, None) for field in (
+        'receiver_user_id', 'callback_query_id', 'reply_to_message_id', 'allow_sending_without_reply',
+    )):
+        return None
+    return SendRichMessage(rich_message=rich, **{key: getattr(method, key) for key in _POST_DELIVERY_FIELDS})
+
+
+async def embed_post_buttons(make_request, bot: Bot, method, **kwargs):
+    """Use native post buttons for standard sends and edits, with a compatible fallback."""
+    if storefront_layout_for(getattr(method, 'chat_id', None)) == INLINE_LAYOUT:
+        return await make_request(bot, method, **kwargs)
+    rich = _as_rich_post(bot, method)
+    if rich is not None:
+        try:
+            return await make_request(bot, rich, **kwargs)
+        except (TelegramBadRequest, TelegramNotFound) as exc:
+            if 'message is not modified' in exc.message.lower():
+                raise
+    return await make_request(bot, method, **kwargs)
+
+
+def tariff_section(tariff: dict, stars: int, *, details: bool, rub: int, promo: str = '',
+                   upgrade: dict | None = None, project_name: str, separate_rub: int | None = None,
+                   inline: bool = False) -> dict:
+    final_rub = upgrade['rub'] if upgrade else rub
+    final_stars = upgrade['stars'] if upgrade else stars
+    text = product_text(tariff, stars, details=details, promo=promo, rub=rub, upgrade=upgrade,
+                        project_name=project_name, separate_rub=separate_rub)
+    anchor = _ultra_price_anchor(tariff, final_rub, separate_rub)
+    media_id, media_type = tariff_view_media(tariff, details=details)
+    facts = [
+        ('Срок доступа' if inline else 'Срок', duration_phrase(tariff['duration_days'])),
+        ('Telegram Stars' if inline else 'Stars', f'{fmt_rub(final_stars)} ⭐'),
+    ]
+    if final_rub and (inline or not anchor):
+        price_label = ('Цена апгрейда' if upgrade else 'Стоимость') if inline else 'Цена'
+        facts.insert(1, (price_label, f'{fmt_rub(final_rub)} ₽'))
+    if upgrade:
+        label = 'Скидка после покупки' if upgrade.get('fixed_price') else 'Зачтено'
+        facts.append((label, f'{fmt_rub(upgrade.get("saved_rub", upgrade["credit_rub"]))} ₽'))
+    elif promo:
+        facts.append(('Промокод', promo))
+    description = tariff_description(tariff, details=details, project_name=project_name)
+    title = esc(tariff['title'])
+    rich_html = f'<h2>Что внутри</h2><p><b>{title}</b></p>' if details else f'<h2>{title}</h2>'
+    if description:
+        if inline:
+            formatted = esc(description).replace('\n', '<br>')
+            expandable = ' expandable' if not details and (len(description) > 300 or description.count('\n') >= 6) else ''
+            rich_html += f'<blockquote{expandable}>{formatted}</blockquote>'
+        else:
+            rich_html += rich_paragraphs(esc(description))
+    if anchor and not inline:
+        price_label = 'Цена апгрейда' if upgrade else 'Цена'
+        rich_html += f'<p>{price_label} · <b>{fmt_rub(final_rub)} ₽</b>{anchor}</p>'
+    rich_html += rich_table(facts)
+    if anchor and inline:
+        rich_html += f'<p>{anchor.strip()}</p>'
+    base_rub = tariff.get('rub')
+    base_stars = tariff.get('stars', stars)
+    if (upgrade or promo) and final_rub and base_rub and base_rub > final_rub:
+        rich_html += f'<p>Обычная цена · <s>{fmt_rub(base_rub)} ₽ или {fmt_rub(base_stars)} ⭐</s></p>'
+    elif (upgrade or promo) and base_stars > final_stars:
+        rich_html += f'<p>Обычная цена · <s>{fmt_rub(base_stars)} ⭐</s></p>'
+    delivery = esc(product_delivery_note(tariff))
+    rich_html += f'<blockquote>{delivery}</blockquote>' if inline else f'<footer>{delivery}</footer>'
+    return {'value': text, 'media_id': media_id, 'media_type': media_type,
+            'rich_html': rich_html, 'edit_rich': True}
+
+
+async def send_section(message: Message, row: dict | None, markup=None, fallback: str = '', *,
+                       rich_markup: InlineKeyboardMarkup | None = None):
     content = (row or {}).get('value') or fallback or 'Раздел временно не заполнен.'
     media_id = (row or {}).get('media_id', '')
     media_type = (row or {}).get('media_type', '')
+    inline = storefront_layout_for(getattr(getattr(message, 'chat', None), 'id', None)) == INLINE_LAYOUT
+    rich_buttons = markup if inline or rich_markup is None else rich_markup
+    media = None
+    if row and (row.get('rich_html') or rich_buttons):
+        tag, media = rich_media(media_id, media_type, 'cover')
+        body = row.get('rich_html') or rich_paragraphs(content)
+        if await send_rich_card(message, tag + body, rich_buttons, [media] if media else (),
+                                edit=bool(row.get('edit_rich'))):
+            return
+        if media and not inline and await send_rich_card(message, body, rich_buttons, edit=bool(row.get('edit_rich'))):
+            return
     # Telegram caption supports <= 1024 chars; send HTML text separately for long sections.
     if media_id and media_type in MEDIA_TYPES:
         caption = content if len(content.encode('utf-16-le')) // 2 <= 950 else None
@@ -487,6 +745,8 @@ async def send_section(message: Message, row: dict | None, markup=None, fallback
         else:
             if caption is not None:
                 return
+    if inline and media and await send_rich_card(message, body, rich_buttons):
+        return
     return await send_text(message.answer, content, markup=markup)
 
 

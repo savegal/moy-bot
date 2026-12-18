@@ -9,18 +9,18 @@ from unittest.mock import AsyncMock, patch
 
 from aiogram.types import Message
 
-from aurora_bot.db import Database, DEFAULT_SETTINGS
+from aurora_bot.db import Database, DEFAULT_SETTINGS, in_seconds
 from aurora_bot.service import Shop
 from aurora_bot.legal import get_terms_of_service, get_privacy_policy
 from aurora_bot.ui import (
     button_tariff_name, menu, duration, product_text, rendered_section, validate_section_html,
-    MENU_CATALOG, MENU_ACCESS, MENU_REVIEWS, MENU_PROFILE, MENU_HELP, MENU_INFO,
+    MENU_HOME,
 )
 from aurora_bot.handlers_user import (
-    get_live_recent_purchases, info_message, promo_finish, render_help_message,
+    info_message, promo_finish, render_help_message,
     show_catalog, tariff_card, tariff_preview,
 )
-from aurora_bot.live_stats import get_live_tariff_buyers
+from aurora_bot.live_stats import get_live_recent_purchases, get_live_tariff_buyers
 
 
 class LegalDocumentTests(unittest.TestCase):
@@ -44,19 +44,9 @@ class LegalDocumentTests(unittest.TestCase):
 
 class MenuAndUITests(unittest.TestCase):
     def test_menu_structure_and_emojis(self):
-        kb = menu("LuxuryHub")
-        buttons = [[b.text for b in row] for row in kb.keyboard]
-        self.assertEqual(len(buttons), 2)
-        self.assertEqual(buttons[0], [MENU_CATALOG, MENU_ACCESS])
-        self.assertEqual(buttons[1], [MENU_REVIEWS, MENU_HELP])
-        self.assertEqual([[b.style for b in row] for row in kb.keyboard],
-                         [['success', None], [None, None]])
-
-        kb_no_help = menu("LuxuryHub", show_help=False)
-        self.assertEqual(
-            [[b.text for b in row] for row in kb_no_help.keyboard],
-            [[MENU_CATALOG, MENU_ACCESS], [MENU_REVIEWS]],
-        )
+        markup = menu()
+        self.assertEqual([[b.text for b in row] for row in markup.keyboard], [[MENU_HOME]])
+        self.assertTrue(markup.resize_keyboard)
 
     def test_duration_forever(self):
         self.assertEqual(duration(0), "НАВСЕГДА")
@@ -138,8 +128,8 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
                 await handler(call, self.shop)
                 content = send.call_args.args[1]['value']
                 self.assertIn('21 ⭐', content)
-                self.assertIn('<b>40 ₽</b>', content)
-                self.assertIn('<s>190 ₽</s>', content)
+                self.assertIn('<b>40 ₽ или 21 ⭐</b>', content)
+                self.assertIn('<s>190 ₽ или 99 ⭐</s>', content)
                 self.assertNotIn('(~190 ₽)', content)
 
     async def test_statistics_exclude_legacy_fake_sales_and_manual_grants(self):
@@ -154,9 +144,11 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["recent_purchases"], [])
         self.assertEqual(await self.shop.tariff_buyers_count(3), 0)
 
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), grant['id']))
         for charge in ('one', 'two'):
             order = await self.shop.create_order(1, 3, 'stars')
             await self.shop.settle(order['id'], 'stars', charge_id=charge)
+            await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), order['id']))
         self.assertEqual(await self.shop.tariff_buyers_count(3), 1)
         self.assertEqual(await self.shop.get_recent_purchases(), [(order['title'], 'только что')] * 2)
 
@@ -210,6 +202,7 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_tariff_buyers_tiered_and_custom_tariff_isolated(self):
         msk = timezone(timedelta(hours=3))
         ts = datetime(2026, 11, 11, 15, 0, tzinfo=msk)
+        await self.db.execute("UPDATE tariffs SET active=1 WHERE id IN (6, 7)")
         tariffs = await self.db.read("SELECT * FROM tariffs WHERE active=1 ORDER BY id", many=True)
         counts = {}
         for t in tariffs:
@@ -218,13 +211,13 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(c, 150)
             self.assertLessEqual(c, 800)
             if 'ВСЁ СРАЗУ' in title or 'ULTRA' in title:
-                counts['ultra'] = c
+                counts.setdefault('ultra', c)
             elif 'VIP MAX' in title or 'DIAMOND' in title:
-                counts['diamond'] = c
+                counts.setdefault('diamond', c)
             elif 'СТРИМЕРШ' in title or 'АЛЬТУШК' in title:
-                counts['altushki'] = c
+                counts.setdefault('altushki', c)
             elif 'ФУЛЛЫ' in title or 'БАЗОВ' in title or 'TIKTOK' in title:
-                counts['base'] = c
+                counts.setdefault('base', c)
         self.assertGreater(counts['ultra'], counts['base'])
         self.assertGreater(counts['base'], counts['altushki'])
         self.assertGreater(counts['altushki'], counts['diamond'])
@@ -254,6 +247,7 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await get_live_tariff_buyers(self.shop, self.db, tariff, current=ts), baseline)
 
         live_before = await get_live_recent_purchases(self.shop, self.db, current=ts)
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), grant['id']))
         o1 = await self.shop.create_order(701, 3, 'stars')
         await self.shop.settle(o1['id'], 'stars', charge_id='c701_1')
         paid_utc = ts.astimezone(timezone.utc).isoformat(timespec='seconds')
@@ -263,11 +257,17 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
         live_after = await get_live_recent_purchases(self.shop, self.db, current=ts)
         self.assertEqual(live_after['total_sales_today'], live_before['total_sales_today'] + 1)
         self.assertEqual(live_after['recent_purchases'][0], (tariff['title'], 'только что 🔥'))
+        self.assertTrue(all(is_demo for _, _, is_demo in live_before['recent_feed']))
+        self.assertTrue(any(is_demo for _, _, is_demo in live_after['recent_feed']))
+        tomorrow = await get_live_recent_purchases(self.shop, self.db, current=ts + timedelta(days=1))
+        self.assertEqual(tomorrow['recent_feed'][-1], (tariff['title'], '1 дн. назад', False))
+        self.assertTrue(all(is_demo for _, _, is_demo in tomorrow['recent_feed'][:-1]))
 
         o2 = await self.shop.create_order(702, 3, 'stars')
         await self.shop.settle(o2['id'], 'stars', charge_id='c702_1')
         self.assertEqual(await get_live_tariff_buyers(self.shop, self.db, tariff, current=ts), baseline + 2)
 
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), o1['id']))
         o3 = await self.shop.create_order(701, 3, 'stars')
         await self.shop.settle(o3['id'], 'stars', charge_id='c701_2')
         self.assertEqual(await get_live_tariff_buyers(self.shop, self.db, tariff, current=ts), baseline + 2)
@@ -312,7 +312,7 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(button_tariff_name('⭐️ Ultra VIP: 4 канала [ХИТ]', 'Ultra VIP'), 'Ultra VIP: 4 канала')
         self.assertEqual(button_tariff_name('⚡ Базовый · Фуллы из TikTok', 'Базовый'), 'Базовый · Фуллы из TikTok')
 
-        await self.db.execute("UPDATE tariffs SET title='⭐️ Ultra VIP: 4 канала [ХИТ]', channel_ids='-100999', active=1 WHERE id=5")
+        await self.db.execute("UPDATE tariffs SET title='⭐️ Ultra VIP: 4 канала [ХИТ]', channel_ids='-100999', rub=1190, active=1 WHERE id=5")
         await self.db.execute("UPDATE tariffs SET channel_ids='-100111', duration_days=0, active=1 WHERE id=1")
         await self.db.execute("UPDATE tariffs SET channel_ids='-100222', duration_days=0, active=1 WHERE id=2")
 
@@ -332,7 +332,7 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('(1 канал)', upsell)
 
         ultra = await self.shop.get_tariff(5)
-        card = product_text(ultra, ultra['stars'], buyers=50, rub=ultra['rub'])
+        card = product_text(ultra, ultra['stars'], rub=ultra['rub'])
         self.assertIn('1 190 ₽', card)
         alert_btn = _ultra_upsell_button(ultra, ultra['rub'], diff=950)[0]
         self.assertNotIn('⭐️ ⭐️', alert_btn.text)
@@ -370,26 +370,25 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_paying_perk_rows_prefers_cheaper_active_promo_and_view_reminder_syncs_ultra_promo(self):
         from aurora_bot.alerts import dispatch_tariff_view_reminders, paying_perk_rows
-        from aurora_bot.db import in_seconds
 
-        await self.db.execute("UPDATE tariffs SET channel_ids='-100111', duration_days=0, active=1 WHERE id IN (1, 3, 4)")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111', duration_days=0, active=1 WHERE id IN (1, 4, 5)")
         await self.db.register(701, 'u701', 'Buyer', via_start=True)
         o1 = await self.shop.create_order(701, 1, 'stars')
         await self.shop.settle(o1['id'], 'stars', charge_id='chg-perk-1')
 
-        # Trade-In without promo -> 800 RUB (up_pay_options:3)
+        # Trade-In without promo -> 800 RUB (up_pay_options:5)
         rows_tradein = await paying_perk_rows(self.shop, self.db, 701)
-        self.assertEqual(rows_tradein[0][0].callback_data, 'up_pay_options:3')
+        self.assertEqual(rows_tradein[0][0].callback_data, 'up_pay_options:5')
         self.assertIn('800 ₽', rows_tradein[0][0].text)
 
-        # Activate promo making Ultra 490 RUB (< 800 RUB) -> switches CTA to pay_options:3
+        # Activate promo making Ultra 490 RUB (< 800 RUB) -> switches CTA to pay_options:5
         await self.db.execute("INSERT INTO promos(code, discount, max_uses, enabled) VALUES('BIG500', 500, 5, 1)")
         await self.shop.activate_promo(701, 'BIG500')
         rows_promo = await paying_perk_rows(self.shop, self.db, 701)
-        self.assertEqual(rows_promo[0][0].callback_data, 'pay_options:3')
+        self.assertEqual(rows_promo[0][0].callback_data, 'pay_options:5')
         self.assertIn('490 ₽', rows_promo[0][0].text)
 
-        # View reminder with 2026 format jumps via pay_options:3
+        # View reminder with 2026 format jumps via pay_options:5
         await self.db.register(702, 'u702', 'Viewer', via_start=True)
         await self.db.execute(
             "UPDATE users SET last_viewed_tariff_id=1, last_viewed_at=? WHERE user_id=702",
@@ -398,6 +397,6 @@ class RecentPurchasesAndStatsTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(send_message=AsyncMock())
         self.assertEqual(await dispatch_tariff_view_reminders(bot, self.db, self.shop), 1)
         btns = [b for row in bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
-        ultra_btn = next(b for b in btns if 'все 4 канала' in b.text)
-        self.assertIn('pay_options:3', ultra_btn.callback_data)
+        ultra_btn = next(b for b in btns if 'ВСЁ СРАЗУ' in b.text or 'Ultra' in b.text)
+        self.assertIn('pay_options:5', ultra_btn.callback_data)
         self.assertIn('990 ₽', ultra_btn.text)

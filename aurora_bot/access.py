@@ -12,12 +12,13 @@ from weakref import WeakValueDictionary, ref as weak_ref
 if TYPE_CHECKING:
     from aiogram import Bot
 
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
-from .alerts import paying_perk_rows, send_expiry_upsell_if_needed
+from .alerts import paying_perk_rows
 from .db import Database, in_seconds, now
-from .service import Shop, ShopError, parse_date
-from .ui import is_https_url, kb, link
+from .service import Shop, ShopError, parse_date, RENEWAL_WINDOW_SECONDS, tariff_is_available
+from .storefront import selected_layout, storefront_layout_for, storefront_scope
+from .ui import cb, channel_entry_label, display_date, is_https_url, kb, link
 
 log = logging.getLogger(__name__)
 
@@ -62,17 +63,29 @@ def _mark_channel_ok(bot: object, chat_id: int, now_mono: float) -> None:
     _CHANNEL_VALIDATION_CACHE[key] = (bot_ref, {chat_id: expiry})
 
 
-async def validate_sale_channels(bot: Bot, channels: list[int]):
+def _forget_channel(bot: object, chat_id: int) -> None:
+    entry = _CHANNEL_VALIDATION_CACHE.get(id(bot))
+    if entry and entry[0]() is bot:
+        entry[1].pop(chat_id, None)
+    local = getattr(bot, '_aurora_channel_cache', None)
+    if isinstance(local, dict):
+        local.pop(chat_id, None)
+
+
+async def validate_sale_channels(bot: Bot, channels: list[int], *, force: bool = False):
     if not channels:
         raise ShopError('К тарифу нужно привязать хотя бы один закрытый канал.')
+    if force:
+        for chat_id in channels:
+            _forget_channel(bot, chat_id)
     now_mono = monotonic()
-    pending = [cid for cid in channels if not _cached_channel_ok(bot, cid, now_mono)]
+    pending = channels if force else [cid for cid in channels if not _cached_channel_ok(bot, cid, now_mono)]
     if not pending:
         return
-    await _validate_sale_channels_uncached(bot, pending, cache_target=bot)
+    await _validate_sale_channels_uncached(bot, pending)
 
 
-async def _validate_sale_channels_uncached(bot: Bot, channels: list[int], *, cache_target: object | None = None):
+async def _validate_sale_channels_uncached(bot: Bot, channels: list[int]):
     async def validate(chat_id):
         try:
             chat, membership = await asyncio.gather(
@@ -92,9 +105,8 @@ async def _validate_sale_channels_uncached(bot: Bot, channels: list[int], *, cac
         if isinstance(result, Exception):
             raise result
     done_mono = monotonic()
-    target_bot = cache_target or bot
     for chat_id in channels:
-        _mark_channel_ok(target_bot, chat_id, done_mono)
+        _mark_channel_ok(bot, chat_id, done_mono)
 
 
 async def resolve_join_request(request, result: str):
@@ -191,6 +203,7 @@ class AccessManager:
             grants = await self.db.read("""SELECT g.* FROM grants g JOIN purchases p ON g.purchase_id=p.id
                 JOIN orders o ON o.id=p.order_id
                 WHERE NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
+                       AND NOT EXISTS (SELECT 1 FROM corrected_access_links c WHERE c.grant_id=g.id)
                   AND (g.state='need_link' OR (g.state='ready' AND
                        (g.invite_expires_at IS NULL OR g.invite_expires_at<=?)) OR (g.state IN ('error','creating') AND
                        (g.processing_at IS NULL OR g.processing_at<?)))
@@ -208,6 +221,7 @@ class AccessManager:
                   AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND
                     (g.state IN ('expired','revoked') OR (
                       NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
+                       AND NOT EXISTS (SELECT 1 FROM corrected_access_links c WHERE c.grant_id=g.id)
                       AND (g.state NOT IN ('ready','joined') OR (g.state='ready' AND
                            (g.invite_expires_at IS NULL OR g.invite_expires_at<=?))))))"""
             candidates = await self.db.read(f"""SELECT o.id {eligible}
@@ -221,35 +235,46 @@ class AccessManager:
                         await self.send_notice(bot, order)
 
     async def send_notice(self, bot: Bot, order: dict):
-        term_line = (f"🕘 Действует до: <b>{order['access_expires_at'][:10]}</b>"
-                     if order['access_expires_at'] else '🕘 Срок доступа: <b>НАВСЕГДА</b>')
-        heading = 'Оплата подтверждена! Доступ готов' if order['provider'] != 'admin' else 'Доступ открыт'
+        term_line = (f"Действует до · <b>{display_date(order['access_expires_at'])}</b>"
+                     if order['access_expires_at'] else 'Срок доступа · <b>Навсегда</b>')
+        heading = 'Оплата подтверждена' if order['provider'] != 'admin' else 'Доступ открыт'
         try:
             urls = json.loads(order['delivery_urls'])
-            text = (f"✅ <b>{heading}</b>\n\n{html.escape(order['title'])}\n"
-                    f"{term_line}\n\n"
-                    "Открыть доступ можно в разделе «🔓 Мои доступы».")
+            text = f"✅ <b>{heading}</b>\n\n<b>{html.escape(order['title'])}</b>\n{term_line}"
             rows = [(link(f'🔗 Открыть канал {index}', url, style='success'),)
                     for index, url in enumerate(urls, 1)]
             grant_rows = await self.db.read(
-                """SELECT COALESCE(l.url, g.invite_url) AS invite_url FROM grants g
+                """SELECT COALESCE(c.url, l.url, g.invite_url) AS invite_url,
+                          COALESCE(wc.title, '') AS channel_title
+                   FROM grants g
                    JOIN purchases p ON p.id=g.purchase_id
                    LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
+                   LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+                   LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
                    WHERE p.order_id=? AND g.state NOT IN ('expired','revoked')
-                     AND (l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
+                     AND (c.url IS NOT NULL OR l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
                    ORDER BY g.id""",
                 (order['id'],), many=True,
             )
-            rows.extend((link(f'🔗 Войти в канал {index}', row['invite_url'], style='success'),)
-                    for index, row in enumerate(grant_rows, len(rows) + 1) if is_https_url(row['invite_url']))
+            rows.extend(
+                (link(channel_entry_label(row['channel_title'], fallback=f'🔗 Войти в канал {index}'),
+                      row['invite_url'], style='success'),)
+                for index, row in enumerate(grant_rows, len(rows) + 1) if is_https_url(row['invite_url'])
+            )
             if not urls and order['channels'] == '[]':
-                text = f"✅ <b>{'Покупка подтверждена' if order['provider'] != 'admin' else 'Доступ открыт'}</b>\n\n{html.escape(order['title'])}"
-                text += f"\n{term_line}\n\nТовар добавлен в «🧾 Мои покупки»."
+                if order['provider'] != 'admin':
+                    text = text.replace('Оплата подтверждена', 'Покупка подтверждена', 1)
+                    rows.append((cb('🧾 Мои покупки', 'my_orders', style='primary'),))
+            else:
+                rows.append((cb('🔓 Мои доступы', 'accesses', style='primary' if not rows else None),))
             if order['provider'] != 'admin':
                 rows.extend(await paying_perk_rows(self.shop, self.db, order['user_id']))
             if rows:
+                user_id = order['user_id']
+                layout = storefront_layout_for(user_id) or await selected_layout(self.db)
                 try:
-                    await asyncio.wait_for(bot.send_message(order['user_id'], text, reply_markup=kb(*rows)), timeout=10)
+                    with storefront_scope(layout, user_id):
+                        await asyncio.wait_for(bot.send_message(user_id, text, reply_markup=kb(*rows)), timeout=10)
                 except TypeError:
                     await asyncio.wait_for(bot.send_message(order['user_id'], text), timeout=10)
             else:
@@ -262,7 +287,10 @@ class AccessManager:
                                   (in_seconds(delay), order['id']))
             log.warning('Delivery for order %s deferred: %s', order['id'], type(exc).__name__)
         else:
-            await self.db.execute('UPDATE orders SET notice_sent=1,notice_retry_at=NULL WHERE id=?', (order['id'],))
+            await self.db.execute(
+                'UPDATE orders SET notice_sent=1,notice_sent_at=COALESCE(notice_sent_at,?),notice_retry_at=NULL WHERE id=?',
+                (now(), order['id']),
+            )
 
     async def refresh_user(self, bot: Bot, user_id: int, grant_id: int) -> bool:
         grant = await self.db.read('SELECT g.*,p.expires_at FROM grants g JOIN purchases p ON p.id=g.purchase_id WHERE g.id=? AND g.user_id=?',
@@ -276,6 +304,10 @@ class AccessManager:
     async def on_join_request(self, request, *, greet=None) -> str:
         """Authorize a join by active access to the requested chat."""
         chat_id, user_id = request.chat.id, request.from_user.id
+        # Open channels never have a grant. Keep their traffic out of the
+        # entitlement lock, which can be held during a Telegram API call.
+        if not await self.db.paid_channel(chat_id):
+            return 'unhandled'
         async with self.lock:
             grant = await self.db.read("""SELECT g.id FROM grants g
                 JOIN purchases p ON p.id=g.purchase_id
@@ -302,6 +334,105 @@ class AccessManager:
             await resolve_join_request(request, 'decline')
         return 'denied'
 
+    async def report_wrong_channel(self, bot: Bot, request, admins, *, approved: bool):
+        chat_id, user_id = request.chat.id, request.from_user.id
+        if not await self.db.paid_channel(chat_id):
+            return
+        requested_link = getattr(getattr(request, 'invite_link', None), 'invite_link', None)
+        candidates = await self.db.read("""SELECT g.id, g.chat_id, p.title,
+            COALESCE(c.url, l.url, g.invite_url) AS sent_url
+            FROM grants g JOIN purchases p ON p.id=g.purchase_id JOIN orders o ON o.id=p.order_id
+            LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
+            LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+            WHERE g.user_id=? AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+              AND p.revoked_by_admin=0 AND g.state NOT IN ('expired','revoked')
+              AND (p.expires_at IS NULL OR p.expires_at>?) AND o.paid_at>=?
+              AND COALESCE(c.url,l.url,g.invite_url)!=''
+            ORDER BY o.paid_at DESC, g.id DESC""", (user_id, now(), in_seconds(-3600)), many=True)
+        if requested_link and any(r['chat_id'] == chat_id and r['sent_url'] == requested_link for r in candidates):
+            return
+        wrong = [r for r in candidates if r['chat_id'] != chat_id]
+        matches = [r for r in wrong if r['sent_url'] == requested_link]
+        if not matches and (approved or len(wrong) != 1 or len(candidates) != 1):
+            return
+        row = (matches or wrong)[0]
+
+        def claim(con):
+            return con.execute("""INSERT OR IGNORE INTO access_link_reports(grant_id,observed_chat_id,created_at)
+                VALUES(?,?,?) RETURNING id""", (row['id'], chat_id, now())).fetchone()
+
+        report = await self.db.atomic(claim)
+        if not report:
+            return
+        title = getattr(request.chat, 'title', None) or str(chat_id)
+        name = getattr(request.from_user, 'full_name', None) or str(user_id)
+        text = (f"⚠️ <b>Возможна ошибка в ссылке</b>\n\n"
+                f"Покупатель · {html.escape(name)} (<code>{user_id}</code>)\n"
+                f"Купил · {html.escape(row['title'])} (<code>{row['chat_id']}</code>)\n"
+                f"Подал заявку · {html.escape(title)} (<code>{chat_id}</code>)")
+        sent = False
+        for admin_id in admins:
+            try:
+                await bot.send_message(admin_id, text, reply_markup=kb(
+                    (cb('Прислать правильную ссылку', f"adm:fixlink:{report['id']}", style='primary'),),
+                ), request_timeout=5)
+                sent = True
+            except (TelegramAPIError, TimeoutError):
+                log.warning('Could not send link report %s to an administrator', report['id'])
+        if not sent:
+            await self.db.execute('DELETE FROM access_link_reports WHERE id=? AND corrected_at IS NULL', (report['id'],))
+
+    async def notify_expiry(self, bot: Bot, *, before: bool):
+        timestamp = now()
+        phase = 'before' if before else 'after'
+        when = 'p.expires_at>? AND p.expires_at<=?' if before else 'p.expires_at<=?'
+        window = (timestamp, in_seconds(RENEWAL_WINDOW_SECONDS)) if before else (timestamp,)
+        rows = await self.db.read(f"""SELECT p.id,p.user_id,p.tariff_id,p.title,p.expires_at
+            FROM purchases p JOIN orders o ON o.id=p.order_id
+            LEFT JOIN purchase_expiry_messages n ON n.purchase_id=p.id
+            WHERE {when} AND o.status='paid' AND o.provider!='admin' AND o.duration_days>0
+              AND o.refund_requested_at IS NULL AND p.revoked_by_admin=0
+              AND n.{phase}_sent_at IS NULL AND COALESCE(n.{phase}_retry_at,'')<=?
+              AND NOT EXISTS (
+                SELECT 1 FROM purchases p2 JOIN orders o2 ON o2.id=p2.order_id
+                WHERE p2.user_id=p.user_id AND p2.tariff_id=p.tariff_id AND p2.id!=p.id
+                  AND p2.revoked_by_admin=0 AND o2.status='paid'
+                  AND (p2.expires_at IS NULL OR p2.expires_at>MAX(?,p.expires_at)))
+              AND (? OR NOT EXISTS (
+                SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.state NOT IN ('expired','revoked')))
+            ORDER BY p.expires_at,p.id LIMIT 25""", (*window, timestamp, timestamp, int(before)), many=True)
+        for row in rows:
+            claimed = await self.db.execute(f"""INSERT INTO purchase_expiry_messages(purchase_id,{phase}_retry_at)
+                VALUES(?,?) ON CONFLICT(purchase_id) DO UPDATE SET {phase}_retry_at=excluded.{phase}_retry_at
+                WHERE {phase}_sent_at IS NULL AND COALESCE({phase}_retry_at,'')<=?""",
+                (row['id'], in_seconds(120), timestamp))
+            if not claimed:
+                continue
+            if await self.shop.purchase_block(row['user_id'], row['tariff_id']):
+                continue
+            tariff = await self.shop.get_tariff(row['tariff_id'])
+            renewal = tariff_is_available(tariff)
+            if before and not renewal:
+                continue
+            title = html.escape(row['title'])
+            text = (f'⏳ <b>Доступ заканчивается в течение часа</b>\n{title}' if before else
+                    f'⏳ <b>Срок доступа закончился</b>\n{title}')
+            markup = None
+            if renewal:
+                latest = html.escape(tariff['title'])
+                text += f'\n\nПродли доступ к «{latest}» на действующих условиях.'
+                markup = kb((cb('Продлить доступ', f"tariff:{row['tariff_id']}", style='success'),))
+            try:
+                user_id = row['user_id']
+                with storefront_scope(await selected_layout(self.db), user_id):
+                    await bot.send_message(user_id, text, reply_markup=markup, request_timeout=5)
+            except TelegramForbiddenError:
+                pass
+            except (TelegramAPIError, TimeoutError):
+                continue
+            await self.db.execute(f'UPDATE purchase_expiry_messages SET {phase}_sent_at=? WHERE purchase_id=?',
+                                  (now(), row['id']))
+
     async def revoke_expired(self, bot: Bot, *, limit: int = 50):
         """Remove expired members if no other active entitlement covers same channel."""
         grants = await self.db.read("""SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
@@ -313,51 +444,54 @@ class AccessManager:
 
     async def revoke_grant(self, bot: Bot, grant_id: int):
         async with self._grant_lock(grant_id):
-            async with self.lock:
-                current_ts = now()
-                grant = await self.db.read("""SELECT g.*,p.expires_at FROM grants g JOIN purchases p ON p.id=g.purchase_id
-                    WHERE g.id=? AND p.expires_at<=?
-                      AND g.state NOT IN ('expired','revoked')""", (grant_id, current_ts))
-                if not grant:
-                    return
-                other = await self.db.read("""SELECT 1 FROM grants g JOIN purchases p ON p.id=g.purchase_id
+            async def expired_grant():
+                return await self.db.read("""SELECT g.* FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                    WHERE g.id=? AND p.expires_at<=? AND g.state NOT IN ('expired','revoked')""", (grant_id, now()))
+
+            grant = await expired_grant()
+            if not grant:
+                return
+            chat_id, user_id = grant['chat_id'], grant['user_id']
+
+            async def has_other_access():
+                return await self.db.read("""SELECT 1 FROM grants g JOIN purchases p ON p.id=g.purchase_id
                     JOIN orders o ON o.id=p.order_id
                     WHERE g.user_id=? AND g.chat_id=? AND g.id!=?
-                      AND p.revoked_by_admin=0 AND o.status='paid' AND o.refund_requested_at IS NULL
+                      AND p.revoked_by_admin=0 AND o.status='paid'
                       AND g.state NOT IN ('expired','revoked') AND (p.expires_at IS NULL OR p.expires_at>?) LIMIT 1""",
-                    (grant['user_id'], grant['chat_id'], grant_id, current_ts))
-            chat_id, user_id = grant['chat_id'], grant['user_id']
+                    (user_id, chat_id, grant_id, now()))
+
             try:
-                if not other:
+                if not await has_other_access():
                     member = await asyncio.wait_for(bot.get_chat_member(chat_id, user_id), timeout=6)
-                    if member.status in ('administrator', 'creator'):
-                        raise ShopError('Участник имеет права администратора или владельца канала. '
-                                        'Сначала снимите эту роль вручную, затем повторите отзыв.')
-                    if member.status == 'member' or (member.status == 'restricted' and member.is_member):
-                        # A temporary ban removes the member without lifting an existing moderator ban.
-                        until = datetime.now(timezone.utc) + timedelta(seconds=60)
-                        await asyncio.wait_for(bot.ban_chat_member(chat_id, user_id, until_date=until), timeout=10)
+                    async with self.lock:
+                        if not await expired_grant():
+                            return
+                        if not await has_other_access():
+                            if member.status in ('administrator', 'creator'):
+                                raise ShopError('Участник имеет права администратора или владельца канала. '
+                                                'Сначала снимите эту роль вручную, затем повторите отзыв.')
+                            if member.status == 'member' or (member.status == 'restricted' and member.is_member):
+                                # A temporary ban preserves moderator bans and permits a later repurchase.
+                                until = datetime.now(timezone.utc) + timedelta(seconds=120)
+                                await asyncio.wait_for(bot.ban_chat_member(chat_id, user_id, until_date=until), timeout=10)
             except Exception as exc:
                 delay = max(120, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 120
                 await self.db.execute('UPDATE grants SET revoke_retry_at=?,last_error=? WHERE id=?',
                                       (in_seconds(delay),str(exc)[:300],grant_id))
                 log.warning('Member removal for grant %s failed: %s', grant_id, type(exc).__name__)
                 return
-            if grant['invite_url']:
-                try:
-                    await asyncio.wait_for(bot.revoke_chat_invite_link(chat_id, grant['invite_url']), timeout=10)
-                except TelegramBadRequest:
-                    # An expired or already revoked link can no longer be used.
-                    pass
-                except Exception:
-                    log.warning('Could not revoke invite for grant %s; join requests remain denied', grant_id)
             async with self.lock:
-                finalized = await self.db.execute(
+                if not await expired_grant():
+                    return
+                if grant['invite_url']:
+                    try:
+                        await asyncio.wait_for(bot.revoke_chat_invite_link(chat_id, grant['invite_url']), timeout=10)
+                    except TelegramBadRequest:
+                        pass
+                    except Exception:
+                        log.warning('Could not revoke invite for grant %s; join requests remain denied', grant_id)
+                await self.db.execute(
                     """UPDATE grants SET state='expired',revoke_retry_at=NULL,unban_pending=0,last_error=''
-                       WHERE id=? AND state NOT IN ('expired','revoked')
-                         AND EXISTS (SELECT 1 FROM purchases p WHERE p.id=grants.purchase_id
-                                     AND p.expires_at IS NOT NULL AND p.expires_at<=?)""",
-                    (grant_id, now()),
+                       WHERE id=? AND state NOT IN ('expired','revoked')""", (grant_id,),
                 )
-            if finalized:
-                await send_expiry_upsell_if_needed(bot, self.db, self.shop, grant['purchase_id'])

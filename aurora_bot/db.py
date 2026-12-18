@@ -10,16 +10,47 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 from html import escape
+import json
 from pathlib import Path
 import re
 import sqlite3
 from typing import Callable, TypeVar
 
+from .storefront import INLINE_LAYOUT, LAYOUT_SETTING
+
 T = TypeVar('T')
 DEFAULT_PROJECT_NAME = 'Aurora Access'
+def _paid_channel_exists_sql(chat_ref: str, pattern_ref: str) -> str:
+    return (
+        f'SELECT 1 FROM grants WHERE chat_id={chat_ref}'
+        f' UNION ALL SELECT 1 FROM product_channel_links WHERE chat_id={chat_ref}'
+        ' UNION ALL SELECT 1 FROM tariffs'
+        f" WHERE ',' || replace(replace(channel_ids, ' ', ''), char(10), ',') || ',' LIKE {pattern_ref}"
+        f' UNION ALL SELECT 1 FROM paid_order_channels WHERE chat_id={chat_ref} LIMIT 1'
+    )
+
+
+_PAID_PATTERN_EXPR = "'%,' || CAST(w.chat_id AS TEXT) || ',%'"
+PAID_CHANNEL_SQL = _paid_channel_exists_sql('?', '?')
+
+
+def owner_acquisition_sql(alias: str) -> str:
+    paid_channel = _paid_channel_exists_sql(f'{alias}.chat_id', f"'%,' || CAST({alias}.chat_id AS TEXT) || ',%'")
+    return f"""{alias}.partner_id IS NULL AND (
+        {alias}.is_paid_entry=0 OR ({alias}.is_paid_entry IS NULL AND NOT EXISTS ({paid_channel}))
+    )"""
+
+
+NON_PAID_WELCOME_CHANNELS_SQL = (
+    'SELECT w.* FROM welcome_channels w WHERE w.partner_id IS NULL '
+    f"AND NOT EXISTS ({_paid_channel_exists_sql('w.chat_id', _PAID_PATTERN_EXPR)}) "
+    'ORDER BY w.is_admin DESC, w.title, w.chat_id LIMIT ? OFFSET ?'
+)
+BUNDLE_COMPONENT_TARIFF_IDS = (1, 2, 3, 4)
+UPGRADE_FLOOR_RUB = 100
 BRANDED_TEMPLATES = (
     'welcome', 'welcome_back', 'join_welcome', 'catalog', 'help', 'info',
-    'promo_push_text', 'review_push_text',
+    'promo_push_text', 'promo_push_premium_text', 'review_push_text',
 )
 
 
@@ -71,7 +102,8 @@ CREATE TABLE IF NOT EXISTS users(
  cold_nudge_sent INTEGER NOT NULL DEFAULT 0,
  winback_push_sent INTEGER NOT NULL DEFAULT 0,
  broadcast_opt_in INTEGER NOT NULL DEFAULT 0,
- broadcast_opt_out INTEGER NOT NULL DEFAULT 0
+ broadcast_opt_out INTEGER NOT NULL DEFAULT 0,
+ is_premium INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS tariffs(
  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
@@ -106,9 +138,14 @@ CREATE TABLE IF NOT EXISTS campaign_orders(
  clicked_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS campaign_orders_touch ON campaign_orders(touch_id);
+CREATE TABLE IF NOT EXISTS micro_offers(
+ user_id INTEGER PRIMARY KEY REFERENCES users(user_id),
+ touch_id INTEGER NOT NULL UNIQUE REFERENCES campaign_touches(id),
+ tariff_id INTEGER NOT NULL REFERENCES tariffs(id),
+ terms TEXT NOT NULL, expires_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS welcome_requests(
- chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, requested_at INTEGER NOT NULL,
- PRIMARY KEY(chat_id,user_id)
+ delivery_key TEXT PRIMARY KEY, requested_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS welcome_requests_age ON welcome_requests(requested_at);
 CREATE TABLE IF NOT EXISTS welcome_approvals(
@@ -119,11 +156,12 @@ CREATE TABLE IF NOT EXISTS welcome_approvals(
 CREATE INDEX IF NOT EXISTS welcome_approvals_retry ON welcome_approvals(retry_at);
 CREATE TABLE IF NOT EXISTS greeting_events(
  id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
- requested_at INTEGER NOT NULL, sent_at TEXT, engaged_at TEXT,
+ requested_at INTEGER NOT NULL, sent_at TEXT, engaged_at TEXT, bot_started_at TEXT, partner_id INTEGER,
  UNIQUE(chat_id,user_id,requested_at)
 );
 CREATE INDEX IF NOT EXISTS greeting_events_time ON greeting_events(requested_at,chat_id);
 CREATE INDEX IF NOT EXISTS greeting_events_user ON greeting_events(user_id,sent_at);
+CREATE INDEX IF NOT EXISTS greeting_events_user_requested ON greeting_events(user_id,requested_at);
 CREATE TABLE IF NOT EXISTS promos(
  code TEXT PRIMARY KEY, discount INTEGER NOT NULL CHECK(discount>=0),
  discount_percent INTEGER NOT NULL DEFAULT 0 CHECK(discount_percent>=0 AND discount_percent<=99),
@@ -181,6 +219,31 @@ CREATE TABLE IF NOT EXISTS grants(
 );
 CREATE INDEX IF NOT EXISTS grants_user ON grants(user_id,state);
 CREATE INDEX IF NOT EXISTS grants_chat ON grants(chat_id);
+CREATE TABLE IF NOT EXISTS corrected_access_links(
+ grant_id INTEGER PRIMARY KEY REFERENCES grants(id), url TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_link_reports(
+ id INTEGER PRIMARY KEY, grant_id INTEGER NOT NULL REFERENCES grants(id),
+ observed_chat_id INTEGER NOT NULL, created_at TEXT NOT NULL, corrected_at TEXT,
+ UNIQUE(grant_id, observed_chat_id)
+);
+CREATE TABLE IF NOT EXISTS purchase_expiry_messages(
+ purchase_id INTEGER PRIMARY KEY REFERENCES purchases(id), before_sent_at TEXT, after_sent_at TEXT,
+ before_retry_at TEXT, after_retry_at TEXT
+);
+CREATE TABLE IF NOT EXISTS payment_support_tickets(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, username TEXT NOT NULL,
+ body TEXT NOT NULL, created_at TEXT NOT NULL, replied_at TEXT, notified_at TEXT, notify_retry_at TEXT
+);
+CREATE TABLE IF NOT EXISTS broadcast_jobs(
+ id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL, source_chat_id INTEGER NOT NULL,
+ message_ids TEXT NOT NULL, progress_id INTEGER NOT NULL, segment TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'running'
+);
+CREATE TABLE IF NOT EXISTS broadcast_recipients(
+ job_id INTEGER NOT NULL REFERENCES broadcast_jobs(id), user_id INTEGER NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(job_id,user_id)
+);
 CREATE TABLE IF NOT EXISTS audit(
  id INTEGER PRIMARY KEY AUTOINCREMENT, actor INTEGER NOT NULL, action TEXT NOT NULL,
  subject TEXT NOT NULL, created_at TEXT NOT NULL
@@ -209,37 +272,121 @@ CREATE TABLE IF NOT EXISTS user_review_pushes(
  FOREIGN KEY(review_id) REFERENCES reviews(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS user_review_pushes_time ON user_review_pushes(user_id, sent_at);
+CREATE TABLE IF NOT EXISTS partner_applications(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ user_id INTEGER NOT NULL REFERENCES users(user_id),
+ contact TEXT NOT NULL,
+ project_name TEXT NOT NULL,
+ volume_tier TEXT NOT NULL,
+ requested_pct INTEGER NOT NULL CHECK(requested_pct BETWEEN 1 AND 95),
+ traffic_source TEXT NOT NULL,
+ stability_note TEXT NOT NULL DEFAULT '',
+ comment TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','approved','rejected')),
+ created_at TEXT NOT NULL,
+ reviewed_at TEXT,
+ reviewed_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS partner_apps_status ON partner_applications(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS partner_apps_user ON partner_applications(user_id, status);
+CREATE TABLE IF NOT EXISTS partners(
+ user_id INTEGER PRIMARY KEY REFERENCES users(user_id),
+ project_name TEXT NOT NULL,
+ contact TEXT NOT NULL DEFAULT '',
+ share_pct INTEGER NOT NULL CHECK(share_pct BETWEEN 1 AND 95),
+ status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused')),
+ created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS partner_payouts(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ partner_id INTEGER NOT NULL REFERENCES partners(user_id),
+ amount_rub REAL NOT NULL DEFAULT 0 CHECK(amount_rub>=0),
+ amount_stars INTEGER NOT NULL DEFAULT 0 CHECK(amount_stars>=0),
+ usd_equivalent REAL NOT NULL DEFAULT 0,
+ method_note TEXT NOT NULL DEFAULT '',
+ admin_id INTEGER NOT NULL,
+ created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS partner_payouts_partner ON partner_payouts(partner_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS partner_payout_requests(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ partner_id INTEGER NOT NULL REFERENCES partners(user_id),
+ requested_rub REAL NOT NULL DEFAULT 0,
+ requested_stars INTEGER NOT NULL DEFAULT 0,
+ wallet_note TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','paid','cancelled')),
+ created_at TEXT NOT NULL,
+ resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS partner_payout_req_status ON partner_payout_requests(status, partner_id);
+CREATE TABLE IF NOT EXISTS partner_tickets(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ partner_id INTEGER NOT NULL REFERENCES partners(user_id),
+ body TEXT NOT NULL,
+ created_at TEXT NOT NULL,
+ replied_at TEXT,
+ admin_id INTEGER,
+ reply_text TEXT
+);
+CREATE INDEX IF NOT EXISTS partner_tickets_partner ON partner_tickets(partner_id, replied_at);
+CREATE TABLE IF NOT EXISTS screen_views(
+ user_id INTEGER NOT NULL,
+ screen_key TEXT NOT NULL,
+ tariff_id INTEGER NOT NULL DEFAULT 0,
+ first_viewed_at TEXT NOT NULL,
+ last_viewed_at TEXT NOT NULL,
+ views_count INTEGER NOT NULL DEFAULT 1 CHECK(views_count >= 1),
+ PRIMARY KEY(user_id, screen_key, tariff_id)
+);
+CREATE INDEX IF NOT EXISTS screen_views_key_last ON screen_views(screen_key, tariff_id, last_viewed_at);
+CREATE INDEX IF NOT EXISTS screen_views_last_user ON screen_views(last_viewed_at, user_id);
+CREATE INDEX IF NOT EXISTS screen_views_first_tariff ON screen_views(screen_key, user_id, first_viewed_at);
+CREATE INDEX IF NOT EXISTS orders_status_paid ON orders(status, paid_at);
+CREATE TABLE IF NOT EXISTS storefront_events(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, screen_key TEXT NOT NULL,
+ tariff_id INTEGER NOT NULL DEFAULT 0, viewed_at TEXT NOT NULL, greeting_event_id TEXT
+);
+CREATE INDEX IF NOT EXISTS storefront_events_period ON storefront_events(viewed_at,screen_key);
+CREATE INDEX IF NOT EXISTS storefront_events_greeting ON storefront_events(greeting_event_id,screen_key,tariff_id,viewed_at);
+CREATE TABLE IF NOT EXISTS sales_experiments(
+ id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('layout','promo')),
+ started_at TEXT NOT NULL, ended_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS sales_experiments_active ON sales_experiments(kind) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS sales_experiment_members(
+ experiment_id INTEGER NOT NULL REFERENCES sales_experiments(id), user_id INTEGER NOT NULL,
+ variant TEXT NOT NULL, assigned_at TEXT NOT NULL, exposed_at TEXT,
+ PRIMARY KEY(experiment_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS sales_experiment_members_user ON sales_experiment_members(user_id,experiment_id);
 '''
 
 DEFAULT_SETTINGS = {
     'project_name': DEFAULT_PROJECT_NAME,
     'menu_revision': '2',
+    LAYOUT_SETTING: INLINE_LAYOUT,
     'join_welcome': (
-        "<b>{name}, заявка в «{channel}» принята</b> ✅\n\n"
-        "Сами фуллы в открытый канал не заливаем — их сносят за пару часов. "
-        "Все полные ролики со звуком (3–15 мин, без обрезок и блюра) лежат прямо здесь, в закрытом резерве.\n\n"
-        "👇 <b>Жми ниже, чтобы выбрать раздел и забрать доступ:</b>"
+        "<b>{name}, оригинал со звуком уже в резерве</b> 🔞\n\n"
+        "В «{channel}» его не выкладываем — снесут за 10 минут. "
+        "Полное видео без блюра и цензуры уже загружено в закрытую базу.\n\n"
+        "⚡ Автовыдача за 3 секунды · разовый доступ без подписок\n\n"
+        "👇 <b>Забирай пропуск, пока ссылки активны:</b>"
     ),
     'welcome': (
-        "<b>Резервный архив {project_name} открыт</b> 🔓\n\n"
-        "Основной поток часто ловят по жалобам, поэтому все полные версии из TikTok, записи стримов и закрытые 18+ подборки храним здесь.\n"
-        "• Оригиналы 3–15 мин в HD со звуком\n"
-        "• Ссылка в закрытый канал приходит в чат сразу после оплаты\n"
-        "• Разовый вход — без подписок и скрытых списаний\n\n"
-        "👇 <b>Выбери раздел (при апгрейде на «Всё сразу» первая оплата зачтётся 100%):</b>"
+        "<b>{name}, за фуллами из TikTok? Ты по адресу 😏</b>\n\n"
+        "В {project_name} собрали полные ролики, записи эфиров и горячие подборки 🔞\n\n"
+        "👇 <b>Загляни, что внутри.</b>"
     ),
     'welcome_back': (
-        "<b>С возвращением, {name}</b> 👋\n\n"
-        "В архив {project_name} уже догрузили свежие фуллы из TikTok и новые подборки за последние 24 часа.\n\n"
-        "👇 <b>Выбирай нужный раздел ниже:</b>"
+        "<b>С возвращением, {name}!</b> 👋\n\n"
+        "Новые разделы и условия доступа — в каталоге. Купленные разделы можно открыть из профиля."
     ),
     'catalog': (
-        "<b>Резервный архив {project_name} открыт</b> 🔓\n\n"
-        "Основной поток часто ловят по жалобам, поэтому все полные версии из TikTok, записи стримов и закрытые 18+ подборки храним здесь.\n"
-        "• Оригиналы 3–15 мин в HD со звуком\n"
-        "• Ссылка в закрытый канал приходит в чат сразу после оплаты\n"
-        "• Разовый вход — без подписок и скрытых списаний\n\n"
-        "👇 <b>Выбери раздел (при апгрейде на «Всё сразу» первая оплата зачтётся 100%):</b>"
+        "<b>Каталог {project_name} 🔞</b>\n\n"
+        "Начни с одного раздела или возьми «ВСЁ СРАЗУ», чтобы открыть все разделы пакета навсегда. "
+        "Состав, срок и цена — в карточке каждого раздела.\n\n"
+        "💡 При переходе на «ВСЁ СРАЗУ» учитываем прошлые оплаты. Условия зачёта — в разделе «Помощь».\n\n"
+        "👇 <b>Выбери раздел:</b>"
     ),
     'help': (
         "❓ <b>Частые вопросы · {project_name}</b>\n\n"
@@ -250,7 +397,8 @@ DEFAULT_SETTINGS = {
         "• <b>Будут ли повторные списания?</b>\n"
         "Нет. Оплата строго разовая — без подписок и скрытых списаний.\n\n"
         "• <b>Можно ли обновиться до «Всё сразу» с доплатой?</b>\n"
-        "Да! При покупке любого тарифа вся оплаченная сумма зачтётся как 100% скидка на «ВСЁ СРАЗУ».\n\n"
+        "Да, при переходе учитываются прошлые оплаты, которые подходят для апгрейда. "
+        f"Минимальная доплата — {UPGRADE_FLOOR_RUB} ₽. Точная сумма видна в «Моих доступах».\n\n"
         "По оплате: /paysupport\n"
         "📄 <a href=\"https://t.me/{bot_username}?start=agreement\">Условия покупки</a> · <a href=\"https://t.me/{bot_username}?start=privacy\">Конфиденциальность</a>"
     ),
@@ -261,7 +409,7 @@ DEFAULT_SETTINGS = {
         "• Закрытые подборки и авторские паки\n"
         "• Мгновенная ссылка в чат сразу после оплаты\n"
         "• Разовый вход без подписок\n\n"
-        "Выбирай нужный раздел через «📂 Каталог фуллов» в меню."
+        "Нажми «✨ Открыть каталог», чтобы посмотреть разделы и условия доступа."
     ),
     'support_url': '',
     'contacts_visible': '1',
@@ -275,19 +423,35 @@ DEFAULT_SETTINGS = {
     'greeting_auto_new': '0',
     'project_started_at': '',
     'stars_ledger_offset': '0',
+    'upgrade_enabled': '1',
+    'upgrade_fixed_rub': '0',
+    'upgrade_credit_pct': '100',
+    'cold_nudge_enabled': '1',
+    'winback_push_enabled': '1',
+    'micro_offer_enabled': '0',
+    'micro_offer_tariff_id': '',
+    'micro_offer_delay_days': '4',
+    'micro_offer_window_days': '2',
+    'micro_offer_ttl_hours': '24',
+    'micro_offer_text': '<b>Последний шанс</b>\n\n{title} за <b>{price}</b>.\n{description}\n\nПредложение действует {hours} ч.',
     'promo_push_enabled': '0',
     'promo_push_mode': 'personal',
     'promo_push_code': 'VIP2026',
     'promo_push_prefix': 'VIP',
     'promo_push_discount': '20%',
     'promo_push_ttl_hours': '3',
-    'promo_push_delay_min': '240',
+    'promo_push_delay_min': '180',
+    'promo_push_premium_delay_hours': '24',
+    'promo_push_premium_discount': '10%',
+    'promo_push_premium_text': (
+        "<b>⭐ {name}, для тебя VIP-пропуск в {project_name}</b>\n\n"
+        "Скидка <b>{discount} ₽</b>{ttl_note}. Промокод <code>{code}</code>.\n"
+        "Итоговая цена будет видна в карточке выбранного раздела."
+    ),
     'promo_push_text': (
-        "<b>{name}, оставили для тебя закрытую скидку {discount} ₽</b> 🔑\n\n"
-        "Вижу, ты заглядывал в {project_name}, но доступ так и не забрал. "
-        "Держи личный код <code>{code}</code>{ttl_note} — "
-        "он снизит цену доступа. Итоговую цену увидишь в карточке тарифа.\n\n"
-        "👇 <b>Жми ниже — скидка применится сама в 1 клик:</b>"
+        "<b>🎫 {name}, для тебя скидка на доступ</b>\n\n"
+        "Скидка <b>-{discount} ₽</b>{ttl_note}. Промокод <code>{code}</code>.\n"
+        "Срок доступа и итоговая цена указаны в карточке раздела."
     ),
     'review_push_enabled': '0',
     'review_push_audience': 'cold',
@@ -296,11 +460,18 @@ DEFAULT_SETTINGS = {
     'review_push_max_per_user': '2',
     'review_push_order': 'seq',
     'review_push_text': (
-        "📸 <b>Скрин от участника, который зашёл сегодня</b>\n\n"
-        "Главный вопрос перед входом — «а не пустой ли там канал?». "
-        "Выше — реальный фидбек из лички. Внутри уже сотни полных роликов со звуком, новые заливаем каждый день.\n\n"
-        "👇 <b>Можно зайти с пробного пропуска за 190 ₽ и проверить лично:</b>"
+        "📸 <b>Отзыв о {project_name}</b>\n\n"
+        "Сверь впечатления участника с тем, что ищешь. Состав и условия доступа — в карточке каждого раздела.\n\n"
+        "👇 <b>Открой каталог, чтобы выбрать подходящий раздел:</b>"
     ),
+    'partners_visible': '1',
+    'partner_sbp_fee_pct': '14',
+    'partner_crypto_fee_pct': '3',
+    'partner_stars_hold_days': '21',
+    'partner_min_payout_rub': '5000',
+    'partner_star_usd': '0.013',
+    'partner_usd_rub': '90',
+    'purchase_alerts_enabled': '1',
 }
 
 # Upgrade only exact bundled text. Custom storefront settings remain editable.
@@ -421,79 +592,79 @@ V29_PROMO_TEXT_DIGEST = 'a384c35bf18189e23ec8b1e47b35d2cc767b0e6aca052be092045ab
 SEED_TARIFFS = [
     (
         '⚡ Пропуск: Фуллы TikTok (3 дн.)',
-        'Если нужен конкретный вирусный фулл из TikTok без лишних переплат.\n\n'
-        '• Полные версии трендовых роликов, драм и треш-стримов (3–15 мин со звуком)\n'
-        '• Без блюра, смайлов и вырезанных концовок\n'
-        '• Мгновенная ссылка в закрытый канал на 3 дня\n'
-        '💡 Если зайдёт — все 190 ₽ останутся у тебя на балансе как скидка на «Всё сразу».',
+        'Тот самый ролик из комментов TikTok — целиком, со звуком и без блюра.\n\n'
+        '• Все горячие сливы, треш и вырезки со стримов, которые удалили из ленты\n'
+        '• Без рекламы, фейков и спонсоров — зашёл и сразу смотришь\n'
+        '• Поиск по свежим инфоповодам в закрепе\n'
+        '💡 Захочешь открыть остальные каналы — все 190 ₽ зачтутся как 100% скидка на «ВСЁ СРАЗУ».',
         190,
         99,
         3,
-        '📂 Что лежит в канале «Архив TikTok»:\n'
-        '• Ежедневные заливы по свежим вирусным инфоповодам и стримам\n'
-        '• Удобный поиск по тегам и датам — не нужно листать 1000 постов\n'
-        '• Полные ролики в исходном качестве со звуком (без переходов по сторонним сайтам)',
+        '📂 Внутри архива TikTok (оригиналы со звуком):\n'
+        '• Ежедневные заливы по вирусным трендам, дракам и треш-стримам\n'
+        '• Полные ролики 3–15 мин без обрезок и цензуры\n'
+        '• Ссылка приходит моментально сразу после оплаты',
     ),
     (
         '🎀 Альтушки и стримерши (30 дн.)',
-        'Приватные видео тиктокерш, альтушек, косплеерш и треш-стримерш Рунета.\n\n'
-        '• Сотни полных видео, закрытых эфиров и кружочков со звуком (3–15 мин)\n'
-        '• Без цензуры, смайлов и рекламы — удобная навигация по именам и типажам\n'
-        '• Мгновенная ссылка в закрытый канал на 30 дней\n'
-        '⚡ Совет: за +400 ₽ в «ВСЁ СРАЗУ» откроются ВСЕ 4 канала и НАВСЕГДА.',
+        'Слитые приватки тиктокерш, альтушек и треш-стримерш, которых нет в открытом ТГ.\n\n'
+        '• Домашние ролики, записи закрытых эфиров и откровенные кружочки со звуком\n'
+        '• Без смайлов, блюра и рекламы\n'
+        '• Доступ к разделу на 30 дней\n'
+        '⚡ Совет: в «ВСЁ СРАЗУ» за 990 ₽ этот канал + ещё 3 навсегда (доплата всего 400 ₽).',
         590,
         299,
         30,
-        '📂 Внутри канала «Альтушки и стримерши» (видео и фото со звуком):\n'
-        '• Записи приватных эфиров, кружочки и домашние архивы без цензуры\n'
-        '• Удобная навигация по именам тиктокерш, альтушек и стримерш\n'
-        '• Вход на 30 дней — при апгрейде на «ВСЁ СРАЗУ» вся оплата зачтётся 100%',
+        '📂 Внутри раздела «Альтушки и стримерши»:\n'
+        '• Сотни откровенных видео со звуком: стримерши, косплеерши и блогерши\n'
+        '• Записи закрытых трансляций и интимные кружочки\n'
+        '• Вход на 30 дней — при апгрейде на «ВСЁ СРАЗУ» вся оплата зачтётся на 100%',
     ),
     (
         '🍑 OnlyFans & Fansly СНГ (30 дн.)',
-        'Выкупленные приватные паки моделей OnlyFans, Fansly и блогерш СНГ.\n\n'
-        '• Полные видео 20–45 мин в HD со звуком без водяных знаков\n'
-        '• Удобный каталог и алфавитный указатель по именам моделей\n'
-        '• Мгновенная ссылка в закрытый канал на 30 дней\n'
-        '⚡ Совет: за +200 ₽ в «ВСЁ СРАЗУ» откроются ВСЕ 4 канала и НАВСЕГДА.',
+        'Платные приватки моделей OnlyFans, Fansly и блогерш СНГ — уже выкуплены и залиты сюда.\n\n'
+        '• Полные ролики по 15–40 мин в HD со звуком, без обрезков\n'
+        '• Без водяных знаков на пол-экрана и ссылок на левые сайты\n'
+        '• Доступ к разделу на 30 дней\n'
+        '⚡ До «ВСЁ СРАЗУ» навсегда разница всего +200 ₽ (и откроются все 4 канала).',
         790,
         410,
         30,
-        '📂 Внутри раздела OnlyFans & Fansly (HD со звуком):\n'
-        '• Эксклюзивные фотосеты и полные видеоролики без цензуры\n'
-        '• Регулярные пополнения новых паков каждую неделю\n'
-        '• Быстрый поиск по тегам и именам моделей',
+        '📂 Внутри раздела OnlyFans & Fansly:\n'
+        '• Выкупленные платные паки и PPV-эксклюзивы топ-моделей\n'
+        '• Полные версии видеороликов без цензуры в высоком качестве\n'
+        '• Еженедельные пополнения новыми приватными архивами',
     ),
     (
         '😈 Скрытый архив: Лички (30 дн.)',
-        'Закрытый архив редких домашних подборок, приватных эфиров и кружочков.\n\n'
-        '• Полные ролики со звуком, которые моментально удаляют из сети\n'
-        '• Удобная сортировка по датам и коллекциям\n'
-        '• Мгновенная ссылка в закрытый канал на 30 дней\n'
-        '⚡ Совет: за +100 ₽ в «ВСЁ СРАЗУ» откроются ВСЕ 4 канала и НАВСЕГДА.',
+        'То, что девушки снимали «только для парня» и отправляли в закрытые переписки.\n\n'
+        '• Реальные домашние сливы, голосовые и интим-кружочки со звуком\n'
+        '• Самый откровенный раздел — такое моментально сносят отовсюду\n'
+        '• Доступ к каналу на 30 дней\n'
+        '🔥 За +100 ₽ в «ВСЁ СРАЗУ» забираешь этот раздел + ещё 3 канала НАВСЕГДА.',
         890,
         460,
         30,
-        '📂 Внутри скрытого архива (HD со звуком):\n'
-        '• Редкие приватные кружочки и домашние записи со звуком\n'
-        '• Эксклюзивные материалы, которых нет в открытых каналах\n'
-        '• Вход на 30 дней — при апгрейде на «ВСЁ СРАЗУ» вся оплата зачтётся 100%',
+        '📂 Внутри скрытого архива личек:\n'
+        '• Реальные домашние съёмки, переписки и закрытые интим-кружочки со звуком\n'
+        '• Редкие эксклюзивные материалы, которых нет в открытом доступе\n'
+        '• При обновлении до «ВСЁ СРАЗУ» вся сумма пойдёт в зачёт',
     ),
     (
         '🔥 ВСЁ СРАЗУ · 4 канала навсегда',
-        'Главный доступ {project_name} — все 4 закрытых канала одним платежом и навсегда:\n\n'
-        '1. Фуллы и вирусные инфоповоды TikTok (полные версии со звуком)\n'
-        '2. Альтушки, косплей и стримерши\n'
-        '3. OnlyFans, Fansly и блогерши СНГ\n'
-        '4. Скрытый архив домашних съёмок и личек\n'
-        '✅ Разовая оплата — без подписок, продлений и доплат за обновления.',
+        'Открываешь вообще всё одним кликом — все 4 закрытых канала навсегда:\n\n'
+        '1. Все фуллы и вирусные инфоповоды из TikTok\n'
+        '2. Альтушки, тиктокерши и треш-стримерши\n'
+        '3. Платные сливы OnlyFans, Fansly и блогерш СНГ\n'
+        '4. Скрытый архив домашних съёмок и личек\n\n'
+        '⚡ Оплатил 1 раз — смотришь навсегда. Без подписок и скрытых списаний.',
         990,
         499,
         0,
-        '👑 Полная сетка резерва из 4 каналов навсегда:\n'
-        '• Моментально приходят персональные приглашения во все 4 закрытых канала\n'
-        '• Все будущие ежедневные заливы открываются автоматически\n'
-        '• Резервные зеркала — доступ сохраняется в «🔓 Мои доступы» навсегда',
+        '👑 Полная сетка из 4 каналов навсегда:\n'
+        '• Моментальные персональные ссылки во все 4 закрытых канала\n'
+        '• Автоматический доступ ко всем ежедневным новым заливам\n'
+        '• Вечные резервные ссылки с сохранением в «🔓 Мои доступы»',
     ),
     (
         '⭐️ Ultra VIP: 5 каналов [ХИТ]',
@@ -1050,6 +1221,53 @@ LEGACY_TARIFF_DESCRIPTION_DIGESTS = {
 }
 
 
+def _restore_bundle_channels(con: sqlite3.Connection) -> None:
+    """Attach the four original products to the seeded bundle once channels are configured."""
+    from .service import MAX_CHANNELS, channels_of
+
+    marker = 'restore_bundle_channels_v1'
+    if con.execute('SELECT 1 FROM settings WHERE key=?', (marker,)).fetchone():
+        return
+    bundle = con.execute("SELECT * FROM tariffs WHERE id=5 AND tier='ultra'").fetchone()
+    component_ids = BUNDLE_COMPONENT_TARIFF_IDS
+    placeholders = ','.join('?' for _ in component_ids)
+    components = con.execute(f'SELECT channel_ids FROM tariffs WHERE id IN ({placeholders}) ORDER BY id',
+                             component_ids).fetchall()
+    if not bundle or bundle['delivery_urls'] != '[]' or len(components) != len(component_ids):
+        return
+    try:
+        hub_channels = channels_of(bundle['channel_ids'])
+        component_channels = [channels_of(row['channel_ids']) for row in components]
+    except ValueError:
+        return
+    if not hub_channels or not all(component_channels):
+        return
+    included = list(dict.fromkeys(channel for channels in component_channels for channel in channels))
+    configured = list(dict.fromkeys(hub_channels + included))
+    if len(configured) > MAX_CHANNELS:
+        return
+
+    con.execute('UPDATE tariffs SET channel_ids=? WHERE id=?', (','.join(map(str, configured)), bundle['id']))
+    orders = con.execute("""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
+        FROM orders o LEFT JOIN purchases p ON p.order_id=o.id AND o.status='paid'
+        WHERE o.tariff_id=? AND o.provider!='admin' AND (
+            o.status IN ('pending','review','expired') OR
+            (o.status='paid' AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))
+        ) AND json_valid(o.channels)""", (bundle['id'], now())).fetchall()
+    for order in orders:
+        channels = json.loads(order['channels'])
+        if not isinstance(channels, list):
+            continue
+        expanded = channels + [channel for channel in included if channel not in channels]
+        if expanded != channels:
+            con.execute('UPDATE orders SET channels=? WHERE id=?', (json.dumps(expanded), order['id']))
+        if order['purchase_id'] is not None:
+            con.executemany('INSERT OR IGNORE INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)',
+                            [(order['purchase_id'], order['user_id'], channel) for channel in included])
+
+    con.execute('INSERT INTO settings(key,value) VALUES(?,?)', (marker, '1'))
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -1091,6 +1309,41 @@ class Database:
     async def execute(self, sql: str, args: tuple | dict = ()) -> int:
         return await self.atomic(lambda con: con.execute(sql, args).rowcount)
 
+    @staticmethod
+    def _init_paid_order_channels(con: sqlite3.Connection, *, rebuilt_orders: bool):
+        # Keep the join-request check indexed even for channels that only
+        # appear in an older checkout snapshot.
+        had_lookup = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paid_order_channels'").fetchone()
+        con.execute('''CREATE TABLE IF NOT EXISTS paid_order_channels(
+            order_id TEXT NOT NULL, chat_id INTEGER NOT NULL, PRIMARY KEY(order_id,chat_id))''')
+        con.execute('CREATE INDEX IF NOT EXISTS paid_order_channels_chat ON paid_order_channels(chat_id)')
+        triggers_exist = con.execute("""SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='orders'
+            AND name IN ('paid_order_channels_insert','paid_order_channels_update','paid_order_channels_delete')""").fetchone()[0]
+        active = "('pending','review','paid')"
+        add_new = f"""INSERT OR IGNORE INTO paid_order_channels(order_id,chat_id)
+            SELECT NEW.id,j.value FROM json_each(CASE WHEN json_valid(NEW.channels) THEN NEW.channels ELSE '[]' END) j
+            WHERE NEW.status IN {active} AND j.type IN ('integer','real');"""
+        # INSERT may replace an existing row in SQLite with recursive triggers disabled.
+        con.execute(f"""CREATE TRIGGER IF NOT EXISTS paid_order_channels_insert AFTER INSERT ON orders BEGIN
+            DELETE FROM paid_order_channels WHERE order_id=NEW.id;
+            {add_new}
+        END""")
+        con.execute(f"""CREATE TRIGGER IF NOT EXISTS paid_order_channels_update AFTER UPDATE OF id,channels,status ON orders
+            WHEN OLD.id IS NOT NEW.id OR OLD.channels IS NOT NEW.channels
+              OR (OLD.status IN {active}) IS NOT (NEW.status IN {active}) BEGIN
+            DELETE FROM paid_order_channels WHERE order_id=OLD.id;
+            {add_new}
+        END""")
+        con.execute("""CREATE TRIGGER IF NOT EXISTS paid_order_channels_delete AFTER DELETE ON orders BEGIN
+            DELETE FROM paid_order_channels WHERE order_id=OLD.id;
+        END""")
+        if not had_lookup or triggers_exist != 3 or rebuilt_orders:
+            con.execute('DELETE FROM paid_order_channels')
+            con.execute(f"""INSERT OR IGNORE INTO paid_order_channels(order_id,chat_id)
+                SELECT o.id,j.value FROM orders o,
+                    json_each(CASE WHEN json_valid(o.channels) THEN o.channels ELSE '[]' END) j
+                WHERE o.status IN {active} AND j.type IN ('integer','real')""")
+
     async def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         def setup():
@@ -1113,9 +1366,18 @@ class Database:
                             'cold_nudge_sent': 'INTEGER NOT NULL DEFAULT 0',
                             'winback_push_sent': 'INTEGER NOT NULL DEFAULT 0',
                             'view_reminder_sent_at': 'TEXT',
+                            'is_premium': 'INTEGER NOT NULL DEFAULT 0',
+                            'source_kind': "TEXT NOT NULL DEFAULT ''",
+                            'source_partner_id': 'INTEGER REFERENCES partners(user_id)',
+                            'source_locked_until': 'TEXT',
                         },
-                        'greeting_events': {'touched_at': 'TEXT'},
+                        'welcome_channels': {
+                            'owner_type': "TEXT NOT NULL DEFAULT 'unassigned'",
+                            'partner_id': 'INTEGER REFERENCES partners(user_id)',
+                        },
+                        'greeting_events': {'touched_at': 'TEXT', 'bot_started_at': 'TEXT'},
                         'tariffs': {'allow_no_channel': 'INTEGER NOT NULL DEFAULT 0',
+                                    'micro_offer': 'INTEGER NOT NULL DEFAULT 0 CHECK(micro_offer=0 OR active=0)',
                                     'delivery_urls': "TEXT NOT NULL DEFAULT '[]'",
                                     'preview_description': "TEXT NOT NULL DEFAULT ''",
                                     'preview_media_id': "TEXT NOT NULL DEFAULT ''",
@@ -1133,6 +1395,13 @@ class Database:
                             'greeting_event_id': 'TEXT',
                             'order_kind': "TEXT NOT NULL DEFAULT 'tariff'",
                             'whale_alert_sent': 'INTEGER NOT NULL DEFAULT 0',
+                            'partner_id': 'INTEGER REFERENCES partners(user_id)',
+                            'partner_share_pct': 'INTEGER NOT NULL DEFAULT 0',
+                            'fee_pct': 'REAL NOT NULL DEFAULT 0',
+                            'net_rub': 'REAL NOT NULL DEFAULT 0',
+                            'partner_rub': 'REAL NOT NULL DEFAULT 0',
+                            'partner_stars': 'INTEGER NOT NULL DEFAULT 0',
+                            'partner_available_at': 'TEXT',
                         },
                         'grants': {
                             'revoke_retry_at': 'TEXT',
@@ -1143,8 +1412,20 @@ class Database:
                         for name, definition in additions.items():
                             if name not in columns:
                                 con.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
+                    request_columns = {row['name'] for row in con.execute('PRAGMA table_info(welcome_requests)')}
+                    if 'delivery_key' not in request_columns:
+                        con.execute('ALTER TABLE welcome_requests RENAME TO welcome_requests_legacy')
+                        con.execute("""CREATE TABLE welcome_requests (
+                            delivery_key TEXT PRIMARY KEY, requested_at INTEGER NOT NULL)""")
+                        con.execute("""INSERT INTO welcome_requests(delivery_key,requested_at)
+                            SELECT printf('%d:%d:%d',chat_id,user_id,requested_at),requested_at
+                            FROM welcome_requests_legacy""")
+                        con.execute('DROP TABLE welcome_requests_legacy')
+                        con.execute('CREATE INDEX welcome_requests_age ON welcome_requests(requested_at)')
                     con.execute('CREATE INDEX IF NOT EXISTS orders_greeting_event ON orders(greeting_event_id,status)')
                     con.execute('CREATE INDEX IF NOT EXISTS orders_user_created ON orders(user_id,created_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS welcome_channels_partner ON welcome_channels(partner_id,owner_type)')
+                    con.execute('CREATE INDEX IF NOT EXISTS users_source_partner ON users(source_partner_id,source_locked_until)')
                     con.execute("UPDATE settings SET value=COALESCE((SELECT MIN(created_at) FROM users),?) "
                                 "WHERE key='project_started_at' AND value=''", (now(),))
                     if version < 1:
@@ -1331,6 +1612,13 @@ class Database:
                                 greeting_event_id TEXT,
                                 order_kind TEXT NOT NULL DEFAULT 'tariff',
                                 whale_alert_sent INTEGER NOT NULL DEFAULT 0,
+                                fee_pct REAL NOT NULL DEFAULT 0,
+                                net_rub REAL NOT NULL DEFAULT 0,
+                                partner_id INTEGER REFERENCES partners(user_id),
+                                partner_share_pct INTEGER NOT NULL DEFAULT 0,
+                                partner_rub REAL NOT NULL DEFAULT 0,
+                                partner_stars INTEGER NOT NULL DEFAULT 0,
+                                partner_available_at TEXT,
                                 FOREIGN KEY(user_id) REFERENCES users(user_id),
                                 FOREIGN KEY(tariff_id) REFERENCES tariffs(id) ON DELETE SET NULL
                             )''')
@@ -1339,7 +1627,8 @@ class Database:
                                 'promo_code, provider, external_id, payment_url, charge_id, status, created_at, '
                                 'expires_at, paid_at, notice_sent, checkout_id, checkout_until, invoice_sent_at, '
                                 'invoice_sending_at, refund_requested_at, notice_retry_at, reconcile_at, '
-                                'delivery_urls, greeting_event_id, order_kind, whale_alert_sent'
+                                'delivery_urls, greeting_event_id, order_kind, whale_alert_sent, '
+                                'fee_pct, net_rub, partner_id, partner_share_pct, partner_rub, partner_stars, partner_available_at'
                             )
                             con.execute(f'INSERT INTO orders_v13({order_cols}) SELECT {order_cols} FROM orders')
                             con.execute('DROP TABLE orders')
@@ -1582,7 +1871,8 @@ class Database:
                             if row and hashlib.sha256(row[0].encode('utf8')).hexdigest() == digest:
                                 con.execute('UPDATE settings SET value=? WHERE key=?', (DEFAULT_SETTINGS[key], key))
                         for idx, (old_title, old_desc, old_rub, old_stars, old_days, old_prev) in enumerate(V25_SEED_UPGRADES):
-                            new_title, new_desc, new_rub, new_stars, new_days, new_prev = SEED_TARIFFS[idx]
+                            target_idx = idx if idx < 4 else idx + 1
+                            new_title, new_desc, new_rub, new_stars, new_days, new_prev = SEED_TARIFFS[target_idx]
                             if old_title != new_title:
                                 con.execute('UPDATE tariffs SET title=? WHERE title=?', (new_title, old_title))
                             con.execute(
@@ -1615,7 +1905,8 @@ class Database:
                             if row and hashlib.sha256(row[0].encode('utf8')).hexdigest() == digest:
                                 con.execute('UPDATE settings SET value=? WHERE key=?', (DEFAULT_SETTINGS[key], key))
                         for idx, (old_title, old_desc, old_rub, old_stars, old_days, old_prev) in enumerate(V26_SEED_UPGRADES):
-                            new_title, new_desc, new_rub, new_stars, new_days, new_prev = SEED_TARIFFS[idx]
+                            target_idx = idx if idx < 4 else idx + 1
+                            new_title, new_desc, new_rub, new_stars, new_days, new_prev = SEED_TARIFFS[target_idx]
                             if old_title != new_title:
                                 con.execute('UPDATE tariffs SET title=? WHERE title=?', (new_title, old_title))
                             con.execute(
@@ -1632,7 +1923,7 @@ class Database:
                             )
                         con.execute(
                             "UPDATE tariffs SET title=? WHERE title IN ('🖤 Black VIP: Всё + Личный поиск', '🖤 Black VIP: Консьерж 24/7')",
-                            (SEED_TARIFFS[6][0],),
+                            (SEED_TARIFFS[7][0],),
                         )
                         con.execute("DELETE FROM settings WHERE key='model_url'")
                         con.execute('DROP INDEX IF EXISTS custom_requests_user')
@@ -1670,6 +1961,38 @@ class Database:
                                     (SEED_TARIFFS[6][0],))
                         con.execute('PRAGMA user_version=30')
 
+                    if version < 31:
+                        # Restore the keyboard for users whose revision was saved without sending it.
+                        con.execute("UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='menu_revision'")
+                        # Match ON DELETE SET NULL for old orders whose tariff is already missing.
+                        con.execute("""UPDATE orders SET tariff_id=NULL
+                            WHERE tariff_id IS NOT NULL
+                              AND NOT EXISTS (SELECT 1 FROM tariffs WHERE tariffs.id=orders.tariff_id)""")
+                        con.execute('PRAGMA user_version=31')
+
+                    if version < 32:
+                        con.execute("UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='menu_revision'")
+                        con.execute('PRAGMA user_version=32')
+
+                    if version < 33:
+                        # Attribute the first known historical /start to its most recent preceding request.
+                        con.execute("""WITH starts AS (
+                            SELECT u.first_start_at AS started_at, (
+                                SELECT e.id FROM greeting_events e WHERE e.user_id=u.user_id
+                                  AND e.requested_at BETWEEN CAST(strftime('%s',u.first_start_at) AS INTEGER)-30*86400
+                                                         AND CAST(strftime('%s',u.first_start_at) AS INTEGER)
+                                ORDER BY e.requested_at DESC,e.rowid DESC LIMIT 1
+                            ) AS event_id FROM users u WHERE u.first_start_at IS NOT NULL
+                        )
+                        UPDATE greeting_events SET bot_started_at=starts.started_at FROM starts
+                        WHERE greeting_events.id=starts.event_id AND greeting_events.bot_started_at IS NULL""")
+                        con.execute('PRAGMA user_version=33')
+
+                    order_columns = {row['name'] for row in con.execute('PRAGMA table_info(orders)')}
+                    for column in ('notice_sent_at', 'checkout_shown_at'):
+                        if column not in order_columns:
+                            con.execute(f'ALTER TABLE orders ADD COLUMN {column} TEXT')
+
                     recovery_row = con.execute(
                         "SELECT value FROM settings WHERE key='payment_gap_recovery_v1'"
                     ).fetchone()
@@ -1705,6 +2028,106 @@ class Database:
                             "INSERT OR REPLACE INTO settings(key, value) VALUES('payment_gap_recovery_v2', '1')"
                         )
 
+                    if version < 34:
+                        previous_welcome = (
+                            "<b>Добро пожаловать, {name}!</b> 👋\n\n"
+                            "Ты в закрытом архиве {project_name}. Внутри — фуллы из TikTok, записи эфиров и отдельные подборки.\n\n"
+                            "👇 <b>Открой каталог, чтобы выбрать свой раздел.</b>"
+                        )
+                        con.execute("UPDATE settings SET value=? WHERE key='welcome' AND value=?",
+                                    (DEFAULT_SETTINGS['welcome'], previous_welcome))
+                        con.execute("""INSERT OR IGNORE INTO purchase_expiry_messages(purchase_id,after_sent_at)
+                            SELECT p.id,? FROM purchases p WHERE p.expiry_notice_sent=1 OR (
+                              p.expires_at<=? AND NOT EXISTS (
+                                SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.state NOT IN ('expired','revoked')
+                              ))""", (now(), now()))
+                        con.execute('PRAGMA user_version=34')
+
+                    if version < 35:
+                        con.execute(
+                            "UPDATE welcome_channels SET owner_type='owner' WHERE partner_id IS NULL AND owner_type='unassigned'"
+                        )
+                        con.execute(
+                            """UPDATE users SET source_kind='owner', source_locked_until=?
+                               WHERE source_kind='' AND (first_start_at IS NOT NULL OR EXISTS (
+                                   SELECT 1 FROM orders o WHERE o.user_id=users.user_id
+                                     AND o.status IN ('paid','refunded') AND o.provider!='admin'
+                               ))""",
+                            (in_seconds(30 * 86400),),
+                        )
+                        con.execute('PRAGMA user_version=35')
+
+                    con.execute('''CREATE TABLE IF NOT EXISTS welcome_deliveries(
+                        delivery_key TEXT PRIMARY KEY REFERENCES welcome_requests(delivery_key) ON DELETE CASCADE,
+                        event_id TEXT NOT NULL REFERENCES greeting_events(id) ON DELETE CASCADE,
+                        request_json TEXT NOT NULL, retry_at INTEGER NOT NULL)''')
+                    con.execute('CREATE INDEX IF NOT EXISTS welcome_deliveries_retry ON welcome_deliveries(retry_at)')
+                    if 'partner_id' not in {row['name'] for row in con.execute('PRAGMA table_info(greeting_events)')}:
+                        con.execute('ALTER TABLE greeting_events ADD COLUMN partner_id INTEGER')
+                        con.execute("""UPDATE greeting_events AS e SET partner_id=COALESCE(
+                            (SELECT o.partner_id FROM orders o WHERE o.greeting_event_id=e.id AND o.partner_id IS NOT NULL
+                             ORDER BY o.created_at,o.id LIMIT 1),
+                            (SELECT c.partner_id FROM welcome_channels c JOIN partners p ON p.user_id=c.partner_id
+                             WHERE c.chat_id=e.chat_id AND c.owner_type='partner'
+                               AND e.requested_at>=CAST(strftime('%s',p.created_at) AS INTEGER)))""")
+                    con.execute('CREATE INDEX IF NOT EXISTS greeting_events_partner_time ON greeting_events(partner_id,requested_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS orders_partner_paid ON orders(partner_id,status,paid_at)')
+                    con.execute('''CREATE TABLE IF NOT EXISTS screen_views(
+                        user_id INTEGER NOT NULL,
+                        screen_key TEXT NOT NULL,
+                        tariff_id INTEGER NOT NULL DEFAULT 0,
+                        first_viewed_at TEXT NOT NULL,
+                        last_viewed_at TEXT NOT NULL,
+                        views_count INTEGER NOT NULL DEFAULT 1 CHECK(views_count >= 1),
+                        PRIMARY KEY(user_id, screen_key, tariff_id)
+                    )''')
+                    con.execute('CREATE INDEX IF NOT EXISTS screen_views_key_last ON screen_views(screen_key, tariff_id, last_viewed_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS screen_views_last_user ON screen_views(last_viewed_at, user_id)')
+                    con.execute('CREATE INDEX IF NOT EXISTS screen_views_first_tariff ON screen_views(screen_key, user_id, first_viewed_at)')
+                    if 'storefront_layout' not in {row['name'] for row in con.execute('PRAGMA table_info(orders)')}:
+                        con.execute("""ALTER TABLE orders ADD COLUMN storefront_layout TEXT NOT NULL DEFAULT 'post'
+                            CHECK(storefront_layout IN ('post', 'inline'))""")
+                    # Backfill only when creating the table. screen_views also includes new layouts after launch.
+                    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storefront_views'").fetchone():
+                        con.execute('''CREATE TABLE storefront_views(
+                            storefront_layout TEXT NOT NULL CHECK(storefront_layout IN ('post', 'inline')),
+                            user_id INTEGER NOT NULL,
+                            last_viewed_at TEXT NOT NULL,
+                            last_checkout_at TEXT,
+                            PRIMARY KEY(storefront_layout, user_id)
+                        )''')
+                        con.execute('''CREATE INDEX storefront_views_period
+                            ON storefront_views(last_viewed_at)''')
+                        con.execute("""INSERT INTO storefront_views(
+                                storefront_layout, user_id, last_viewed_at, last_checkout_at)
+                            SELECT 'post', user_id, MAX(viewed_at), MAX(checkout_at)
+                            FROM (
+                                SELECT user_id, last_viewed_at AS viewed_at,
+                                       CASE WHEN screen_key='checkout' THEN last_viewed_at END AS checkout_at
+                                FROM screen_views WHERE screen_key IN ('catalog', 'tariff', 'preview', 'checkout')
+                                UNION ALL
+                                SELECT user_id, last_viewed_at, NULL FROM users
+                                WHERE last_viewed_tariff_id IS NOT NULL AND COALESCE(last_viewed_at, '')!=''
+                                UNION ALL
+                                SELECT user_id, checkout_shown_at, checkout_shown_at FROM orders
+                                WHERE provider!='admin' AND COALESCE(checkout_shown_at, '')!=''
+                            )
+                            GROUP BY user_id""")
+                    con.execute('CREATE INDEX IF NOT EXISTS orders_status_paid ON orders(status, paid_at)')
+                    for table, additions in {
+                        'greeting_events': {'invite_source': 'TEXT', 'invite_label': 'TEXT', 'is_paid_entry': 'INTEGER'},
+                        'orders': {'invoice_shown_at': 'TEXT', 'invoice_failure_at': 'TEXT',
+                                   'invoice_failure_kind': 'TEXT', 'invoice_rejected_at': 'TEXT',
+                                   'reconcile_failure_at': 'TEXT', 'storefront_experiment_id': 'INTEGER'},
+                    }.items():
+                        columns = {row['name'] for row in con.execute(f'PRAGMA table_info({table})')}
+                        for column, definition in additions.items():
+                            if column not in columns:
+                                con.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+                    con.execute('CREATE INDEX IF NOT EXISTS orders_invoice_failure ON orders(invoice_failure_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS orders_storefront_experiment ON orders(storefront_experiment_id,user_id)')
+                    self._init_paid_order_channels(con, rebuilt_orders=version < 34)
+
                     if not con.execute('SELECT 1 FROM tariffs LIMIT 1').fetchone():
                         tiers = {5: 'ultra', 6: 'ultra', 7: 'diamond'}
                         con.executemany(
@@ -1713,6 +2136,8 @@ class Database:
                             (tariff + (int(idx <= 5), tiers.get(idx, ''))
                              for idx, tariff in enumerate(SEED_TARIFFS, 1)),
                         )
+
+                    _restore_bundle_channels(con)
 
                     # Seed dormant promo code for broadcast campaigns; disabled on entry
                     # so cold traffic checks out at storefront prices without extra friction.
@@ -1734,13 +2159,16 @@ class Database:
         return (await self.setting('project_name') or {}).get('value') or DEFAULT_PROJECT_NAME
 
     async def paid_channel(self, chat_id: int) -> bool:
-        return bool(await self.read("""SELECT 1 FROM grants WHERE chat_id=?
-            UNION ALL SELECT 1 FROM product_channel_links WHERE chat_id=?
-            UNION ALL SELECT 1 FROM tariffs
-                WHERE ',' || replace(replace(channel_ids, ' ', ''), char(10), ',') || ',' LIKE ?
-            UNION ALL SELECT 1 FROM orders o, json_each(o.channels) c
-                WHERE o.status IN ('pending','review','paid') AND c.value=? LIMIT 1""",
-            (chat_id, chat_id, f'%,{chat_id},%', chat_id)))
+        return bool(await self.read(PAID_CHANNEL_SQL, (chat_id, chat_id, f'%,{chat_id},%', chat_id)))
+
+    async def owner_acquisition_requests(self, requested_since: int) -> int:
+        result = await self.read(f"""SELECT COUNT(DISTINCT e.user_id) AS requests FROM greeting_events e
+            WHERE e.requested_at>=? AND {owner_acquisition_sql('e')}""", (requested_since,))
+        return result['requests']
+
+    async def greeting_panel_channels(self, limit: int, offset: int) -> list[dict]:
+        """Return non-product, owner-level welcome channels ordered for the greetings panel."""
+        return await self.read(NON_PAID_WELCOME_CHANNELS_SQL, (limit, offset), many=True)
 
     async def set_setting(self, key: str, value: str | None = None,
                           media_id: str | None = None, media_type: str | None = None) -> None:
@@ -1764,19 +2192,22 @@ class Database:
         await self.atomic(txn)
 
     async def register(self, user_id: int, username: str | None = None, name: str | None = None,
-                       *, via_start: bool = False):
+                       *, via_start: bool = False, is_premium: bool | None = None):
         def txn(con):
             timestamp = now()
-            con.execute('''INSERT INTO users(user_id,username,name,created_at,last_seen,first_start_at)
-                        VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+            con.execute('''INSERT INTO users(user_id,username,name,created_at,last_seen,first_start_at,is_premium)
+                        VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
                         username=CASE WHEN ? IS NOT NULL THEN excluded.username ELSE users.username END,
                         name=CASE WHEN ? IS NOT NULL THEN excluded.name ELSE users.name END,
                         last_seen=excluded.last_seen,
                         first_start_at=COALESCE(users.first_start_at,excluded.first_start_at),
+                        is_premium=CASE WHEN ? IS NOT NULL THEN excluded.is_premium ELSE users.is_premium END,
                         promo_push_retry_at=CASE WHEN ? AND COALESCE(users.promo_push_retry_at,'')>='9999-' THEN NULL ELSE users.promo_push_retry_at END,
                         review_push_retry_at=CASE WHEN ? AND COALESCE(users.review_push_retry_at,'')>='9999-' THEN NULL ELSE users.review_push_retry_at END''',
                         (user_id, username or '', name or '', timestamp, timestamp,
-                         timestamp if via_start else None, username, name,
+                         timestamp if via_start else None, 1 if is_premium else 0,
+                         username, name,
+                         1 if is_premium is not None else None,
                          1 if via_start else 0, 1 if via_start else 0))
         await self.atomic(txn)
 
@@ -1795,3 +2226,24 @@ async def reviews_visible(db: Database) -> bool:
 
 async def help_visible(db: Database) -> bool:
     return (await db.setting('help_visible') or {}).get('value', '1') == '1'
+
+
+async def partners_visible(db: Database) -> bool:
+    return (await db.setting('partners_visible') or {}).get('value', '1') == '1'
+
+
+async def partner_settings(db: Database) -> dict[str, str]:
+    rows = await db.read(
+        "SELECT key,value FROM settings WHERE key IN ("
+        "'partners_visible','partner_sbp_fee_pct','partner_crypto_fee_pct',"
+        "'partner_stars_hold_days','partner_min_payout_rub','partner_star_usd','partner_usd_rub')",
+        many=True,
+    )
+    values = {row['key']: row['value'] for row in rows}
+    return {
+        key: values.get(key) or DEFAULT_SETTINGS[key]
+        for key in (
+            'partners_visible', 'partner_sbp_fee_pct', 'partner_crypto_fee_pct',
+            'partner_stars_hold_days', 'partner_min_payout_rub', 'partner_star_usd', 'partner_usd_rub',
+        )
+    }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -212,7 +213,8 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_recent_orders_break_same_second_ties_by_newest_order(self):
         for index in range(4):
             await self.db.execute('UPDATE tariffs SET title=? WHERE id=1', (f'Product {index}',))
-            await self.paid(paid_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+            order = await self.paid(paid_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+            await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), order['id']))
         self.assertEqual([title for title, _ in await self.shop.get_recent_purchases()],
                          ['Product 3', 'Product 2', 'Product 1'])
 
@@ -297,7 +299,7 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.read("SELECT discount FROM promos WHERE code='LUXURYNEW'"))['discount'], 150)
         self.assertEqual((await self.db.read("SELECT discount FROM promos WHERE code='KEEP200'"))['discount'], 200)
         self.assertEqual((await self.shop.get_tariff(1))['stars'], 333)
-        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 30)
+        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 35)
 
         await self.db.execute("UPDATE promos SET discount=250 WHERE code='LUXURYNEW'")
         await self.db.execute('PRAGMA user_version=10')
@@ -312,7 +314,7 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         for digest in V12_SECTION_DIGESTS.values():
             self.assertIsNotNone(re.fullmatch(r'[0-9a-f]{64}', digest))
         self.assertEqual(len(V12_SEED_UPGRADES), len(V18_SEED_UPGRADES))
-        self.assertEqual(len(SEED_TARIFFS), 7)
+        self.assertEqual(len(SEED_TARIFFS), 8)
 
         for key in V12_SECTION_DIGESTS:
             rendered = DEFAULT_SETTINGS[key].format(
@@ -334,11 +336,11 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
                 'stars': stars,
                 'duration_days': days,
             }
-            for body_key, buyers_arg in (('description', 1200), ('preview', None)):
+            for body_key, details in (('description', False), ('preview', True)):
                 txt = product_text(
                     base,
                     max(stars - 75, 1),
-                    buyers=buyers_arg,
+                    details=details,
                     promo='LUXURYNEW',
                     rub=max(rub - 150, 1),
                 )
@@ -385,7 +387,7 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t2['title'], SEED_TARIFFS[1][0])
         self.assertEqual((t2['preview_description'], t2['rub'], t2['stars']), ('Custom preview', 777, 333))
         self.assertEqual((t5['title'], t5['preview_description'], t5['tier']), (SEED_TARIFFS[4][0], SEED_TARIFFS[4][5], 'ultra'))
-        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 30)
+        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 35)
 
     async def test_v12_upgrade_updates_hybrid_sections_seed_prices_and_disables_default_promo(self):
         self.assertEqual(set(V11_SECTION_DIGESTS), {'join_welcome', 'welcome', 'welcome_back', 'catalog'})
@@ -416,12 +418,12 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.setting('welcome'))['media_id'], 'wcover')
         self.assertEqual((await self.db.setting('catalog'))['value'], 'My custom catalog')
         self.assertEqual((await self.db.setting('catalog'))['media_id'], 'ccover')
-        self.assertEqual(((await self.shop.get_tariff(1))['rub'], (await self.shop.get_tariff(1))['stars']), (240, 125))
+        self.assertEqual(((await self.shop.get_tariff(1))['rub'], (await self.shop.get_tariff(1))['stars']), (190, 99))
         self.assertEqual(((await self.shop.get_tariff(2))['rub'], (await self.shop.get_tariff(2))['stars']), (777, 333))
-        self.assertEqual(((await self.shop.get_tariff(5))['rub'], (await self.shop.get_tariff(5))['stars']), (1190, 620))
+        self.assertEqual(((await self.shop.get_tariff(5))['rub'], (await self.shop.get_tariff(5))['stars']), (990, 499))
         self.assertEqual((await self.db.read("SELECT enabled FROM promos WHERE code='LUXURYNEW'"))['enabled'], 0)
         self.assertEqual((await self.db.read("SELECT enabled FROM promos WHERE code='HOT300'"))['enabled'], 1)
-        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 30)
+        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 35)
 
         await self.db.execute("UPDATE promos SET discount=200,enabled=1 WHERE code='LUXURYNEW'")
         await self.db.execute('PRAGMA user_version=11')
@@ -489,7 +491,7 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
 
             migrated = Database(legacy_path)
             await migrated.init()
-            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 30)
+            self.assertEqual((await migrated.read('PRAGMA user_version'))['user_version'], 35)
             self.assertIsNone(await migrated.setting('model_url'))
             self.assertIsNone(await migrated.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_invoices'"))
             self.assertIsNone(await migrated.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_requests'"))
@@ -517,24 +519,24 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(upgrade['amount_rub'], due)
 
     async def test_upgrade_offers_credit_floor_and_ownership_rules(self):
-        await self.db.execute("UPDATE tariffs SET channel_ids='-100555' WHERE id IN (2, 3, 4, 5, 6, 7)")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100555', active=1 WHERE id IN (2, 3, 4, 5, 6, 7, 8)")
         await self.db.register(303, 'free', 'Admin Grant')
         admin_order = await self.shop.create_order(303, 1, 'admin', duration_days=7)
         await self.shop.settle(admin_order['id'], 'admin')
         self.assertEqual(await self.shop.upgrade_offers(303), [])
         self.assertFalse(await self.shop.is_paying_user(303))
 
-        # Base entry (240 RUB) -> ULTRA VIP = 950 RUB, DIAMOND CLUB = 2250 RUB
+        # Base entry (190 RUB) -> ULTRA VIP = 1000 RUB, DIAMOND CLUB = 2300 RUB
         trial = await self.shop.create_order(101, 1, 'stars')
         await self.shop.settle(trial['id'], 'stars', charge_id='chg-trial')
         offers = await self.shop.upgrade_offers(101)
         by_kind = {item['kind']: item for item in offers}
         self.assertEqual(set(by_kind), {'ULTRA', 'DIAMOND'})
-        self.assertEqual(by_kind['ULTRA']['rub'], 1190 - 240)
-        self.assertEqual(by_kind['ULTRA']['stars'], scale_stars(1190, 620, 950))
-        self.assertEqual(by_kind['DIAMOND']['rub'], 2490 - 240)
+        self.assertEqual(by_kind['ULTRA']['rub'], 1190 - 190)
+        self.assertEqual(by_kind['ULTRA']['stars'], scale_stars(1190, 590, 1000))
+        self.assertEqual(by_kind['DIAMOND']['rub'], 2490 - 190)
 
-        # Upgrade to ULTRA VIP -> only DIAMOND remains for 1300 RUB (credit = 240 + 950 = 1190)
+        # Upgrade to ULTRA VIP -> only DIAMOND remains for 1300 RUB (credit = 190 + 1000 = 1190)
         up_ultra = await self.shop.create_upgrade_order(101, by_kind['ULTRA']['tariff']['id'], '2328')
         await self.shop.set_external(up_ultra['id'], '2328', 'ext-ultra', 'https://gw/ultra')
         self.assertTrue(await self.shop.settle(up_ultra['id'], '2328', external_id='ext-ultra'))
@@ -544,13 +546,13 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         # Black VIP high-anchor buyer never receives nonsensical lower-tier "upgrade" offers
         await self.db.register(505, 'black', 'Black')
-        black_ord = await self.shop.create_order(505, 7, 'stars')
+        black_ord = await self.shop.create_order(505, 8, 'stars')
         await self.shop.settle(black_ord['id'], 'stars', charge_id='chg-black')
         self.assertEqual(await self.shop.upgrade_offers(505), [])
 
-        # Whale paying multiple 30d tariffs hits the 300 RUB upgrade floor
+        # Whale paying multiple tariffs hits the upgrade floor
         await self.db.register(404, 'whale', 'Whale')
-        for idx, tid in enumerate((2, 3, 4)):
+        for idx, tid in enumerate((1, 2, 3, 4)):
             ord_row = await self.shop.create_order(404, tid, 'stars')
             await self.shop.settle(ord_row['id'], 'stars', charge_id=f'w-{idx}')
         whale_offers = {item['kind']: item for item in await self.shop.upgrade_offers(404)}
@@ -564,11 +566,37 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.shop.upgrade_offers(404), [])
         self.assertFalse(await self.shop.authorize_stars(stale_ultra['id'], 404, stale_ultra['amount_stars'], 'chk-stale-up'))
 
+        # Partial upgrade_credit_pct scales past-purchase discount and credits micro_offer orders.
+        await self.db.register(606, 'micro', 'Micro')
+        await self.db.execute(
+            "INSERT INTO tariffs(title,rub,stars,duration_days,active,channel_ids,micro_offer) VALUES('Trial',200,100,7,0,'-100555',1)"
+        )
+        m_tid = (await self.db.read("SELECT id FROM tariffs WHERE micro_offer=1 ORDER BY id DESC LIMIT 1"))['id']
+        await self.db.set_setting('micro_offer_enabled', '1')
+        await self.db.set_setting('micro_offer_tariff_id', str(m_tid))
+        await self.db.execute(
+            "INSERT INTO campaign_touches(user_id,campaign,prepared_at,sent_at) VALUES(606,'micro_offer',?,?)",
+            (now(), now()),
+        )
+        m_touch = (await self.db.read("SELECT id FROM campaign_touches WHERE user_id=606 AND campaign='micro_offer'"))['id']
+        terms = json.dumps({'title': 'Trial', 'rub': 200, 'stars': 100, 'duration_days': 7,
+                            'channel_ids': '-100555', 'delivery_urls': '[]', 'allow_no_channel': 0})
+        await self.db.execute(
+            'INSERT INTO micro_offers(user_id,touch_id,tariff_id,terms,expires_at) VALUES(?,?,?,?,?)',
+            (606, m_touch, m_tid, terms, in_seconds(3600)),
+        )
+        m_order = await self.shop.create_micro_order(606, m_touch, 'stars')
+        await self.shop.settle(m_order['id'], 'stars', charge_id='chg-micro-606')
+        await self.db.set_setting('upgrade_credit_pct', '60')
+        m_offers = {item['kind']: item for item in await self.shop.upgrade_offers(606)}
+        self.assertEqual(m_offers['ULTRA']['credit_rub'], 120)
+        self.assertEqual(m_offers['ULTRA']['rub'], 1190 - 120)
+
     async def test_v14_tier_migration_keeps_renamed_ultra_diamond_and_promo_holds_dedup_user(self):
         # Fresh DB sets explicit flagship tier on seeded #5 ('ultra') and #6 ('diamond')
         t5 = await self.shop.get_tariff(5)
-        t6 = await self.shop.get_tariff(6)
-        self.assertEqual((t5['tier'], t6['tier']), ('ultra', 'diamond'))
+        t7 = await self.shop.get_tariff(7)
+        self.assertEqual((t5['tier'], t7['tier']), ('ultra', 'diamond'))
 
         # Renaming #5 without 'ULTRA' in the title preserves upgrade offers, whale radar, expiry suppression & stats profile
         await self.db.execute("UPDATE tariffs SET channel_ids='-100111' WHERE id IN (1, 5, 6)")
@@ -584,10 +612,11 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         o_up = await self.shop.create_upgrade_order(101, 5, 'stars')
         await self.shop.settle(o_up['id'], 'stars', charge_id='chg-ren-ultra')
-        # Whale radar flags renamed #5 payment as VIP-тариф
+        # Alerts notify on both the trial order and the renamed #5 VIP upgrade payment
         cfg = Config('123:mock', frozenset({901}))
         bot = NS(send_message=AsyncMock())
-        self.assertEqual(await dispatch_whale_alerts(bot, self.db, cfg), 1)
+        self.assertEqual(await dispatch_whale_alerts(bot, self.db, cfg), 2)
+        self.assertIn('НОВАЯ ПОКУПКА', bot.send_message.await_args_list[0].args[1])
         self.assertIn('VIP-тариф', bot.send_message.await_args.args[1])
 
         # Expiring trial purchase does not nag user who owns renamed tier='ultra'
@@ -595,7 +624,8 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         await self.db.execute("UPDATE grants SET state='expired' WHERE purchase_id=?", (purchase['id'],))
         self.assertFalse(await send_expiry_upsell_if_needed(bot, self.db, self.shop, purchase['id']))
 
-        # Deduplicated promo holds: 1 user with 2 pending external drafts consumes 1 slot (not 2)
+        # Deduplicated promo holds: 1 user with 2 legacy pending drafts consumes 1 slot (not 2).
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE id=?', (in_seconds(-1), purchase['id']))
         await self.db.register(202)
         await self.db.execute("INSERT INTO promos(code,discount,max_uses,enabled) VALUES('LIMITED2',100,2,1)")
         await self.shop.activate_promo(101, 'LIMITED2')
@@ -633,7 +663,7 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         await self.db.set_setting('join_welcome', old_v21_join_welcome, media_id='jcover', media_type='photo')
         await self.db.execute('PRAGMA user_version=21')
         await self.db.init()
-        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 30)
+        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 35)
         self.assertEqual((await self.db.setting('join_welcome'))['value'], DEFAULT_SETTINGS['join_welcome'])
         self.assertEqual((await self.db.setting('join_welcome'))['media_id'], 'jcover')
 
@@ -661,7 +691,7 @@ class DomainRegressionTests(unittest.IsolatedAsyncioTestCase):
         await self.db.set_setting('join_welcome', old_v27_join_welcome, media_id='jcover27', media_type='photo')
         await self.db.execute('PRAGMA user_version=27')
         await self.db.init()
-        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 30)
+        self.assertEqual((await self.db.read('PRAGMA user_version'))['user_version'], 35)
         self.assertEqual((await self.db.setting('join_welcome'))['value'], DEFAULT_SETTINGS['join_welcome'])
         self.assertEqual((await self.db.setting('join_welcome'))['media_id'], 'jcover27')
 

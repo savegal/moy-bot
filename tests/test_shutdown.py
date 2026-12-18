@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+import socket
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import User
+from aiogram.methods import CopyMessages, SendMessage, SendPhoto, SendRichMessage
+from aiogram.types import InputRichMessage, User
 
-from main import poll_until_stopped
+from aurora_bot.config import Config
+from main import build_bot, main, poll_until_stopped
 
 
 class OfflineSession(AiohttpSession):
@@ -29,6 +35,31 @@ class OfflineSession(AiohttpSession):
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_occupied_http_port_has_a_clear_startup_error(self):
+        with TemporaryDirectory() as temp, socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            config = Config('123:mock', frozenset({99}), db_path=str(Path(temp) / 'bot.sqlite3'), http_port=port)
+            with patch.object(Config, 'from_env', return_value=config), patch('main.build_dispatcher'):
+                with self.assertRaisesRegex(SystemExit, rf'127\.0\.0\.1:{port} is already in use'):
+                    await main()
+
+    async def test_outgoing_text_media_and_rich_messages_are_protected(self):
+        bot = build_bot(Config('123:mock', frozenset({99})))
+        try:
+            for method in (
+                SendMessage(chat_id=1, text='fixture'),
+                SendPhoto(chat_id=1, photo='fixture-photo'),
+                SendRichMessage(chat_id=1, rich_message=InputRichMessage(html='<p>fixture</p>')),
+                CopyMessages(chat_id=1, from_chat_id=2, message_ids=[1, 2]),
+            ):
+                with self.subTest(method=type(method).__name__):
+                    encoded = bot.session.build_form_data(bot, method)()
+                    self.assertIn(b'protect_content=true', encoded._value)
+        finally:
+            await bot.session.close()
+
     async def test_cancel_stops_getupdates_before_session_cleanup(self):
         session = OfflineSession()
         bot = Bot('123:mock', session=session)

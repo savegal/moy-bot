@@ -20,16 +20,55 @@ from aurora_bot.db import Database, in_seconds
 from aurora_bot.greetings import greet_request, observe_channel, retry_welcome_approvals, send_welcome
 from aurora_bot.handlers_user import (UserInput, before_checkout, check_payment, claim_promo_one_click,
                                       external_pay_invoice, my_accesses, my_orders,
-                                      pay_options, payment_support, profile_callback, profile_message,
+                                      pay_options, profile_callback, profile_message,
                                       promo_start, show_catalog, successful_stars, support_fallback,
                                       tariff_card, tariff_preview, track_shop_interaction, welcome)
 from aurora_bot.payments import Payments
 from aurora_bot.service import Shop, ShopError
-from aurora_bot.ui import (MENU_STATS_PREFIX, is_https_url, kb, cb, menu, plain_html, send_section,
-                           send_text, validate_section_html)
+from aurora_bot.ui import (MENU_STATS_PREFIX, is_https_url, kb, cb, menu, plain_html, rich_paragraphs, send_section,
+                           send_text, tariff_section, validate_section_html)
 
 
 class HTMLRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def test_ultra_price_anchor_appears_next_to_rubles_in_both_tariff_layouts(self):
+        tariff = {'title': 'ВСЁ СРАЗУ', 'tier': 'ultra', 'rub': 900, 'stars': 450, 'duration_days': 0}
+        for details in (False, True):
+            with self.subTest(details=details):
+                section = tariff_section(tariff, 450, details=details, rub=900, project_name='Test',
+                                         separate_rub=2440)
+                for layout in ('value', 'rich_html'):
+                    self.assertIn('<b>900 ₽</b> <s>2 440 ₽</s>', section[layout])
+        regular = tariff_section({**tariff, 'tier': 'regular'}, 450, details=False, rub=900, project_name='Test',
+                                 separate_rub=2440)
+        self.assertNotIn('2 440', regular['value'])
+        self.assertNotIn('2 440', regular['rich_html'])
+
+    def test_inline_bundle_keeps_prices_in_the_table_and_full_description(self):
+        description = '\n'.join(f'Архив {index} · описание раздела' for index in range(8))
+        formatted = description.replace('\n', '<br>')
+        tariff = {'title': 'ВСЁ СРАЗУ', 'tier': 'ultra', 'rub': 900, 'stars': 450, 'duration_days': 0,
+                  'description': description}
+        for details in (False, True):
+            with self.subTest(details=details):
+                section = tariff_section(tariff, 450, details=details, rub=900, project_name='Test',
+                                         separate_rub=2440, inline=True)['rich_html']
+                self.assertIn('<td>Стоимость</td><td><b>900 ₽</b></td>', section)
+                self.assertIn('<td>Telegram Stars</td><td><b>450 ⭐</b></td>', section)
+                self.assertLess(section.index('</table>'), section.index('<s>2 440 ₽</s>'))
+                quote = '<blockquote>' if details else '<blockquote expandable>'
+                self.assertIn(f'{quote}{formatted}</blockquote>', section)
+
+    def test_rich_paragraphs_keep_quotes_and_code_as_separate_blocks(self):
+        source = ('<b>Верх\n\nстрока</b>\n\n<blockquote expandable>Цитата\nещё</blockquote>\n'
+                  '<pre><code class="language-python">line1\nline2</code></pre>\n'
+                  '<span class="tg-spoiler">Скрыто</span>')
+        validate_section_html(source)
+        self.assertEqual(
+            rich_paragraphs(source),
+            '<p><b>Верх<br><br>строка</b></p><blockquote expandable>Цитата<br>ещё</blockquote>'
+            '<pre><code class="language-python">line1\nline2</code></pre><p><tg-spoiler>Скрыто</tg-spoiler></p>',
+        )
+
     async def test_invalid_html_fallback_preserves_all_text_and_keyboard(self):
         markup = kb((cb('Каталог', 'catalog'),))
         content = '<b>' + 'Long &amp; complete ' * 150 + '</b>'
@@ -83,7 +122,7 @@ class HTMLRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_invalid_https_port_is_rejected_and_legacy_menu_name_is_bounded(self):
         self.assertFalse(is_https_url('https://example.com:invalid'))
-        self.assertLess(len(menu('X' * 2000).keyboard[2][0].text), 100)
+        self.assertTrue(all(len(b.text) < 100 for row in menu().keyboard for b in row))
 
 
 class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
@@ -100,29 +139,41 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         return NS(data=data, from_user=NS(id=101, full_name='Alice'), answer=AsyncMock(),
                   message=NS(answer=AsyncMock()))
 
+    async def test_ultra_price_anchor_uses_the_current_tariff_prices(self):
+        await self.db.execute("UPDATE tariffs SET rub=610, channel_ids='-100111' WHERE id BETWEEN 1 AND 4")
+        await self.db.execute("UPDATE tariffs SET rub=900, tier='ultra', channel_ids='-100555' WHERE id=5")
+        with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
+            await tariff_card(self.call('tariff:5'), self.shop)
+            self.assertIn('<b>900 ₽</b> <s>2 440 ₽</s> по отдельности', sender.await_args.args[1]['value'])
+            await self.db.execute('UPDATE tariffs SET rub=710 WHERE id=1')
+            await tariff_card(self.call('tariff:5'), self.shop)
+            self.assertIn('<b>900 ₽</b> <s>2 540 ₽</s> по отдельности', sender.await_args.args[1]['rich_html'])
+
     async def test_catalog_pages_keep_large_store_accessible(self):
         shop = NS(catalogs=AsyncMock(return_value=[{'id': n, 'title': f'Product {n}'} for n in range(1, 122)]),
                   user_promo=AsyncMock(return_value=None))
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await show_catalog(self.call('catalog'), shop, self.db)
             keyboard = sender.await_args.args[2].inline_keyboard
-            self.assertEqual(len(keyboard), 11)
+            self.assertEqual(len(keyboard), 7)
             self.assertEqual(keyboard[-1][0].callback_data, 'catalog:1')
-            await show_catalog(self.call('catalog:12'), shop, self.db, page=12)
+            await show_catalog(self.call('catalog:21'), shop, self.db, page=21)
             keyboard = sender.await_args.args[2].inline_keyboard
             self.assertEqual(keyboard[0][0].callback_data, 'tariff:121')
-            self.assertEqual(keyboard[-1][0].callback_data, 'catalog:11')
+            self.assertEqual(keyboard[-1][0].callback_data, 'catalog:19')
 
     async def test_empty_catalog_says_it_is_empty(self):
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await show_catalog(self.call('catalog'), NS(catalogs=AsyncMock(return_value=[])), self.db)
             self.assertIn('Каталог временно пуст', sender.await_args.args[1]['value'])
+            self.assertIsNone(sender.await_args.args[2])
 
     async def test_purchase_list_can_reach_older_products(self):
         for index in range(9):
             await self.db.execute('UPDATE tariffs SET title=? WHERE id=1', (f'Товар {index}',))
             order = await self.shop.create_order(101, 1, 'stars')
             await self.shop.settle_stars(order['id'], 101, order['amount_stars'], f'charge-{index}')
+            await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), order['id']))
         first = self.call('my_orders')
         await my_orders(first, self.db)
         self.assertIn('Товар 8', first.message.answer.await_args.args[0])
@@ -206,14 +257,11 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await pay_options(self.call('pay_options:1'), bot, self.shop, self.db, payments, config)
             rows = sender.await_args.kwargs['markup'].inline_keyboard
-            self.assertEqual([row[0].callback_data for row in rows], ['ext_pay:cryptopay:1', None, 'tariff:1'])
-            self.assertEqual(rows[0][0].style, 'primary')
-            self.assertEqual(rows[1][0].url, 'https://t.me/$checkout')
+            self.assertEqual([row[0].callback_data for row in rows], [None, 'ext_pay:cryptopay:1', 'tariff:1'])
+            self.assertEqual(rows[0][0].url, 'https://t.me/$checkout')
+            self.assertIsNone(rows[1][0].style)
+            self.assertRegex(sender.await_args.args[1]['value'], r'К оплате · <b>\d+ Stars или \d+ ₽</b>')
             self.assertNotIn('СБП', sender.await_args.args[1]['value'])
-
-        msg_on = NS(answer=AsyncMock())
-        await payment_support(msg_on, self.db, payments)
-        self.assertIn('CryptoBot', msg_on.answer.await_args.args[0])
 
         with patch('aurora_bot.handlers_admin.screen', new_callable=AsyncMock) as adm_screen:
             await admin.payment_settings_screen(NS(message=NS()), self.db, payments)
@@ -228,11 +276,8 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('ext_pay:cryptopay:1', cbs_off)
             self.assertEqual(cbs_off, ['tariff:1'])
             self.assertEqual(rows_off[0][0].style, 'success')
-            self.assertNotIn('К оплате в крипте', sender.await_args.args[1]['value'])
-
-        msg_off = NS(answer=AsyncMock())
-        await payment_support(msg_off, self.db, payments)
-        self.assertNotIn('CryptoBot', msg_off.answer.await_args.args[0])
+            self.assertRegex(sender.await_args.args[1]['value'], r'К оплате · <b>\d+ Stars</b>')
+            self.assertNotIn('₽', sender.await_args.args[1]['value'])
 
         with patch('aurora_bot.handlers_admin.screen', new_callable=AsyncMock) as adm_screen:
             await admin.payment_settings_screen(NS(message=NS()), self.db, payments)
@@ -274,7 +319,7 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             await profile_message(msg, self.shop, self.db, cfg)
             callbacks_default = [btn.callback_data for row in sender.await_args.kwargs['markup'].inline_keyboard for btn in row]
             self.assertNotIn('claim_promo', callbacks_default)
-            self.assertIn('Не применён', sender.await_args.args[1]['value'])
+            self.assertIn('Пока не применён', sender.await_args.args[1]['value'])
             self.assertNotIn('LUXURYNEW', sender.await_args.args[1]['value'])
 
             acc_call = self.call('accesses')
@@ -289,12 +334,13 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             await profile_message(msg, self.shop, self.db, cfg)
             callbacks = [btn.callback_data for row in sender.await_args.kwargs['markup'].inline_keyboard for btn in row]
             self.assertIn('claim_promo', callbacks)
-            self.assertIn('LUXURYNEW', sender.await_args.args[1]['value'])
+            self.assertIn('Доступна скидка', sender.await_args.args[1]['value'])
 
             claim_call = self.call('claim_promo')
             await claim_promo_one_click(claim_call, self.shop, self.db)
-            self.assertTrue(claim_call.answer.await_args.kwargs['show_alert'])
-            self.assertIn('LUXURYNEW активирована', claim_call.answer.await_args.args[0])
+            self.assertFalse(claim_call.answer.await_args.kwargs.get('show_alert'))
+            self.assertIn('Скидка', claim_call.answer.await_args.args[0])
+            self.assertIn('применена', claim_call.answer.await_args.args[0])
             self.assertEqual((await self.shop.profile(101))['active_promo'], 'LUXURYNEW')
             self.assertEqual(sender.await_count, 3)
 
@@ -323,7 +369,7 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             await profile_message(msg, self.shop, self.db, cfg)
             callbacks_off = [btn.callback_data for row in sender.await_args.kwargs['markup'].inline_keyboard for btn in row]
             self.assertNotIn('claim_promo', callbacks_off)
-            self.assertEqual(sender.await_args.args[1]['value'].count('Не применён'), 1)
+            self.assertEqual(sender.await_args.args[1]['value'].count('Пока не применён'), 1)
             self.assertNotIn('LUXURYNEW', sender.await_args.args[1]['value'])
 
     async def test_buyer_only_upgrade_cta_in_my_accesses(self):
@@ -360,6 +406,26 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             await greet_request(NS(id=123), self.db, request)
         await self.db.execute('UPDATE welcome_approvals SET retry_at=?', (in_seconds(-1),))
         return await self.db.read('SELECT * FROM welcome_approvals')
+
+    async def test_repeat_welcome_sends_each_new_update_to_existing_buyer(self):
+        timestamp = int(time())
+        await self.db.set_setting('greeting_enabled', '1')
+        await self.db.set_setting('greeting_auto_new', '1')
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100123' WHERE id=1")
+        await self.db.register(101, via_start=True)
+        order = await self.shop.create_order(101, 1, 'stars')
+        await self.shop.settle_stars(order['id'], 101, order['amount_stars'], 'repeat-welcome-buyer')
+        request = NS(chat=NS(id=-100999, type='channel', title='Public'), from_user=NS(id=101),
+                     date=NS(timestamp=lambda: timestamp), invite_link=None, query_id=None)
+        with patch('aurora_bot.greetings.send_welcome', new_callable=AsyncMock) as welcome, \
+             patch('aurora_bot.greetings.resolve_join_request', new_callable=AsyncMock):
+            await greet_request(NS(id=123), self.db, request, update_id=15)
+            await greet_request(NS(id=123), self.db, request, update_id=14)
+            await greet_request(NS(id=123), self.db, request, update_id=15)
+        self.assertEqual(welcome.await_count, 2)
+        events = await self.db.read('SELECT id,sent_at FROM greeting_events WHERE chat_id=-100999', many=True)
+        self.assertEqual(len(events), 1)
+        self.assertIsNotNone(events[0]['sent_at'])
 
     async def test_new_channels_never_autoapprove_without_manual_opt_in(self):
         timestamp = int(time())
@@ -463,10 +529,10 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         await send_welcome(bot, self.db, request, 'a' * 32)
         message_text = bot.send_message.await_args.args[1]
         keyboard = bot.send_message.await_args.kwargs['reply_markup']
-        self.assertIn('Приветствую, Alice!', message_text)
-        self.assertIn('собраны все фуллы', message_text)
-        self.assertIn('Жми кнопку ниже, чтобы посмотреть каталог', message_text)
-        self.assertEqual(keyboard.inline_keyboard[0][0].text, '🔞 Открыть каталог фуллов')
+        self.assertIn('Alice, оригинал со звуком уже в резерве', message_text)
+        self.assertIn('Полное видео без блюра и цензуры', message_text)
+        self.assertIn('Забирай пропуск, пока ссылки активны:', message_text)
+        self.assertEqual(keyboard.inline_keyboard[0][0].text, '🔞 Открыть фулл →')
         self.assertEqual(keyboard.inline_keyboard[0][0].style, 'success')
         self.assertTrue(keyboard.inline_keyboard[0][0].url.startswith('https://t.me/test_bot?start='))
 
@@ -477,9 +543,9 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         await send_welcome(bot, self.db, request, 'b' * 32)
         message_text = bot.send_message.await_args.args[1]
         keyboard = bot.send_message.await_args.kwargs['reply_markup']
-        self.assertIn('Приветствую, друг!', message_text)
+        self.assertIn('друг, оригинал со звуком уже в резерве', message_text)
         self.assertIn('«канал»', message_text)
-        self.assertEqual(keyboard.inline_keyboard[0][0].text, '🔞 Открыть каталог фуллов')
+        self.assertEqual(keyboard.inline_keyboard[0][0].text, '🔞 Открыть фулл →')
         self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, 'catalog')
         self.assertEqual(keyboard.inline_keyboard[0][0].style, 'success')
 
@@ -494,7 +560,7 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
                 markup = sender.await_args.kwargs['markup']
                 cbs = [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
                 self.assertIn('<s>', rendered)
-                self.assertIn('Цена апгрейда для тебя', rendered)
+                self.assertIn('Цена апгрейда ·', rendered)
                 self.assertIn('up_pay_options:5', cbs)
                 self.assertNotIn('pay_options:5', cbs)
 
@@ -519,6 +585,7 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         other = await self.shop.create_order(202, 1, 'stars')
         await self.shop.settle_stars(other['id'], 202, other['amount_stars'], 'other-purchase')
 
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), grant['id']))
         await self.db.execute("UPDATE tariffs SET title='Неоплаченный товар' WHERE id=1")
         pending = await self.shop.create_order(101, 1, '2328')
         await self.shop.set_external(pending['id'], '2328', 'ext-ord-1', 'https://1fin.example/pay/pending')
@@ -527,15 +594,19 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         call = self.call('my_orders')
         await my_orders(call, self.db)
-        self.assertEqual(call.message.answer.await_args.args[0], '🧾 <b>Мои покупки</b>\n\n• Купленный &lt;товар&gt;')
+        purchases_text = call.message.answer.await_args.args[0]
+        self.assertIn('<b>Купленный &lt;товар&gt;</b>', purchases_text)
+        self.assertRegex(purchases_text, r'\d{2}\.\d{2}\.\d{4} · \d+ Stars')
+        self.assertNotIn('Чужая покупка', purchases_text)
+        self.assertNotIn('Ручная выдача', purchases_text)
         rows = call.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
-        self.assertEqual([button.callback_data for row in rows for button in row], ['profile'])
+        self.assertEqual([button.callback_data for row in rows for button in row], ['accesses', 'profile'])
 
         prof_call = self.call('profile')
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await profile_callback(prof_call, self.shop, self.db, cfg)
             sender.assert_awaited_once()
-            self.assertIn('Личный кабинет', sender.await_args.args[1]['value'])
+            self.assertIn('Профиль', sender.await_args.args[1]['value'])
             self.assertIn('🧾 Мои покупки', str(sender.await_args.kwargs['markup']))
 
     async def test_immediate_access_provision_on_stars_and_check_payment_avoids_double_notice(self):

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import base64
 import asyncio
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -15,8 +16,8 @@ import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Literal, Protocol
+from urllib.parse import parse_qsl, urlsplit
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import aiohttp
@@ -34,6 +35,49 @@ class GatewayError(Exception):
 
 class GatewayUnavailable(GatewayError):
     """The provider may have received the request even though its reply failed."""
+
+
+class BankWebhookUnauthorized(GatewayError):
+    """The configured provider's webhook authentication failed."""
+
+
+@dataclass(frozen=True)
+class BankInvoice:
+    order_id: str
+    external_id: str
+    amount_minor: int
+    currency: str
+    status: Literal['pending', 'paid', 'expired', 'refunded']
+    payment_url: str | None = None
+    expires_at: str | None = None
+    paid_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class BankWebhook:
+    order_id: str
+    external_id: str
+    status: Literal['pending', 'paid', 'expired', 'refunded']
+
+
+class BankCheckoutAdapter(Protocol):
+    """Normalize a chosen provider's RUB invoices and authenticate its callbacks."""
+
+    provider: str
+    checkout_enabled: bool
+    retries_creation: bool
+
+    async def create_invoice(self, order: dict) -> BankInvoice:
+        """Create a checkout; use the local order ID as the idempotency key when retryable."""
+        ...
+
+    async def lookup_invoice(self, order: dict, *, webhook_invoice_id: str | None = None) -> BankInvoice | None:
+        """Fetch provider state by stored invoice ID, webhook ID, or local order reference."""
+        ...
+
+    def authenticate_webhook(self, body: bytes, headers: Mapping[str, str]) -> BankWebhook | None:
+        """Verify provider credentials before parsing. Raise on failure; None for ignored events."""
+        ...
 
 
 _HTTP_SESSIONS: WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = WeakKeyDictionary()
@@ -68,6 +112,7 @@ async def _json_post(url: str, payload: dict, *, headers: dict | None = None,
                                 headers={'Content-Type':'application/json', **(headers or {})},
                                 allow_redirects=False) as response:
             if response.status != 200:
+                log.warning('Payment API error HTTP %s', response.status)
                 error = GatewayUnavailable if response.status in (408, 429) or response.status >= 500 else GatewayError
                 raise error(f'Платёжный сервис вернул HTTP {response.status}')
             try:
@@ -123,11 +168,11 @@ def _parse_provider_expiry(value: Any) -> str | None:
         raw = raw[:-1] + '+00:00'
     try:
         dt = datetime.fromisoformat(raw)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat(timespec='seconds')
+    except (OverflowError, ValueError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat(timespec='seconds')
 
 
 def _extract_provider_invoice_expiry(entry: dict, *, fallback_ttl: int = EXTERNAL_INVOICE_TTL_SECONDS) -> str | None:
@@ -143,7 +188,7 @@ def _extract_provider_invoice_expiry(entry: dict, *, fallback_ttl: int = EXTERNA
         return None
     try:
         return (datetime.fromisoformat(created) + timedelta(seconds=fallback_ttl)).isoformat(timespec='seconds')
-    except ValueError:
+    except (OverflowError, ValueError):
         return None
 
 
@@ -309,9 +354,191 @@ class Gateway2328:
                 data.get('payment_status') in ('paid', 'overpaid', 'refund_process', 'refund_fail', 'refund_paid'))
 
 
+_CACTUSPAY_EXPIRED = frozenset({'CANCEL', 'CANCELED', 'CANCELLED', 'EXPIRED', 'FAIL', 'FAILED', 'REJECT', 'REJECTED', 'ERROR'})
+_CACTUSPAY_REFUNDED = frozenset({'REFUND', 'REFUNDED'})
+_UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+_NUMERIC_ID_RE = re.compile(r'^[1-9][0-9]*$')
+
+
+def _minor_rub(amount: Any) -> int:
+    if isinstance(amount, bool) or amount is None:
+        raise GatewayError('Платёжный сервис не вернул сумму платежа')
+    raw = str(amount).strip()
+    if not raw:
+        raise GatewayError('Платёжный сервис не вернул сумму платежа')
+    try:
+        minor = Decimal(raw) * Decimal('100')
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise GatewayError('Платёжный сервис вернул некорректную сумму') from exc
+    if not minor.is_finite() or minor <= 0 or minor != int(minor):
+        raise GatewayError('Платёжный сервис вернул некорректную сумму')
+    return int(minor)
+
+
+def _cactuspay_status(raw_status: Any) -> Literal['pending', 'paid', 'expired', 'refunded']:
+    normalized = str(raw_status or '').strip().upper()
+    if normalized == 'ACCEPT':
+        return 'paid'
+    if normalized == 'WAIT':
+        return 'pending'
+    if normalized in _CACTUSPAY_EXPIRED:
+        return 'expired'
+    if normalized in _CACTUSPAY_REFUNDED:
+        return 'refunded'
+    raise GatewayUnavailable('Неизвестный статус платежа CactusPay')
+
+
+class CactusPayAdapter:
+    """Hosted checkout and Callback-to-Verify adapter for CactusPay (`lk.cactuspay.pro`)."""
+
+    URL = 'https://lk.cactuspay.pro/api'
+    provider = 'cactuspay'
+    retries_creation = True
+    min_amount_rub = 100
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.token = config.cactuspay_token
+        self.base_url = (config.cactuspay_url or self.URL).rstrip('/')
+
+    @property
+    def checkout_enabled(self) -> bool:
+        return self.config.cactuspay_enabled
+
+    async def api(self, method: str, payload: dict, *, allow_not_found: bool = False) -> dict | None:
+        if not self.token:
+            raise GatewayError('CactusPay не настроен')
+        data = await _json_post(
+            f'{self.base_url}/?method={method}',
+            {'token': self.token, **payload},
+            headers={'User-Agent': 'AuroraAccessBot/1.0'},
+        )
+        status = data.get('status')
+        if status == 'success' and isinstance(data.get('response'), dict):
+            return data['response']
+        if status == 'error':
+            message = data.get('response')
+            if allow_not_found and isinstance(message, str) and 'не существует' in message.lower():
+                return None
+            log.warning('CactusPay API rejected %s: %s', method, str(message)[:120])
+            if allow_not_found:
+                raise GatewayUnavailable('CactusPay вернул ошибку при проверке счёта')
+            raise GatewayError('CactusPay отклонил запрос')
+        raise GatewayUnavailable('Некорректный формат ответа CactusPay')
+
+    async def create_invoice(self, order: dict) -> BankInvoice:
+        amount_rub = int(order['amount_rub'])
+        if amount_rub < self.min_amount_rub:
+            raise GatewayError(f'Минимальная сумма оплаты через CactusPay — {self.min_amount_rub} ₽.')
+        description = str(order.get('title') or '').strip()[:100] or f"Заказ {order['id'][:8]}"
+        resp = await self.api('create', {
+            'amount': amount_rub,
+            'currency': 'RUB',
+            'order_id': order['id'],
+            'description': description,
+        })
+        external_id, url = invoice_destination(resp.get('id'), resp.get('url'))
+        return BankInvoice(
+            order_id=order['id'],
+            external_id=external_id,
+            amount_minor=amount_rub * 100,
+            currency='RUB',
+            status='pending',
+            payment_url=url,
+        )
+
+    async def lookup_invoice(self, order: dict, *, webhook_invoice_id: str | None = None) -> BankInvoice | None:
+        resp = await self.api('get', {'order_id': order['id']}, allow_not_found=True)
+        if resp is None:
+            return None
+        if resp.get('order_id') != order['id']:
+            raise GatewayError('Ответ CactusPay относится к другому заказу')
+        raw_id = resp.get('id')
+        stored_id = str(order.get('external_id') or '')
+        is_numeric_id = (
+            (isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0)
+            or (isinstance(raw_id, str) and bool(_NUMERIC_ID_RE.fullmatch(raw_id.strip())))
+        )
+        if is_numeric_id and _UUID_RE.fullmatch(stored_id) and webhook_invoice_id in (None, stored_id):
+            log.debug('CactusPay get returned numeric id for UUID order %s; keeping stored UUID', order['id'])
+            external_id = stored_id
+        else:
+            external_id = invoice_identifier(raw_id)
+        amount_minor = _minor_rub(resp.get('amount'))
+        status = _cactuspay_status(resp.get('status'))
+        payment_url = order.get('payment_url') or None
+        return BankInvoice(
+            order_id=order['id'],
+            external_id=external_id,
+            amount_minor=amount_minor,
+            currency='RUB',
+            status=status,
+            payment_url=payment_url,
+        )
+
+    def authenticate_webhook(self, body: bytes, headers: Mapping[str, str]) -> BankWebhook | None:
+        if not self.token:
+            raise BankWebhookUnauthorized()
+        text = body.decode('utf-8')
+        content_type = next((v for k, v in headers.items() if k.lower() == 'content-type'), '').lower()
+        if 'application/json' in content_type or text.lstrip().startswith('{'):
+            raw_payload = json.loads(text)
+            if not isinstance(raw_payload, dict):
+                raise ValueError('Некорректный формат webhook')
+            payload: Mapping[str, Any] = raw_payload
+        else:
+            payload = dict(parse_qsl(text, keep_blank_values=True, strict_parsing=False))
+
+        raw_order_id = payload.get('order_id')
+        if not isinstance(raw_order_id, str) or not raw_order_id.strip():
+            raise ValueError('Отсутствует order_id в webhook')
+        order_id = raw_order_id.strip()
+
+        try:
+            external_id = invoice_identifier(payload.get('id'))
+        except GatewayError as exc:
+            raise ValueError(str(exc)) from exc
+
+        if 'status' not in payload:
+            # Minimal webhooks (id + order_id + amount) still verify actual status via method=get.
+            try:
+                _minor_rub(payload.get('amount'))
+            except GatewayError as exc:
+                raise ValueError(str(exc)) from exc
+            return BankWebhook(order_id=order_id, external_id=external_id, status='paid')
+
+        raw_status = payload.get('status')
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            raise ValueError('Отсутствует status в webhook')
+        upper_status = raw_status.strip().upper()
+
+        if upper_status == 'ACCEPT' or upper_status in _CACTUSPAY_REFUNDED:
+            try:
+                _minor_rub(payload.get('amount'))
+            except GatewayError as exc:
+                raise ValueError(str(exc)) from exc
+
+        if upper_status == 'ACCEPT':
+            return BankWebhook(order_id=order_id, external_id=external_id, status='paid')
+        if upper_status in _CACTUSPAY_REFUNDED:
+            return BankWebhook(order_id=order_id, external_id=external_id, status='refunded')
+        return None
+
+
 class Payments:
-    def __init__(self, config: Config, shop: Shop):
+    def __init__(self, config: Config, shop: Shop, *, bank_adapter: BankCheckoutAdapter | None = None):
         self.config, self.shop = config, shop
+        if bank_adapter is None and config.cactuspay_configured:
+            bank_adapter = CactusPayAdapter(config)
+        self.bank_adapter = bank_adapter
+        if bank_adapter is not None:
+            provider = bank_adapter.provider
+            if (not re.fullmatch(r'[a-z][a-z0-9_]{0,23}', provider)
+                    or provider in shop.external_providers or provider in ('stars', 'manual', 'admin')):
+                raise ValueError('У банковской кассы должен быть уникальный код провайдера.')
+            shop.external_providers.add(provider)
+            if bank_adapter.retries_creation:
+                shop.retryable_invoice_providers.add(provider)
         self.gateway = Gateway2328(config)
         self.crypto_settings_path = Path(f'{shop.db.path}.cryptopay.json')
         self.crypto_config = self.load_crypto_config()
@@ -324,6 +551,20 @@ class Payments:
     @property
     def crypto_enabled(self) -> bool:
         return self.crypto_config.crypto_enabled
+
+    @property
+    def bank_provider(self) -> str | None:
+        return self.bank_adapter.provider if self.bank_adapter is not None else None
+
+    @property
+    def bank_checkout_provider(self) -> str | None:
+        if self.bank_adapter and self.bank_adapter.checkout_enabled and self.config.public_https_configured:
+            return self.bank_adapter.provider
+        return None
+
+    @property
+    def bank_min_rub(self) -> int:
+        return max(1, int(getattr(self.bank_adapter, 'min_amount_rub', 1) or 1))
 
     def load_crypto_config(self) -> Config:
         try:
@@ -385,7 +626,10 @@ class Payments:
                 raise ShopError('Заказ уже закрыт или изменился')
             if current['external_id']:
                 return invoice_destination(current['external_id'], current['payment_url'])
-            if current['provider'] == 'cryptopay' and self.crypto_enabled:
+            bank = self.bank_adapter if current['provider'] == self.bank_checkout_provider else None
+            if bank is not None:
+                provider_client = None
+            elif current['provider'] == 'cryptopay' and self.crypto_enabled:
                 provider_client = self.crypto
             elif current['provider'] == '2328' and self.config.gateway_enabled:
                 provider_client = self.gateway
@@ -399,19 +643,27 @@ class Payments:
                     return invoice_destination(latest['external_id'], latest['payment_url'])
                 raise ShopError('Заказ уже закрыт или изменился')
             try:
-                external_id, url = await provider_client.create(current)
+                if bank is not None:
+                    invoice = await bank.create_invoice(current)
+                    self._validate_bank_invoice(current, invoice)
+                    if invoice.status != 'pending':
+                        await self._apply_bank_invoice(current, invoice)
+                        raise ShopError('Проверьте статус счёта в разделе «Мои покупки».')
+                    external_id, url = invoice_destination(invoice.external_id, invoice.payment_url)
+                    provider_expires_at = _parse_provider_expiry(invoice.expires_at)
+                else:
+                    external_id, url = await provider_client.create(current)
+                    provider_expires_at = provider_client._created_expires_at.pop(current['id'], None)
             except (GatewayUnavailable, aiohttp.ClientError, TimeoutError, asyncio.CancelledError):
-                if current['provider'] == 'cryptopay':
-                    # Crypto Pay has no creation idempotency key. Leave this attempt
-                    # discoverable for reconciliation without calling create again for it.
+                if bank is None and current['provider'] not in self.shop.retryable_invoice_providers:
+                    # Keep the attempt discoverable without repeating a non-idempotent request.
                     await self._expire_failed_creation(current['id'], keep_attempt=True)
                 raise
             except GatewayError:
                 await self._expire_failed_creation(
-                    current['id'], keep_attempt=bool(current['invoice_sending_at']),
+                    current['id'], keep_attempt=bank is not None or bool(current['invoice_sending_at']),
                 )
                 raise
-            provider_expires_at = provider_client._created_expires_at.pop(current['id'], None)
             open_checkout = await self.shop.set_external(
                 current['id'], current['provider'], external_id, url,
                 expires_at=provider_expires_at,
@@ -430,6 +682,27 @@ class Payments:
                         expected_status: str | None = None,
                         webhook_invoice_id: str | None = None,
                         crypto: CryptoPay | None = None) -> bool:
+        try:
+            result = await self._reconcile_order(order, refund_only=refund_only, expected_status=expected_status,
+                                                 webhook_invoice_id=webhook_invoice_id, crypto=crypto)
+        except (GatewayError, aiohttp.ClientError, TimeoutError):
+            if order.get('external_id'):
+                await self.shop.db.execute('''UPDATE orders SET reconcile_failure_at=?
+                    WHERE id=? AND status IN ('pending','expired')''', (now(), order['id']))
+            raise
+        if order.get('reconcile_failure_at'):
+            await self.shop.db.execute('UPDATE orders SET reconcile_failure_at=NULL WHERE id=?', (order['id'],))
+        return result
+
+    async def _reconcile_order(self, order: dict, *, refund_only: bool, expected_status: str | None,
+                               webhook_invoice_id: str | None, crypto: CryptoPay | None) -> bool:
+        if self.bank_adapter is not None and order['provider'] == self.bank_adapter.provider:
+            lock = self.creation_locks.setdefault(order['id'], asyncio.Lock())
+            async with lock:
+                current = await self.shop.order(order['id'])
+                if current and current['status'] in ('pending', 'expired', 'paid'):
+                    return await self._reconcile_bank(current, refund_only, expected_status, webhook_invoice_id)
+            return False
         if order['provider'] == '2328' and self.config.gateway_configured:
             lock = self.gateway_locks.setdefault(order['id'], asyncio.Lock())
             async with lock:
@@ -463,6 +736,50 @@ class Payments:
             return await self.sync_crypto_invoice(current, invoice, lookup_id)
         invoice = await crypto.paid_invoice(lookup_order)
         return bool(invoice and await self.settle_crypto_invoice(current, invoice, lookup_id))
+
+    @staticmethod
+    def _validate_bank_invoice(order: dict, invoice: BankInvoice, webhook_invoice_id: str | None = None):
+        if (invoice.order_id != order['id'] or not isinstance(invoice.external_id, str)
+                or not invoice.external_id.strip() or order['external_id'] not in ('', invoice.external_id)
+                or (webhook_invoice_id is not None and webhook_invoice_id != invoice.external_id)
+                or invoice.currency != 'RUB' or type(invoice.amount_minor) is not int
+                or invoice.amount_minor != order['amount_rub'] * 100
+                or invoice.status not in ('pending', 'paid', 'expired', 'refunded')):
+            raise GatewayError('Данные банковского счёта не совпадают с заказом.')
+
+    async def _reconcile_bank(self, order: dict, refund_only: bool, expected_status: str | None,
+                              webhook_invoice_id: str | None) -> bool:
+        if webhook_invoice_id is not None and order['external_id'] not in ('', webhook_invoice_id):
+            raise GatewayError('Вебхук относится к другому счёту')
+        invoice = await self.bank_adapter.lookup_invoice(order, webhook_invoice_id=webhook_invoice_id)
+        if invoice is None:
+            if expected_status in ('paid', 'refunded'):
+                raise GatewayUnavailable('Банковский счёт ещё не найден в API.')
+            return False
+        self._validate_bank_invoice(order, invoice, webhook_invoice_id)
+        if ((expected_status == 'paid' and invoice.status not in ('paid', 'refunded'))
+                or (expected_status == 'refunded' and invoice.status != 'refunded')):
+            raise GatewayUnavailable('Статус ещё не подтверждён банковской кассой.')
+        if refund_only and invoice.status != 'refunded':
+            return False
+        return await self._apply_bank_invoice(order, invoice)
+
+    async def _apply_bank_invoice(self, order: dict, invoice: BankInvoice) -> bool:
+        provider = order['provider']
+        if not order['external_id']:
+            url = invoice_destination(invoice.external_id, invoice.payment_url)[1] if invoice.payment_url else None
+            if url or invoice.status != 'pending':
+                await self.shop.set_external(order['id'], provider, invoice.external_id, url,
+                    expires_at=now() if invoice.status == 'expired' else _parse_provider_expiry(invoice.expires_at))
+        if invoice.status == 'refunded':
+            await self.shop.refund_gateway(order['id'], invoice.external_id, provider=provider)
+        elif invoice.status == 'expired':
+            await self.shop.expire_external_invoice(order['id'], provider, invoice.external_id)
+        elif invoice.status == 'paid':
+            await self.shop.settle(order['id'], provider, external_id=invoice.external_id, paid_at=invoice.paid_at)
+            current = await self.shop.order(order['id'])
+            return current['status'] == 'paid' and not current['refund_requested_at']
+        return False
 
     async def sync_crypto_invoice(self, order: dict, invoice: dict, invoice_id: str) -> bool:
         """Apply verified Crypto Pay invoice state."""

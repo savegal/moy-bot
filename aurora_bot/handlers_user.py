@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import sqlite3
-from datetime import datetime, timezone
+from secrets import randbelow
 from time import monotonic
 
 from aiogram import Router, Bot, F
@@ -14,26 +14,34 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
-from aiogram.types import Message, CallbackQuery, PreCheckoutQuery, LabeledPrice
+from aiogram.types import Message, CallbackQuery, Update, InputRichMessage, PreCheckoutQuery, LabeledPrice
 
 from .alerts import dispatch_whale_alerts, paying_perk_rows
-from .pushes import build_review_push, safe_send_media
-from .analytics import CAMPAIGN_CALLBACK, attribute_campaign_order, campaign_click, record_engagement
-from .config import Config
-from .db import DEFAULT_PROJECT_NAME, Database, contacts_visible, help_visible, now, reviews_visible
-from .live_stats import get_live_recent_purchases, get_live_tariff_buyers
-from .service import (
-    Shop, ShopError, available_quick_promo, price_with_promo, promo_discount_label, tariff_delivery, tariff_tier_kind,
+from .pushes import render_push_template, safe_send_media
+from .analytics import (
+    CAMPAIGN_CALLBACK, attribute_campaign_order, campaign_click, record_engagement, record_invoice_failure,
+    record_invoice_shown, record_screen_view,
 )
-from .payments import Payments
+from .config import Config
+from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, partners_visible, reviews_visible, in_seconds
+from .service import (
+    Shop, ShopError, RENEWAL_WINDOW_SECONDS, available_quick_promo, price_with_promo, promo_discount_label, tariff_delivery,
+    tariff_is_available, tariff_tier_kind, upgrade_settings,
+)
+from .experiments import record_layout_exposure, user_layout
+from .payments import GatewayError, GatewayUnavailable, Payments
 from .access import AccessManager, validate_sale_channels
-from .greetings import WELCOME_CHAT_TYPES, greet_request, membership_changed
+from .greetings import WELCOME_CHAT_TYPES, WelcomeDelivery, greet_request, membership_changed
 from .legal import get_terms_of_service, get_privacy_policy
+from .live_stats import get_live_recent_purchases
+from .storefront import INLINE_LAYOUT, storefront_layout_for, storefront_scope
 from .ui import (
-    button_tariff_name, cb, kb, link, esc, duration, duration_phrase, fmt_rub, is_https_url, is_menu_navigation_text,
-    menu, plural_channels, product_text, remaining_time_label, rendered_section, send_section, send_text,
-    tariff_channel_count, tariff_view_media, MENU_CATALOG, MENU_ACCESS, MENU_REVIEWS, MENU_PROFILE, MENU_HELP, MENU_HELP_SIMPLE, MENU_INFO,
-    MENU_LEGACY_CATALOG, MENU_STATS_PREFIX,
+    button_tariff_name, cb, channel_entry_label, display_date, kb, link, esc, duration, duration_phrase, fmt_rub, is_https_url, is_menu_navigation_text,
+    menu, remaining_time_label, rendered_section, send_section, send_text,
+    has_tariff_preview, plain_html, rich_media, rich_paragraphs, rich_section_heading, rich_table, send_rich_card,
+    short_tariff_name, tariff_section, MENU_CATALOG, MENU_ACCESS, MENU_REVIEWS, MENU_PROFILE,
+    MENU_HELP, MENU_HELP_SIMPLE, MENU_INFO,
+    MENU_HOME, MENU_LEGACY_CATALOG, MENU_STATS_PREFIX,
 )
 
 router = Router(name='user')
@@ -57,36 +65,47 @@ async def track_campaign_callback(handler, event, data):
 @router.callback_query.middleware()
 async def track_shop_interaction(handler, event, data):
     user = event.from_user
+    db = data['db']
+    is_start = False
     if user and not user.is_bot:
+        premium = int(bool(user.is_premium))
+        if await db.read('SELECT 1 FROM users WHERE user_id=? AND is_premium!=?', (user.id, premium)):
+            await db.execute('UPDATE users SET is_premium=? WHERE user_id=?', (premium, user.id))
         if isinstance(event, CallbackQuery):
-            await record_engagement(data['db'], user.id)
+            await record_engagement(db, user.id)
             if isinstance(event.message, Message):
-                await refresh_project_menu(event.message, data['db'], user.id)
+                await refresh_project_menu(event.message, db, user.id)
         elif event.text:
             command = event.text.split(maxsplit=1)
             is_start = bool(command and command[0].split('@')[0] == '/start')
-            payload = command[1].strip() if is_start and len(command) == 2 else ''
-            await record_engagement(data['db'], user.id, payload)
-            if isinstance(event, Message) and not is_start:
-                await refresh_project_menu(event, data['db'], user.id)
+            if not is_start:
+                await record_engagement(db, user.id)
+                if isinstance(event, Message):
+                    await refresh_project_menu(event, db, user.id)
     state = data.get('state')
-    if state and await state.get_state() == UserInput.promo.state:
+    if state and await state.get_state() in (UserInput.promo.state, UserInput.payment_support.state):
         navigating = (isinstance(event, CallbackQuery) and event.data != 'promo') or (
             isinstance(event, Message) and is_menu_navigation_text(event.text))
         if navigating:
             await state.clear()
+    if user and not user.is_bot and not is_start:
+        eligible = user.id not in getattr(data.get('config'), 'admin_ids', ())
+        layout, experiment_id = await user_layout(db, user.id, eligible=eligible)
+        with storefront_scope(layout, user.id, experiment_id=experiment_id):
+            return await handler(event, data)
     return await handler(event, data)
 
 
 class UserInput(StatesGroup):
     promo = State()
+    payment_support = State()
 
 
 async def terms_for_bot(db: Database, project_name: str) -> str:
     if not await help_visible(db):
         help_label = None
     else:
-        help_label = MENU_HELP if await reviews_visible(db) else MENU_HELP_SIMPLE
+        help_label = MENU_HELP_SIMPLE
     return get_terms_of_service(project_name, help_label=help_label)
 
 
@@ -97,43 +116,21 @@ async def _help_back_markup(db: Database):
 async def project_menu_settings(db: Database, user_id: int):
     return await db.read("""SELECT
         (SELECT value FROM settings WHERE key='project_name') AS project_name,
-        (SELECT value='1' FROM settings WHERE key='reviews_visible') AS show_reviews,
         COALESCE((SELECT value!='0' FROM settings WHERE key='help_visible'), 1) AS show_help,
         (SELECT CAST(value AS INTEGER) FROM settings WHERE key='menu_revision') AS revision,
         (SELECT menu_revision FROM users WHERE user_id=?) AS shown_revision""", (user_id,))
 
 
-async def refresh_project_menu(message: Message, db: Database, user_id: int):
-    if message.bot is None:
+async def refresh_project_menu(message: Message, db: Database, user_id: int, *, force: bool = False):
+    if getattr(message, 'bot', None) is None:
         return
     settings = await project_menu_settings(db, user_id)
-    if settings['shown_revision'] is None or settings['shown_revision'] == settings['revision']:
+    if settings['shown_revision'] is None or (not force and settings['shown_revision'] == settings['revision']):
         return
-    markup = menu(
-        settings['project_name'] or DEFAULT_PROJECT_NAME,
-        show_reviews=bool(settings['show_reviews']),
-        show_help=bool(settings['show_help']),
-    )
     try:
-        await message.answer('Меню обновлено.', reply_markup=markup, request_timeout=3)
+        await message.answer('Меню обновлено.', reply_markup=menu(), request_timeout=3)
     except (TelegramAPIError, TimeoutError):
         return
-    await db.execute('UPDATE users SET menu_revision=? WHERE user_id=?', (settings['revision'], user_id))
-
-
-async def send_welcome_message(target: Message | CallbackQuery, db: Database, full_name: str, *, is_new: bool = False):
-    user_id = target.from_user.id
-    settings = await project_menu_settings(db, user_id)
-    project_name = settings['project_name'] or DEFAULT_PROJECT_NAME
-    markup = menu(
-        project_name,
-        show_reviews=bool(settings['show_reviews']),
-        show_help=bool(settings['show_help']),
-    )
-
-    msg = target.message if hasattr(target, 'message') else target
-    row = await rendered_section(db, 'welcome' if is_new else 'welcome_back', name=full_name, project_name=project_name)
-    await send_section(msg, row, markup=markup)
     await db.execute('UPDATE users SET menu_revision=? WHERE user_id=?', (settings['revision'], user_id))
 
 
@@ -148,9 +145,22 @@ async def welcome(message: Message, db: Database, shop: Shop, config: Config, st
     # Check for deep-linking arguments (e.g. /start agreement or /start privacy)
     parts = (message.text or '').split(maxsplit=1)
     deep_arg = parts[1].strip().lower() if len(parts) > 1 else ''
-    existing = await db.read('SELECT 1 FROM users WHERE user_id=?', (message.from_user.id,))
+    existing = await db.read('SELECT first_start_at FROM users WHERE user_id=?', (message.from_user.id,))
     await db.register(message.from_user.id, message.from_user.username or '', message.from_user.full_name,
-                      via_start=True)
+                      via_start=True, is_premium=bool(getattr(message.from_user, 'is_premium', False)))
+    await record_engagement(db, message.from_user.id, deep_arg, started=True)
+    first_start = not (existing or {}).get('first_start_at')
+    layout, experiment_id = await user_layout(db, message.from_user.id,
+                                              eligible=message.from_user.id not in config.admin_ids, enroll=first_start)
+    with storefront_scope(layout, message.from_user.id, experiment_id=experiment_id):
+        await _finish_welcome(message, db, shop, config, deep_arg, existing is not None)
+
+
+async def _finish_welcome(message: Message, db: Database, shop: Shop, config: Config, deep_arg: str, existing: bool):
+    if deep_arg.startswith('g_'):
+        if existing:
+            await refresh_project_menu(message, db, message.from_user.id)
+        return await show_catalog(message, shop, db)
     if deep_arg:
         project_name = await db.project_name()
         if deep_arg in ('agreement', 'terms', 'tos'):
@@ -159,16 +169,9 @@ async def welcome(message: Message, db: Database, shop: Shop, config: Config, st
         elif deep_arg in ('privacy', 'policy'):
             await send_text(message.answer, get_privacy_policy(project_name), await _help_back_markup(db))
             return
-    await send_welcome_message(message, db, message.from_user.full_name, is_new=existing is None)
-    await show_catalog(message, shop, db)
-    if deep_arg.startswith('g_'):
-        return
-
-    if message.from_user.id in config.admin_ids:
-        await message.answer(
-            '🛡 <b>Вы вошли как администратор.</b> Для быстрого доступа:',
-            reply_markup=kb((cb('🛡 Панель управления', 'adm:home'),))
-        )
+    if existing:
+        await refresh_project_menu(message, db, message.from_user.id, force=not deep_arg)
+    await render_home(message, db, config, section_key='welcome_back' if existing else 'welcome')
 
 
 @router.my_chat_member(F.chat.type.in_(WELCOME_CHAT_TYPES))
@@ -177,12 +180,18 @@ async def discover_channel(event, db: Database):
 
 
 @router.chat_join_request()
-async def join_request(request, bot: Bot, db: Database, access: AccessManager):
-    async def greet_product():
-        await greet_request(bot, db, request, paid_channel=True)
+async def join_request(request, bot: Bot, db: Database, access: AccessManager, config: Config | None = None,
+                       event_update: Update | None = None, welcome_delivery: WelcomeDelivery | None = None):
+    update_id = event_update.update_id if event_update is not None else None
 
-    if await access.on_join_request(request, greet=greet_product) == 'unhandled':
-        await greet_request(bot, db, request)
+    async def greet_product():
+        await greet_request(bot, db, request, paid_channel=True, update_id=update_id, delivery=welcome_delivery)
+
+    result = await access.on_join_request(request, greet=greet_product)
+    if result == 'unhandled':
+        await greet_request(bot, db, request, update_id=update_id, delivery=welcome_delivery)
+    elif config:
+        await access.report_wrong_channel(bot, request, config.admin_ids, approved=result == 'approved')
 
 
 @router.message(Command('cancel'))
@@ -193,27 +202,116 @@ async def cancel(message: Message, state: FSMContext):
 
 # --- Catalog ---
 
-def _catalog_button_label(tariff: dict) -> str:
-    """Return clean tariff title with price directly on button."""
-    if tariff.get('rub'):
-        return f"{tariff['title']} · {fmt_rub(tariff['rub'])} ₽"
-    if tariff.get('stars'):
-        return f"{tariff['title']} · {tariff['stars']} ⭐"
-    return tariff['title']
+async def render_home(target: Message | CallbackQuery, db: Database, config: Config, *,
+                      section_key: str = 'welcome_back', preview_markup=None):
+    user = target.from_user
+    message = target.message if isinstance(target, CallbackQuery) else target
+    settings = await project_menu_settings(db, user.id)
+    row = await rendered_section(db, section_key, name=user.full_name)
+    if not row.get('media_id'):
+        other_key = 'welcome' if section_key == 'welcome_back' else 'welcome_back'
+        other = await db.setting(other_key) or {}
+        row.update(media_id=other.get('media_id', ''), media_type=other.get('media_type', ''))
+    account_buttons = [cb('👤 Профиль', 'profile')]
+    if settings['show_help']:
+        account_buttons.append(cb('💬 Помощь', 'help_menu'))
+    project_buttons = (cb('💎 О клубе', 'info'), cb('📊 Статистика', 'stats'))
+    archive_buttons = (cb('📱 Посмотреть архивы', 'catalog', style='primary'),)
+    reviews_row = (cb('⭐ Отзывы', 'contact:reviews'),) if await _reviews_available(db) else ()
+    extra_rows = []
+    if await db.read("SELECT 1 FROM partners WHERE user_id=? AND status='active'", (user.id,)):
+        extra_rows.append((cb('📊 Кабинет партнёра', 'prt:home', style='success'),))
+    if user.id in config.admin_ids:
+        extra_rows.append((cb('🛡 Панель управления', 'adm:home'),))
+    heading = esc(settings['project_name'] or DEFAULT_PROJECT_NAME)
+    intro, separator, last_line = row['value'].rpartition('\n\n')
+    if separator and last_line.startswith('👇') and '\n' not in last_line:
+        body = rich_paragraphs(intro) + f'<blockquote>{last_line}</blockquote>'
+    else:
+        body = rich_paragraphs(row['value'])
+    row['rich_html'] = f'<h2>{heading}</h2>' + body
+    row['edit_rich'] = isinstance(target, CallbackQuery)
+    if preview_markup is not None:
+        await send_section(message, row, preview_markup)
+        return
+    if storefront_layout_for(user.id) == INLINE_LAYOUT:
+        info, stats = project_buttons
+        await send_section(message, row, kb(archive_buttons, account_buttons, (*reviews_row, info),
+                                           (stats,), *extra_rows))
+        await record_layout_exposure(db, user.id)
+        return
+    if reviews_row:
+        extra_rows.insert(0, reviews_row)
+    rich_project_buttons = tuple(button.model_copy(update={'style': 'link'}) for button in project_buttons)
+    await send_section(
+        message, row, kb(archive_buttons, account_buttons, project_buttons, *extra_rows),
+        rich_markup=kb(archive_buttons, account_buttons, rich_project_buttons, *extra_rows),
+    )
+    await record_layout_exposure(db, user.id)
 
 
-async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database, page: int = 0,
-                       section_key: str = 'catalog'):
+@router.message(Command('menu'))
+@router.message(F.text == MENU_HOME)
+async def menu_message(message: Message, db: Database, config: Config):
+    await db.register(message.from_user.id, message.from_user.username or '', message.from_user.full_name)
+    await refresh_project_menu(message, db, message.from_user.id)
+    await render_home(message, db, config)
+
+
+@router.callback_query(F.data == 'home')
+async def menu_callback(call: CallbackQuery, db: Database, config: Config):
+    await call.answer()
+    await render_home(call, db, config)
+
+
+async def _render_upgrade_note(db: Database, section: str, text: str) -> str:
+    enabled, fixed_rub = await upgrade_settings(db)
+    if enabled and not fixed_rub:
+        return text
+    catalog_prefix = '💡 При переходе на «ВСЁ СРАЗУ»'
+    help_prefix = '• <b>Можно ли обновиться до «Всё сразу» с доплатой?</b>'
+    prefix = catalog_prefix if section == 'catalog' else help_prefix
+    for paragraph in DEFAULT_SETTINGS[section].split('\n\n'):
+        if paragraph.startswith(prefix):
+            if not enabled:
+                return text.replace(paragraph + '\n\n', '')
+            replacement = 'После покупки подходящего раздела предложение с доплатой появится в «Моих доступах».'
+            if section == 'help':
+                replacement = f'{help_prefix}\n{replacement}'
+            else:
+                replacement = f'💡 {replacement}'
+            return text.replace(paragraph, replacement)
+    return text
+
+
+async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database, page: int = 0, *,
+                       preview_markup=None):
     tariffs = await shop.catalogs()
+    catalog_order = (await db.setting('catalog_order') or {}).get('value', '')
+    if catalog_order:
+        positions = {tid.strip(): index for index, tid in enumerate(catalog_order.split(','))}
+        tariffs = sorted(tariffs, key=lambda tariff: positions.get(str(tariff['id']), len(positions)))
+    def is_tiktok(tariff):
+        name = re.sub(r'[^a-zа-я]', '', tariff['title'].lower())
+        return ('tiktok' in name or 'тикток' in name) and 'архив' in name
+
+    tariffs = sorted(tariffs, key=lambda tariff: (
+        0 if tariff_tier_kind(tariff['title'], tariff.get('tier', '')) == 'ultra'
+        else 1 if is_tiktok(tariff) else 2
+    ))
     promo = await shop.user_promo(target.from_user.id) if tariffs else None
-    page_size = 10
+    page_size = 6
     page = min(page, max(0, (len(tariffs) - 1) // page_size))
     rows = []
     for t in tariffs[page * page_size:(page + 1) * page_size]:
         raw_title = t['title']
         tier_kind = tariff_tier_kind(raw_title, t.get('tier', ''))
-        style = 'success' if tier_kind == 'ultra' else None
-        rows.append([cb(_catalog_button_label(t), f"tariff:{t['id']}", style=style)])
+        tiktok = is_tiktok(t)
+        style = 'primary' if tier_kind == 'ultra' else 'success' if tiktok else None
+        title = short_tariff_name(raw_title, max_len=38)
+        if tiktok:
+            title = f'🔥 {title}'
+        rows.append([cb(title, f"tariff:{t['id']}", style=style)])
     navigation = []
     if page:
         navigation.append(cb('◀️ Предыдущие', f'catalog:{page - 1}'))
@@ -225,25 +323,41 @@ async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database
         quick_promo, quick_cb, _ = await available_quick_promo(db, target.from_user.id)
         if quick_promo:
             rows.append([cb(
-                f"🎁 Активировать скидку {promo_discount_label(quick_promo)} в 1 клик",
+                f"🎁 Применить скидку {promo_discount_label(quick_promo)}",
                 quick_cb,
-                style='primary',
+                style='success',
             )])
     if tariffs and hasattr(shop, 'upgrade_offers'):
-        rows.extend(list(r) for r in await paying_perk_rows(shop, db, target.from_user.id))
-    row = await rendered_section(db, section_key, name=target.from_user.full_name)
+        rows.extend(await paying_perk_rows(shop, db, target.from_user.id, open_card=True))
+    if tariffs and preview_markup is None:
+        trust_row = [cb('💬 Помощь', 'help_menu'), cb('💎 О клубе', 'info')] if await help_visible(db) else [cb('💎 О клубе', 'info')]
+        rows.append(trust_row)
+    if tariffs and preview_markup is None and await _reviews_available(db):
+        rows.append((cb('⭐ Отзывы участников', 'contact:reviews:catalog'),))
+    row = await rendered_section(db, 'catalog', name=target.from_user.full_name)
+    row['value'] = await _render_upgrade_note(db, 'catalog', row['value'])
     if not tariffs:
         row['value'] = 'Каталог временно пуст. Новые товары появятся здесь после публикации.'
     elif promo:
         rem = remaining_time_label(promo.get('expires_at'))
         rem_note = f' (действует ещё {rem})' if rem else ''
         promo_note = (
-            f"🏷 <b>Промокод {esc(promo['code'])} ({promo_discount_label(promo)}) активен{rem_note}</b>"
-            " — скидка уже учтена внутри каждой карточки 👇"
+            f"🎫 <b>Скидка {promo_discount_label(promo)} активна</b>{rem_note}\n"
+            f"Код <code>{esc(promo['code'])}</code> · итоговая цена в карточке товара"
         )
-        row['value'] = f"{row['value']}\n\n{promo_note}"
+        row['value'] = f"{row['value']}\n\n<blockquote>{promo_note}</blockquote>"
+    heading, body = rich_section_heading(row['value'], '✨ Каталог')
+    row['rich_html'] = heading + rich_paragraphs(body)
+    if navigation:
+        row['rich_html'] += f'<footer>Страница {page + 1} из {(len(tariffs) + page_size - 1) // page_size}</footer>'
+    row['edit_rich'] = isinstance(target, CallbackQuery)
     msg = target.message if hasattr(target, 'message') else target
-    await send_section(msg, row, kb(*rows) if rows else None, fallback='Каталог временно пуст.')
+    markup = preview_markup or (kb(*rows) if rows else None)
+    if markup is None and storefront_layout_for(target.from_user.id) == INLINE_LAYOUT:
+        markup = kb((cb('‹ Главное меню', 'home'),))
+    rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
+    await send_section(msg, row, markup, fallback='Каталог временно пуст.', rich_markup=rich_markup)
+    await _track_view(db, target, 'catalog', skip=preview_markup is not None)
 
 
 @router.message(F.text.in_({MENU_CATALOG, MENU_LEGACY_CATALOG, '◈ Каталог', 'Каталог', '🔐 Доступ к контенту'}))
@@ -261,6 +375,29 @@ async def catalog_callback(call: CallbackQuery, shop: Shop, db: Database):
 
 # --- Tariff Card & Payment Selection ---
 
+async def _track_view(db: Database, target_or_user, screen_key: str, tariff_id: int = 0, *,
+                      skip: bool = False) -> None:
+    if skip:
+        return
+    user = getattr(target_or_user, 'from_user', target_or_user)
+    uid = getattr(user, 'id', None)
+    if uid and not getattr(user, 'is_bot', False):
+        await record_screen_view(db, uid, screen_key, tariff_id)
+
+
+async def _record_tariff_interest(db: Database, user_id: int, tariff_id: int):
+    timestamp = now()
+    await db.execute(
+        """UPDATE users SET last_viewed_tariff_id=?, last_viewed_at=?,
+               view_reminder_sent=CASE
+                   WHEN COALESCE(julianday(view_reminder_sent_at), 0)<=julianday(?, '-1 day') THEN 0
+                   ELSE view_reminder_sent
+               END
+           WHERE user_id=?""",
+        (tariff_id, timestamp, timestamp, user_id),
+    )
+
+
 async def _render_tariff_view(call: CallbackQuery, shop: Shop, tid: int, *, is_preview: bool,
                               answer_callback: bool = True):
     t = await shop.get_tariff(tid)
@@ -273,33 +410,9 @@ async def _render_tariff_view(call: CallbackQuery, shop: Shop, tid: int, *, is_p
         getattr(call.from_user, 'username', None) or '',
         getattr(call.from_user, 'full_name', None) or '',
     )
-    # 24h cooldown on resetting view_reminder_sent
-    user_row = await shop.db.read('SELECT view_reminder_sent_at FROM users WHERE user_id=?', (call.from_user.id,))
-    sent_at_str = (user_row or {}).get('view_reminder_sent_at')
-    should_reset_reminder = True
-    if sent_at_str:
-        try:
-            sent_dt = datetime.fromisoformat(sent_at_str)
-            if sent_dt.tzinfo is None:
-                sent_dt = sent_dt.replace(tzinfo=timezone.utc)
-            if (datetime.now(timezone.utc) - sent_dt).total_seconds() < 86400:
-                should_reset_reminder = False
-        except ValueError:
-            pass
-
-    if should_reset_reminder:
-        await shop.db.execute(
-            'UPDATE users SET last_viewed_tariff_id=?, last_viewed_at=?, view_reminder_sent=0 WHERE user_id=?',
-            (tid, now(), call.from_user.id),
-        )
-    else:
-        await shop.db.execute(
-            'UPDATE users SET last_viewed_tariff_id=?, last_viewed_at=? WHERE user_id=?',
-            (tid, now(), call.from_user.id),
-        )
+    await _record_tariff_interest(shop.db, call.from_user.id, tid)
 
     rub, stars, code = await shop.user_price(call.from_user.id, t)
-    buyers = None if is_preview else await get_live_tariff_buyers(shop, shop.db, t)
     offers = await shop.upgrade_offers(call.from_user.id)
     is_paying = await shop.is_paying_user(call.from_user.id)
     upgrade = next((item for item in offers if item['tariff']['id'] == tid), None)
@@ -307,23 +420,43 @@ async def _render_tariff_view(call: CallbackQuery, shop: Shop, tid: int, *, is_p
     ultra_offer = next((item for item in offers if item['kind'] == 'ULTRA'), None)
     already_has_ultra_or_above = is_paying and ultra_offer is None
 
-    text = product_text(
-        t, stars, buyers=buyers, promo=code, rub=rub, upgrade=effective_upgrade,
-        allow_vip_nudge=not already_has_ultra_or_above,
-        project_name=await shop.db.project_name(),
-    )
+    async def _bundle_upsell_button():
+        tier_kind = tariff_tier_kind(t['title'], t.get('tier', ''))
+        if tier_kind != '' or t['rub'] >= 1000 or already_has_ultra_or_above:
+            return None, False
+        ultra = next(
+            (u for u in await shop.catalogs()
+             if u['id'] != tid and tariff_tier_kind(u['title'], u.get('tier', '')) == 'ultra'
+             and tariff_is_available(u)),
+            None,
+        )
+        if not ultra:
+            return None, False
+        name = button_tariff_name(ultra['title'], 'Комплект', max_len=22)
+        if re.match(r'^ВС[ЕЁ] СРАЗУ\b', name, re.IGNORECASE):
+            name = 'ВСЁ СРАЗУ'
+        bundle_rub, _, _ = await shop.user_price(call.from_user.id, ultra)
+        has_buyer_upgrade = bool(ultra_offer and ultra_offer['tariff']['id'] == ultra['id'])
+        if has_buyer_upgrade:
+            bundle_rub = min(bundle_rub, ultra_offer['rub'])
+        difference = bundle_rub - rub
+        if difference < 0:
+            return cb(f'🔥 {name} за {fmt_rub(bundle_rub)} ₽ (выгоднее)', f"tariff:{ultra['id']}"), has_buyer_upgrade
+        if difference == 0:
+            return cb(f'🔥 {name} за {fmt_rub(bundle_rub)} ₽ · та же цена', f"tariff:{ultra['id']}"), has_buyer_upgrade
+        return cb(f'👑 {name} · +{fmt_rub(difference)} ₽', f"tariff:{ultra['id']}"), False
 
+    available = tariff_is_available(t)
+    owned = await shop.purchase_block(call.from_user.id, tid) if available else ''
+    has_preview = not is_preview and has_tariff_preview(t)
     rows = []
-    if effective_upgrade:
-        applied_credit = effective_upgrade.get('saved_rub', effective_upgrade['credit_rub'])
-        rows.append((cb(
-            f"⚡ Апгрейд (зачёт {fmt_rub(applied_credit)} ₽) — {fmt_rub(effective_upgrade['rub'])} ₽",
-            f"up_pay_options:{t['id']}",
-            style='success',
-        ),))
-    else:
-        cta_label = f"🔥 Получить доступ · {fmt_rub(rub)} ₽" if rub else '🔥 Получить доступ'
-        rows.append((cb(cta_label, f"pay_options:{t['id']}", style='success'),))
+    if owned:
+        rows.append((cb('🔓 Мои доступы', 'accesses', style='primary'),))
+    elif available and effective_upgrade:
+        rows.append((cb('⚡ Оформить апгрейд', f"up_pay_options:{t['id']}", style='success'),))
+    elif available:
+        rows.append((cb('💳 Получить доступ', f"pay_options:{t['id']}", style='success'),))
+        upsell_btn, upsell_cheaper_upgrade = await _bundle_upsell_button()
         if not is_preview and not code and rub:
             quick_promo, _, _ = await available_quick_promo(shop.db, call.from_user.id)
             if quick_promo:
@@ -332,58 +465,36 @@ async def _render_tariff_view(call: CallbackQuery, shop: Shop, tid: int, *, is_p
                 )
                 if disc_rub < rub:
                     rows.append((cb(
-                        f"🎁 Применить скидку {promo_discount_label(quick_promo)} → {fmt_rub(disc_rub)} ₽",
+                        f"🎁 Применить скидку {promo_discount_label(quick_promo)}",
                         f"claim_tariff:{t['id']}:{quick_promo['code']}",
-                        style='primary',
                     ),))
-        tier_kind = tariff_tier_kind(t['title'], t.get('tier', ''))
-        if not is_preview and tier_kind == '' and t['rub'] < 1000 and not already_has_ultra_or_above:
-            ultra = None
-            use_ultra_upgrade = False
-            if ultra_offer and ultra_offer['tariff']['id'] != tid:
-                ultra = ultra_offer['tariff']
-                promo_ultra_rub, _, _ = await shop.user_price(call.from_user.id, ultra)
-                use_ultra_upgrade = ultra_offer['rub'] < promo_ultra_rub
-                eff_ultra_rub = ultra_offer['rub'] if use_ultra_upgrade else promo_ultra_rub
+        if has_preview:
+            preview_row = (cb('👀 Что внутри', f"preview:{t['id']}", style='primary'),)
+            if upsell_btn and upsell_cheaper_upgrade:
+                rows.insert(1, (upsell_btn,))
+                rows.append(preview_row)
             else:
-                ultra = next(
-                    (u for u in await shop.catalogs()
-                     if u['id'] != tid and tariff_tier_kind(u['title'], u.get('tier', '')) == 'ultra'
-                     and (u['channel_ids'] or u['delivery_urls'] != '[]')),
-                    None,
-                )
-                eff_ultra_rub = (await shop.user_price(call.from_user.id, ultra))[0] if ultra else 0
-            if ultra:
-                ultra_id = ultra['id']
-                ultra_name = button_tariff_name(ultra['title'], 'Ultra VIP')
-                u_channels = tariff_channel_count(ultra)
-                u_term = duration_phrase(ultra.get('duration_days'))
-                u_scope = plural_channels(u_channels) if u_channels > 1 else u_term
-                diff = eff_ultra_rub - rub
-                if use_ultra_upgrade and diff <= 0:
-                    upsell_label = f"⚡ Апгрейд: {ultra_name} ({u_scope}) — {fmt_rub(eff_ultra_rub)} ₽"
-                elif use_ultra_upgrade:
-                    u_short = button_tariff_name(ultra['title'], 'Ultra VIP', max_len=20)
-                    upsell_label = f"⚡ Апгрейд: {u_short} — {fmt_rub(eff_ultra_rub)} ₽ (+{fmt_rub(diff)} ₽)"
-                elif diff <= 0:
-                    upsell_label = f"🔥 Забрать {ultra_name} ({u_scope}) — {fmt_rub(eff_ultra_rub)} ₽"
-                elif diff <= 550 and u_channels > 1:
-                    term_suffix = f" · {u_term}" if u_term not in ultra_name.lower() else ""
-                    upsell_label = f"⭐️ {ultra_name}{term_suffix} (+{fmt_rub(diff)} ₽)"
-                elif diff <= 550:
-                    upsell_label = f"⭐️ {ultra_name} (+{fmt_rub(diff)} ₽)"
-                else:
-                    upsell_label = f"⭐️ Или {ultra_name} ({u_scope}) · {fmt_rub(eff_ultra_rub)} ₽"
-                rows.append((cb(upsell_label, f"tariff:{ultra_id}", style='primary'),))
-    if not is_preview:
-        rows.append((cb('👀 Что внутри? (Смотреть превью)', f"preview:{t['id']}"),))
-        rows.append((cb('◀️ Назад к тарифам', 'catalog'),))
-    else:
-        rows.append((cb('◀️ Назад к тарифу', f"tariff:{t['id']}"),))
+                rows.append(preview_row)
+                if upsell_btn:
+                    rows.append((upsell_btn,))
+        elif upsell_btn:
+            rows.insert(1, (upsell_btn,))
+    if has_preview and (owned or not available or effective_upgrade):
+        rows.append((cb('👀 Что внутри', f"preview:{t['id']}", style='primary'),))
+    back_cb = f"tariff:{t['id']}" if is_preview else 'catalog'
+    rows.append((cb('‹ К карточке' if is_preview else '‹ К каталогу', back_cb),))
     if answer_callback:
         await call.answer()
-    media_id, media_type = tariff_view_media(t, details=is_preview)
-    await send_section(call.message, {'value': text, 'media_id': media_id, 'media_type': media_type}, markup=kb(*rows))
+    section = tariff_section(t, stars, details=is_preview, rub=rub, promo=code, upgrade=effective_upgrade,
+                             project_name=await shop.db.project_name(),
+                             separate_rub=await shop.ultra_separate_price(t),
+                             inline=storefront_layout_for(call.from_user.id) == INLINE_LAYOUT)
+    if owned or not available:
+        note = owned or 'Оформление доступа к этому разделу пока недоступно.'
+        section['value'] += f'\n\n{note}'
+        section['rich_html'] += rich_paragraphs(note)
+    await send_section(call.message, section, markup=kb(*rows))
+    await _track_view(shop.db, call, 'preview' if is_preview else 'tariff', tid)
 
 
 @router.callback_query(F.data.regexp(r'^tariff:[0-9]{1,16}$'))
@@ -407,9 +518,10 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
             await validate_sale_channels(bot, channels)
     except ShopError:
         await db.execute(
-            """UPDATE orders SET status='failed' WHERE id=? AND status='pending'
+            """UPDATE orders SET status='failed',invoice_failure_at=?,invoice_rejected_at=?,invoice_failure_kind='rejected'
+               WHERE id=? AND status='pending'
                AND checkout_id='' AND invoice_sending_at IS NULL AND invoice_sent_at IS NULL""",
-            (order['id'],),
+            (now(), now(), order['id']),
         )
         raise
     if not await shop.claim_invoice(order['id']):
@@ -430,46 +542,85 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
             prices=[LabeledPrice(label='Доступ', amount=order['amount_stars'])],
             request_timeout=10,
         )
-    except Exception:
+    except Exception as exc:
         await shop.release_invoice_claim(order['id'])
+        await record_invoice_failure(db, order['id'], 'rejected' if isinstance(exc, TelegramBadRequest) else 'uncertain')
         raise
     await shop.mark_invoice_sent(order['id'], invoice_url)
     return invoice_url, order
 
 
+async def _stream_checkout_draft(message: Message, heading: str, facts: str) -> bool:
+    if not isinstance(message, Message) or message.bot is None or message.chat.type != 'private':
+        return False
+    if message.business_connection_id or storefront_layout_for(message.chat.id) == INLINE_LAYOUT:
+        return False
+
+    draft_id = randbelow(2**31 - 1) + 1
+    shown = False
+    for partial in (heading, heading + facts):
+        if shown:
+            await asyncio.sleep(0.25)
+        try:
+            accepted = await message.bot.send_rich_message_draft(
+                chat_id=message.chat.id,
+                message_thread_id=message.message_thread_id if message.is_topic_message else None,
+                draft_id=draft_id, rich_message=InputRichMessage(html=partial), request_timeout=1,
+            )
+        except (TelegramAPIError, TimeoutError):
+            break
+        if not accepted:
+            break
+        shown = True
+    return shown
+
+
+def _checkout_body(heading: str, title: str, facts: list[tuple[str, str]], note: str) -> tuple[str, str, str]:
+    title = esc(title)
+    text = f"<b>{heading}</b>\n{title}\n\n" + '\n'.join(
+        f'{label} · <b>{esc(value)}</b>' for label, value in facts
+    ) + f'\n\n<i>{esc(note)}</i>'
+    intro = f'<h2>{heading}</h2><p><b>{title}</b></p>'
+    return text, intro, rich_table(facts)
+
+
 async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, invoice_url: str, *,
                                 title: str, crypto_cb: str, back_cb: str,
-                                credit_rub: int = 0, payments: Payments | None = None):
+                                credit_rub: int = 0, fixed_upgrade: bool = False,
+                                payments: Payments | None = None, preview_markup=None):
     stars = order['amount_stars']
     rub = order['amount_rub']
     code = order['promo_code']
-    clean_title = esc(title)
-    term = duration(order['duration_days'])
-
-    price_txt = f"<b>{fmt_rub(rub)} ₽</b> (или <b>{fmt_rub(stars)} ⭐</b>)" if rub else f"<b>{fmt_rub(stars)} ⭐</b>"
-
-    extra_line = ''
+    has_crypto = bool(payments and payments.crypto_enabled and rub)
+    is_micro = order.get('order_kind') == 'micro_offer'
+    min_bank_rub = getattr(payments, 'bank_min_rub', 1) if payments else 1
+    bank_provider = (payments.bank_checkout_provider
+                     if payments and rub >= min_bank_rub and not is_micro else None)
+    price = f'{fmt_rub(stars)} Stars'
+    if bank_provider or has_crypto:
+        price += f' или {fmt_rub(rub)} ₽'
+    facts = [('Срок доступа', duration_phrase(order['duration_days'])), ('К оплате', price)]
     if credit_rub:
-        extra_line = f"\n🎁 Зачтено из прошлых оплат: <b>{fmt_rub(credit_rub)} ₽</b>"
+        facts.append(('Скидка после покупки' if fixed_upgrade else 'Зачтено', f'{fmt_rub(credit_rub)} ₽'))
     elif code:
         promo_row = await db.read('SELECT expires_at FROM promos WHERE code=?', (code,))
-        rem = remaining_time_label((promo_row or {}).get('expires_at'))
-        rem_note = f' · ещё {rem}' if rem else ''
-        extra_line = f"\n🏷 Промокод <b>{esc(code)}</b>{rem_note} учтён"
+        remaining = remaining_time_label((promo_row or {}).get('expires_at'))
+        promo_value = f'{code} · ещё {remaining}' if remaining else code
+        facts.append(('Промокод', promo_value))
 
-    text = (
-        f"💳 <b>Оформление: {clean_title}</b>\n"
-        f"🕘 Срок: <b>{term}</b>\n"
-        f"💰 К оплате: {price_txt}{extra_line}\n"
-        f"⚡ Ссылка на закрытый канал прилетит сюда сразу после оплаты.\n"
-        f"🔒 <i>Оплата разовая — без подписок и автосписаний.</i>"
-    )
-
+    has_delivery = any(order.get(key) not in (None, '', '[]') for key in ('channels', 'delivery_urls'))
+    delivery = 'Ссылка появится в «Моих доступах»' if has_delivery else 'Заказ появится в «Моих покупках»'
+    note = f'Разовая оплата. {delivery}.'
+    text, intro, table = _checkout_body('Оплата доступа', title, facts, note)
     rows = []
-    has_crypto = bool(payments and payments.crypto_enabled)
-    rows.append((link(f'⭐ Оплатить {fmt_rub(stars)} Stars', invoice_url, style='success'),))
-    if has_crypto and rub:
-        rows.append((cb(f'💎 CryptoBot (USDT / TON) · {fmt_rub(rub)} ₽', crypto_cb),))
+    if bank_provider:
+        prefix = 'up_ext_pay' if order['order_kind'] == 'upgrade' else 'ext_pay'
+        rows.append((cb(f'💳 Карта РФ / СБП · {fmt_rub(rub)} ₽',
+                        f"{prefix}:{bank_provider}:{order['tariff_id']}", style='primary'),))
+    if invoice_url:
+        rows.append((link(f'⭐ Оплатить {fmt_rub(stars)} Stars', invoice_url, style='success'),))
+    if has_crypto:
+        rows.append((cb(f'💎 Оплатить через CryptoBot · {fmt_rub(rub)} ₽', crypto_cb),))
 
     if not code and not credit_rub and order.get('order_kind') == 'tariff' and order.get('tariff_id') and rub:
         quick_promo, _, _ = await available_quick_promo(db, order['user_id'])
@@ -477,17 +628,25 @@ async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, 
             disc_rub, disc_stars = price_with_promo(
                 rub, stars, quick_promo['discount'], int(quick_promo.get('discount_percent') or 0),
             )
-            if disc_rub < rub or disc_stars < stars:
-                disc_price = f"{fmt_rub(disc_rub)} ₽" if has_crypto else f"{fmt_rub(disc_stars)} ⭐"
+            if disc_stars < stars or ((bank_provider or has_crypto) and disc_rub < rub):
                 rows.append((cb(
-                    f"🎁 Применить скидку {promo_discount_label(quick_promo)} → {disc_price}",
+                    f"🎁 Применить скидку {promo_discount_label(quick_promo)}",
                     f"claim_pay:{order['tariff_id']}:{quick_promo['code']}",
-                    style='primary',
                 ),))
 
-    back_label = '◀️ Назад к описанию' if back_cb.startswith('tariff:') else '◀️ Назад'
+    back_label = ('‹ К каталогу' if is_micro else '‹ К карточке' if back_cb.startswith('tariff:') else '‹ К доступам')
     rows.append((cb(back_label, back_cb),))
-    await send_text(target_msg.answer, text, markup=kb(*rows))
+    section = await db.setting('payment') or {}
+    draft_shown = preview_markup is None and await _stream_checkout_draft(target_msg, intro, table)
+    section['value'] = text
+    note_tag = 'blockquote' if storefront_layout_for(order.get('user_id')) == INLINE_LAYOUT else 'footer'
+    section['rich_html'] = intro + table + f'<{note_tag}>{esc(note)}</{note_tag}>'
+    section['edit_rich'] = not draft_shown
+    await send_section(target_msg, section, markup=preview_markup or kb(*rows))
+    if invoice_url and preview_markup is None:
+        await record_invoice_shown(db, order['id'])
+        if order.get('user_id') and order.get('tariff_id'):
+            await record_screen_view(db, order['user_id'], 'checkout', order['tariff_id'])
 
 
 async def _configured_support_url(db: Database) -> str:
@@ -520,6 +679,7 @@ async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Datab
     if not invoice_url:
         return await call.answer('Счёт уже формируется. Попробуй ещё раз через секунду.', show_alert=True)
 
+    await _record_tariff_interest(db, call.from_user.id, tariff_id)
     await call.answer(toast) if toast else await call.answer()
     await _send_checkout_screen(
         call.message, db, order, invoice_url, title=tariff['title'],
@@ -564,24 +724,25 @@ async def upgrade_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Dat
     await _send_checkout_screen(
         call.message, db, order, invoice_url, title=order['title'],
         crypto_cb=f'up_ext_pay:cryptopay:{tariff_id}', back_cb='accesses',
-        credit_rub=offer.get('saved_rub', offer['credit_rub']), payments=payments,
+        credit_rub=offer['tariff']['rub'] - order['amount_rub'],
+        fixed_upgrade=offer.get('fixed_price', False), payments=payments,
     )
 
 
 async def _reusable_external_invoice(db: Database, user_id: int, *, provider: str, rub: int,
                                      channels: list[int], urls: list[str], tariff_id: int | None = None,
                                      duration_days: int = 0, promo_code: str = '',
-                                     order_kind: str = 'tariff') -> dict | None:
-    """Reuse an open invoice or a retryable 2328 request with unchanged terms."""
+                                     order_kind: str = 'tariff', retry_creation: bool = False) -> dict | None:
+    """Reuse an open invoice or a repeatable provider request with unchanged terms."""
     rows = await db.read(
         """SELECT * FROM orders
            WHERE user_id=? AND tariff_id=? AND order_kind=? AND provider=? AND status='pending'
              AND amount_rub=? AND promo_code=? AND duration_days=?
              AND refund_requested_at IS NULL AND expires_at>?
              AND ((external_id!='' AND payment_url!='')
-                  OR (provider='2328' AND external_id='' AND invoice_sending_at IS NOT NULL))
+                  OR ((? OR provider='2328') AND external_id='' AND invoice_sending_at IS NOT NULL))
            ORDER BY created_at DESC, rowid DESC""",
-        (user_id, tariff_id, order_kind, provider, rub, promo_code, duration_days, now()),
+        (user_id, tariff_id, order_kind, provider, rub, promo_code, duration_days, now(), retry_creation),
         many=True,
     )
     for row in rows:
@@ -591,15 +752,31 @@ async def _reusable_external_invoice(db: Database, user_id: int, *, provider: st
     return None
 
 
-async def _issue_external_order(payments: Payments, order: dict) -> tuple[dict, str]:
+async def _issue_external_order(payments: Payments, order: dict, *, notify_creating=None) -> tuple[dict, str]:
     await attribute_campaign_order(payments.shop.db, order['id'])
-    _, pay_url = await payments.create_external(order)
-    return order, pay_url
+    if notify_creating is not None and not (order.get('external_id') and order.get('payment_url')):
+        await notify_creating()
+    try:
+        _, pay_url = await payments.create_external(order)
+    except ShopError:
+        raise
+    except Exception as exc:
+        rejected = isinstance(exc, GatewayError) and not isinstance(exc, GatewayUnavailable)
+        await record_invoice_failure(payments.shop.db, order['id'], 'rejected' if rejected else 'uncertain')
+        raise
+    return await payments.shop.order(order['id']) or order, pay_url
+
+
+def _ensure_bank_min_amount(payments: Payments, provider: str, rub: int) -> None:
+    min_rub = getattr(payments, 'bank_min_rub', 1)
+    if provider == payments.bank_checkout_provider and rub < min_rub:
+        raise ShopError(f'Минимальная сумма оплаты картой / СБП — {min_rub} ₽. Выбери другой способ.')
 
 
 async def _send_external_invoice_card(call: CallbackQuery, db: Database, payments: Payments, *,
                                       provider: str, back_cb: str, resolve_order):
-    if provider != 'cryptopay' or not payments.crypto_enabled:
+    is_bank = provider == payments.bank_checkout_provider
+    if not is_bank and (provider != 'cryptopay' or not payments.crypto_enabled):
         return await call.answer('Этот способ оплаты недоступен. Открой товар заново.', show_alert=True)
 
     await db.register(
@@ -607,39 +784,120 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
         getattr(call.from_user, 'username', None) or '',
         getattr(call.from_user, 'full_name', '') or '',
     )
+    answered = False
+    wait_msg = None
+
+    async def notify_creating():
+        nonlocal answered, wait_msg
+        if not is_bank or wait_msg is not None:
+            return
+        if not answered:
+            answered = True
+            try:
+                await call.answer()
+            except (TelegramAPIError, TimeoutError):
+                pass
+        if isinstance(call.message, Message):
+            try:
+                wait_msg = await call.message.answer('⏳ Подождите ~5 секунд, формируем счёт…', request_timeout=3)
+            except (TelegramAPIError, TimeoutError):
+                wait_msg = None
+
+    async def remove_wait_msg():
+        nonlocal wait_msg
+        if wait_msg is not None and hasattr(wait_msg, 'delete'):
+            try:
+                await wait_msg.delete()
+            except (TelegramAPIError, TimeoutError):
+                pass
+        wait_msg = None
+
+    async def reply_error(message: str):
+        await remove_wait_msg()
+        if not answered:
+            return await call.answer(message[:195], show_alert=True)
+        if isinstance(call.message, Message):
+            retry_markup = kb((cb('◀️ Другой способ оплаты', back_cb, style='primary'),)) if back_cb else None
+            await call.message.answer(message, reply_markup=retry_markup)
+
     try:
         lock = payments.checkout_locks.setdefault(call.from_user.id, asyncio.Lock())
         async with lock:
-            order, pay_url = await resolve_order()
+            order, pay_url = await resolve_order(notify_creating)
+    except ShopError as exc:
+        logger.warning('External checkout rejected (%s, user=%s): %s', provider, call.from_user.id, exc)
+        return await reply_error(str(exc))
+    except Exception as exc:
+        logger.warning('External invoice creation failed (%s): %s', provider, type(exc).__name__)
+        return await reply_error('Не удалось создать счёт. Выбери другой способ оплаты или напиши в поддержку.')
+
+    if not answered:
+        await call.answer()
+    amount = f"{fmt_rub(order['amount_rub'])} ₽"
+    method = 'Карта РФ / СБП' if is_bank else 'CryptoBot'
+    facts = [('Способ оплаты', method), ('Сумма к оплате', amount)]
+    if order['promo_code']:
+        facts.append(('Промокод', order['promo_code']))
+    remaining = remaining_time_label(order['expires_at'])
+    if remaining:
+        facts.append(('Счёт действует', remaining))
+    note = 'После перевода бот проверит оплату автоматически. Статус можно обновить вручную.'
+    title = 'Счёт для оплаты' if is_bank else 'Счёт CryptoBot'
+    text, intro, table = _checkout_body(title, order['title'], facts, note)
+    markup = kb(
+        (link('💳 Открыть счёт' if is_bank else '💎 Открыть счёт в CryptoBot', pay_url, style='success'),),
+        (cb('🔄 Проверить оплату', f"check:{order['id']}"),),
+        (cb('‹ К способам оплаты', back_cb),),
+    )
+    try:
+        draft_shown = await _stream_checkout_draft(call.message, intro, table)
+        note_tag = 'blockquote' if storefront_layout_for(call.from_user.id) == INLINE_LAYOUT else 'footer'
+        await send_section(call.message, {
+            'value': text, 'rich_html': intro + table + f'<{note_tag}>{esc(note)}</{note_tag}>',
+            'edit_rich': not draft_shown,
+        }, markup=markup)
+        await record_invoice_shown(db, order['id'])
+        if order.get('tariff_id'):
+            await _track_view(db, call, 'checkout', order['tariff_id'])
+    finally:
+        await remove_wait_msg()
+
+
+@router.callback_query(F.data.regexp(r'^micro:(?:buy|crypto):[0-9]{1,19}$'))
+async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database, payments: Payments | None = None):
+    _, method, raw_touch = call.data.split(':')
+    touch = int(raw_touch)
+    if not 0 < touch < 2**63:
+        return await call.answer('Предложение недоступно.', show_alert=True)
+    user_id = call.from_user.id
+    if method == 'crypto':
+        if not payments or not payments.crypto_enabled:
+            return await call.answer('Оплата через CryptoBot недоступна.', show_alert=True)
+
+        async def resolve(notify_creating=None):
+            order = await shop.create_micro_order(user_id, touch, 'cryptopay')
+            if channels := json.loads(order['channels']):
+                await validate_sale_channels(bot, channels)
+            return await _issue_external_order(payments, order, notify_creating=notify_creating)
+
+        return await _send_external_invoice_card(call, db, payments, provider='cryptopay',
+                                                 back_cb=f'micro:buy:{touch}', resolve_order=resolve)
+    try:
+        order = await shop.create_micro_order(user_id, touch, 'stars')
+        invoice_url, order = await _stars_invoice_for_order(bot, shop, db, order)
     except ShopError as exc:
         return await call.answer(str(exc)[:195], show_alert=True)
-    except Exception as exc:
-        logger.warning('External invoice creation failed (%s): %s', provider, exc)
-        return await call.answer(
-            'Не удалось создать счёт. Выбери другой способ оплаты или напиши в поддержку.',
-            show_alert=True,
-        )
-
-    promo_line = f"🏷 Промокод <b>{esc(order['promo_code'])}</b> применён!\n" if order['promo_code'] else ''
+    except Exception:
+        logger.exception('Private offer Stars checkout failed')
+        return await call.answer('Не удалось открыть счёт. Попробуй чуть позже.', show_alert=True)
+    if not invoice_url:
+        return await call.answer('Счёт ещё формируется. Попробуй чуть позже.', show_alert=True)
     await call.answer()
-    await call.message.answer(
-        f"🧾 <b>Счёт на оплату сформирован!</b>\n\n"
-        f"📦 Позиция: <b>{esc(order['title'])}</b>\n"
-        f"💰 Сумма к оплате: <b>{fmt_rub(order['amount_rub'])} ₽</b>\n"
-        f"🏦 Способ: <b>@CryptoBot (USDT / TON / BTC)</b>\n"
-        f"{promo_line}\n"
-        "1️⃣ Нажми <b>«Перейти к оплате»</b> ниже и заверши перевод.\n"
-        "2️⃣ Бот проверит оплату автоматически (или нажми «Я оплатил»).\n\n"
-        "⏳ <i>Счёт действует 35 минут · доступ придёт автоматически сразу после оплаты.</i>",
-        reply_markup=kb(
-            (link(f"🔥 Перейти к оплате ({fmt_rub(order['amount_rub'])} ₽)", pay_url, style='success'),),
-            (cb('🔄 Я оплатил — проверить', f"check:{order['id']}", style='primary'),),
-            (cb('◀️ Выбрать другой способ', back_cb),),
-        ),
-    )
+    await _send_checkout_screen(call.message, db, order, invoice_url, title=order['title'],
+                                crypto_cb=f'micro:crypto:{touch}', back_cb='catalog', payments=payments)
 
 
-@router.callback_query(F.data.regexp(r'^ext_pay:cryptopay:[0-9]{1,16}$'))
+@router.callback_query(F.data.regexp(r'^ext_pay:[a-z][a-z0-9_]{0,23}:[0-9]{1,16}$'))
 async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
                                payments: Payments, config: Config):
     _, provider, raw_tid = call.data.split(':')
@@ -648,17 +906,21 @@ async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Da
     if not tariff or not tariff['active'] or not (tariff['channel_ids'] or tariff['delivery_urls'] != '[]' or tariff.get('allow_no_channel')):
         return await call.answer('Товар пока недоступен. Напиши в поддержку.', show_alert=True)
 
-    async def resolve():
+    async def resolve(notify_creating=None):
+        if blocked := await shop.purchase_block(call.from_user.id, tariff_id):
+            raise ShopError(blocked)
         channels, urls = tariff_delivery(tariff)
         if channels:
             await validate_sale_channels(bot, channels)
         rub, _, promo_code = await shop.user_price(call.from_user.id, tariff)
+        _ensure_bank_min_amount(payments, provider, rub)
         reused = await _reusable_external_invoice(
             db, call.from_user.id, provider=provider, rub=rub, channels=channels, urls=urls,
             tariff_id=tariff_id, duration_days=tariff['duration_days'], promo_code=promo_code, order_kind='tariff',
+            retry_creation=provider in shop.retryable_invoice_providers,
         )
         order = reused or await shop.create_order(call.from_user.id, tariff_id, provider)
-        return await _issue_external_order(payments, order)
+        return await _issue_external_order(payments, order, notify_creating=notify_creating)
 
     await _send_external_invoice_card(
         call, db, payments, provider=provider,
@@ -666,13 +928,13 @@ async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Da
     )
 
 
-@router.callback_query(F.data.regexp(r'^up_ext_pay:cryptopay:[0-9]{1,16}$'))
+@router.callback_query(F.data.regexp(r'^up_ext_pay:[a-z][a-z0-9_]{0,23}:[0-9]{1,16}$'))
 async def upgrade_external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
                                        payments: Payments, config: Config):
     _, provider, raw_tid = call.data.split(':')
     tariff_id = int(raw_tid)
 
-    async def resolve():
+    async def resolve(notify_creating=None):
         offers = await shop.upgrade_offers(call.from_user.id)
         offer = next((item for item in offers if item['tariff']['id'] == tariff_id), None)
         if not offer:
@@ -681,12 +943,14 @@ async def upgrade_external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop
         channels, urls = tariff_delivery(tariff)
         if channels:
             await validate_sale_channels(bot, channels)
+        _ensure_bank_min_amount(payments, provider, offer['rub'])
         reused = await _reusable_external_invoice(
             db, call.from_user.id, provider=provider, rub=offer['rub'], channels=channels, urls=urls,
             tariff_id=tariff_id, duration_days=0, promo_code='', order_kind='upgrade',
+            retry_creation=provider in shop.retryable_invoice_providers,
         )
         order = reused or await shop.create_upgrade_order(call.from_user.id, tariff_id, provider)
-        return await _issue_external_order(payments, order)
+        return await _issue_external_order(payments, order, notify_creating=notify_creating)
 
     await _send_external_invoice_card(
         call, db, payments, provider=provider,
@@ -776,10 +1040,8 @@ async def successful_stars(message: Message, shop: Shop, config: Config | None =
                     reply_markup=kb((cb('🧾 Мои покупки', 'my_orders', style='success'),), *perks),
                 )
             await message.answer(
-                '🔥 <b>Оплата успешно подтверждена!</b> 🎉\n\n'
-                'Бот уже выпускает персональную ссылку для входа — через несколько секунд она придёт сюда автоматически.\n'
-                'Также все ссылки всегда сохраняются в разделе <b>«🔓 Мои доступы»</b>.\n\n'
-                '🔞 <i>Приятного просмотра без цензуры!</i>',
+                '✅ <b>Оплата подтверждена</b>\n\n'
+                'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».',
                 reply_markup=kb(*rows)
             )
 
@@ -833,20 +1095,26 @@ async def check_payment(call: CallbackQuery, bot: Bot, shop: Shop, payments: Pay
                 text = '✅ <b>Покупка подтверждена!</b> Товар добавлен в «🧾 Мои покупки».'
                 markup = kb((cb('🧾 Мои покупки', 'my_orders', style='success'),), *perks)
             else:
-                text = ('🔥 <b>Оплата подтверждена!</b>\n\n'
-                        'Бот готовит ссылку — она придёт сюда автоматически. '
-                        'Её также можно открыть в разделе «🔓 Мои доступы».')
+                text = ('✅ <b>Оплата подтверждена</b>\n\n'
+                        'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».')
                 markup = kb((cb('🔓 Мои доступы', 'accesses', style='success'),), *perks)
         else:
             text = (
-                '⏳ <b>Платёж ещё обрабатывается кассой.</b>\n\n'
-                'Обычно подтверждение занимает 5–15 секунд. Нажми «Проверить ещё раз» или дождись автоматической выдачи ссылки.'
+                '⏳ <b>Проверяем оплату</b>\n\n'
+                'Когда платёж подтвердится, бот сообщит об этом автоматически.'
             )
             pending_rows = [(cb('🔄 Проверить ещё раз', f"check:{current['id']}", style='primary'),)]
             if is_https_url(current.get('payment_url') or ''):
-                pending_rows.append((link('🔥 Открыть счёт для оплаты', current['payment_url']),))
+                invoice_style = ('primary' if current['provider'] in ('2328', getattr(payments, 'bank_provider', None))
+                                 else None)
+                pending_rows.append((link('🔥 Открыть счёт для оплаты', current['payment_url'], style=invoice_style),))
             markup = kb(*pending_rows)
-    if markup:
+    if markup and isinstance(call.message, Message) and call.message.rich_message:
+        rich_markup = kb(*markup.inline_keyboard, (cb('‹ Назад', 'home'),))
+        await send_section(call.message, {
+            'value': text, 'rich_html': rich_paragraphs(text), 'edit_rich': True,
+        }, markup=markup, rich_markup=rich_markup)
+    elif markup:
         await bot.send_message(call.from_user.id, text, reply_markup=markup, request_timeout=5)
     else:
         await bot.send_message(call.from_user.id, text, request_timeout=5)
@@ -854,13 +1122,16 @@ async def check_payment(call: CallbackQuery, bot: Bot, shop: Shop, payments: Pay
 
 # --- Profile / Account ---
 
-async def _send_profile(target_message: Message, user_obj, shop: Shop, db: Database, config: Config):
+async def _send_profile(target_message: Message, user_obj, shop: Shop, db: Database, config: Config,
+                        *, preview_markup=None):
     uid = user_obj.id
     full_name = getattr(user_obj, 'full_name', '') or ''
     username = getattr(user_obj, 'username', None) or ''
-    await db.register(uid, username, full_name)
+    if preview_markup is None:
+        await db.register(uid, username, full_name)
+        await refresh_project_menu(target_message, db, uid)
     user = await shop.profile(uid)
-    reg_date = user['created_at'][:10] if user and user.get('created_at') else now()[:10]
+    reg_date = display_date((user or {}).get('created_at'))
     active_promo = await shop.user_promo(uid)
     promo = active_promo['code'] if active_promo else ''
     quick_promo = None
@@ -869,36 +1140,43 @@ async def _send_profile(target_message: Message, user_obj, shop: Shop, db: Datab
     if not promo:
         quick_promo, quick_promo_cb, redeemed_luxury = await available_quick_promo(db, uid, user=user)
     if promo:
-        promo_line = esc(promo)
+        promo_line = f"<code>{esc(promo)}</code> · скидка {promo_discount_label(active_promo)}"
     elif quick_promo:
-        q_code = quick_promo.get('code') or 'LUXURYNEW'
-        promo_line = f"Не применён (активируй {esc(q_code)} для скидки {promo_discount_label(quick_promo)})"
+        promo_line = f"Доступна скидка {promo_discount_label(quick_promo)}"
     elif redeemed_luxury:
-        promo_line = 'Не применён (промокод LUXURYNEW уже использован)'
+        promo_line = 'Промокод уже использован'
     else:
-        promo_line = 'Не применён'
+        promo_line = 'Пока не применён'
     project_name = await db.project_name()
     text = (
         f"👤 <b>Профиль · {esc(project_name)}</b>\n\n"
         f"🆔 Твой ID: <code>{uid}</code>\n"
         f"👤 Профиль: <b>{esc(full_name)}</b>\n"
         f"🗓️ В клубе с: <b>{reg_date}</b>\n\n"
-        "🎫 Применённый промокод:\n"
-        f"└ <i>{promo_line}</i>\n\n"
-        "🔐 <i>Все твои персональные ссылки и доступы хранятся в разделе «Мои доступы».</i>"
+        f"🎫 <b>Промокод</b>\n{promo_line}"
     )
     rows = [(cb('🔓 Мои доступы', 'accesses', style='primary'),)]
     if quick_promo:
-        rows.append((cb(f"🎁 Активировать скидку {promo_discount_label(quick_promo)} в 1 клик", quick_promo_cb, style='success'),))
-    rows.append((cb('🧾 Мои покупки', 'my_orders'), cb('🎫 Применить промокод', 'promo')))
+        rows.append((cb(f"🎁 Применить скидку {promo_discount_label(quick_promo)}", quick_promo_cb, style='success'),))
+    rows.append((cb('🧾 Мои покупки', 'my_orders'), cb('🎫 Ввести код', 'promo')))
     rows.extend(await paying_perk_rows(shop, db, uid))
-    rows.append((cb('🔔 Уведомления и рассылки', 'notifications'),))
+    if await db.read("SELECT 1 FROM partners WHERE user_id=? AND status='active'", (uid,)):
+        rows.append((cb('📊 Кабинет партнёра', 'prt:home', style='success'),))
+    elif await partners_visible(db):
+        rows.append((cb('🤝 Партнёрство · до 90%', 'prt:offer'),))
     if uid in config.admin_ids:
         rows.append((cb('🛡 Панель управления (Admin)', 'adm:home'),))
     row = await db.setting('profile') or {}
-    await send_section(target_message, {**row, 'value': text}, markup=kb(*rows))
+    identity = rich_table([('Telegram ID', uid), ('Имя', full_name or '—'), ('В клубе с', reg_date)])
+    rich_html = (f'<h2>Профиль</h2><p>{esc(project_name)}</p>{identity}'
+                 f'<h3>Промокод</h3><p>{promo_line}</p>')
+    markup = preview_markup or kb(*rows)
+    rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
+    await send_section(target_message, {**row, 'value': text, 'rich_html': rich_html, 'edit_rich': True},
+                       markup=markup, rich_markup=rich_markup)
 
 
+@router.message(Command('profile'))
 @router.message(F.text.in_({MENU_PROFILE, '◇ Мой аккаунт', 'Мой аккаунт', '👤 Мой аккаунт'}))
 async def profile_message(message: Message, shop: Shop, db: Database, config: Config):
     await _send_profile(message, message.from_user, shop, db, config)
@@ -916,7 +1194,8 @@ async def my_orders(call: CallbackQuery, db: Database):
     await call.answer()
     page_size = 8
     page = int(call.data.partition(':')[2] or 0)
-    purchases = await db.read("""SELECT title FROM orders
+    purchases = await db.read("""SELECT title, provider, amount_rub, amount_stars,
+               COALESCE(paid_at,created_at) AS paid_date FROM orders
         WHERE user_id=? AND status='paid' AND provider!='admin' AND refund_requested_at IS NULL
         ORDER BY COALESCE(paid_at,created_at) DESC, rowid DESC LIMIT ? OFFSET ?""",
         (call.from_user.id, page_size + 1, page * page_size), many=True)
@@ -924,40 +1203,37 @@ async def my_orders(call: CallbackQuery, db: Database):
     heading = '🧾 <b>Мои покупки</b>'
     if page or has_more:
         heading += f' · страница {page + 1}'
-    body = '\n'.join(f"• {esc(purchase['title'])}" for purchase in purchases[:page_size])
+    entries = []
+    for purchase in purchases[:page_size]:
+        title = esc(purchase['title'])
+        day = display_date(purchase['paid_date'])
+        amount = (f"{fmt_rub(purchase['amount_stars'])} Stars" if purchase['provider'] == 'stars'
+                  else f"{fmt_rub(purchase['amount_rub'])} ₽")
+        entries.append(f'<b>{title}</b>\n{day} · {amount}')
+    body = '\n\n'.join(entries)
     navigation = []
     if page:
         navigation.append(cb('◀️ Предыдущие', f'my_orders:{page - 1}'))
     if has_more:
         navigation.append(cb('Следующие ▶️', f'my_orders:{page + 1}'))
-    await call.message.answer(
-        f"{heading}\n\n{body or '<i>Покупок пока нет.</i>'}",
-        reply_markup=kb(navigation, (cb('◀️ В профиль', 'profile'),)),
-    )
+    rows = [navigation, (cb('🔓 Мои доступы', 'accesses', style='primary'),)] if purchases else [
+        navigation, (cb('✨ Открыть каталог', 'catalog', style='primary'),),
+    ]
+    rows.append((cb('‹ В профиль', 'profile'),))
+    await send_section(call.message, {
+        'value': f"{heading}\n\n{body or '<i>Покупок пока нет.</i>'}",
+        'rich_html': '<h2>Мои покупки</h2>' + ''.join(rich_paragraphs(item) for item in entries)
+                     + (rich_paragraphs('Покупок пока нет.') if not entries else '')
+                     + (f'<footer>Страница {page + 1}</footer>' if page or has_more else ''),
+        'edit_rich': True,
+    }, markup=kb(*rows))
 
 
 @router.callback_query(F.data == 'notifications')
 @router.callback_query(F.data.in_({'notifications:0', 'notifications:1'}))
-async def notifications(call: CallbackQuery, db: Database):
-    await call.answer()
-    uid = call.from_user.id
-    await db.register(uid, call.from_user.username or '', call.from_user.full_name)
-    setting = call.data.partition(':')[2]
-    if setting:
-        enabled = 1 if int(setting) else 0
-        await db.execute(
-            'UPDATE users SET broadcast_opt_in=?, broadcast_opt_out=? WHERE user_id=?',
-            (enabled, int(not enabled), uid),
-        )
-    user = await db.read('SELECT broadcast_opt_out FROM users WHERE user_id=?', (uid,))
-    active = not bool(user and user['broadcast_opt_out'])
-    await call.message.answer(
-        'Рассылка включена.' if active else 'Рассылка выключена.',
-        reply_markup=kb(
-            (cb('Выключить' if active else 'Включить', f'notifications:{int(not active)}'),),
-            (cb('◀️ В профиль', 'profile'),),
-        ),
-    )
+async def notifications(call: CallbackQuery):
+    # Old posts can still contain the former settings button.
+    await call.answer('Уведомления включены.')
 
 
 @router.message(F.text.in_({MENU_ACCESS, '🔓 Мои доступы'}))
@@ -982,64 +1258,85 @@ async def my_accesses(target: Message | CallbackQuery, shop: Shop, page: int = 0
     purchases = await shop.purchases(user_id, limit=page_size + 1, offset=page * page_size)
     perks = await paying_perk_rows(shop, shop.db, user_id) if page == 0 else []
     if not purchases and not page:
+        empty_rows = [(cb('✨ Открыть каталог', 'catalog', style='primary'),), *perks]
+        if await send_rich_card(
+            msg,
+            '<h2>Мои доступы</h2><p>Здесь появятся ссылки на разделы после оплаты.</p>',
+            kb(*empty_rows, (cb('‹ Назад', 'home'),)),
+            edit=isinstance(target, CallbackQuery),
+        ):
+            return
         return await msg.answer(
-            '🔒 <b>У тебя пока нет активных доступов к каналам.</b>\n\n'
-            'В каталоге уже открыты все закрытые подборки и VIP-архивы — выбирай тариф и забирай доступ 🔥',
-            reply_markup=kb((cb('🔐 Открыть каталог', 'catalog', style='success'),), *perks))
-    for listed in purchases[:page_size]:
-        async with shop.delivery_lock:
-            purchase = await shop.purchase_for_user(user_id, listed['id'])
-            grants = await shop.purchase_grants(purchase['id']) if purchase else []
-        if not purchase:
-            continue
-        expired = bool(purchase['expires_at'] and purchase['expires_at'] <= now())
-        if purchase['order_status'] == 'refunded':
-            state = 'Возвращён'
-        elif purchase['refund_requested_at']:
-            state = 'Возврат проверяется'
-        else:
-            state = 'Отозван' if purchase.get('revoked_by_admin') else 'Истёк' if expired else 'Активен'
-        expiry = purchase['expires_at'][:10] if purchase['expires_at'] else 'НАВСЕГДА'
-        rows = []
-        if (not expired and purchase['order_status'] == 'paid'
-                and not purchase['refund_requested_at'] and not purchase.get('revoked_by_admin')):
-            for index, url in enumerate(json.loads(purchase['delivery_urls']), 1):
-                rows.append((link(f'🔗 Канал {index} · открыть', url, style='success'),))
-            for index, grant in enumerate(grants, 1):
-                if grant['state'] in ('expired', 'revoked'):
-                    continue
-                if grant['shared_url']:
-                    rows.append((link(f'🔗 Канал {index} · войти', grant['shared_url'], style='success'),))
-                elif grant['state'] in ('ready','joined') and grant['invite_url'] and (
-                    grant['invite_expires_at'] and grant['invite_expires_at'] > now()
-                ):
-                    rows.append((link(f'🔗 Канал {index} · войти', grant['invite_url'], style='success'),
-                                 cb('Обновить', f"refresh:{grant['id']}")))
-                else:
-                    rows.append((cb(f'🔄 Канал {index} · получить ссылку', f"refresh:{grant['id']}",
-                                    style='primary'),))
-        await asyncio.wait_for(msg.answer(
-            f"🔓 <b>{esc(purchase['title'])}</b>\n📌 Статус: <b>{state}</b>\n🕘 Срок: <b>{expiry}</b>"
-            f"\n🧾 Покупка №{purchase['id']}",
-            reply_markup=kb(*rows) if rows else None), timeout=10)
+            '🔓 <b>Мои доступы</b>\n\n'
+            'Здесь появятся ссылки на разделы после оплаты.',
+            reply_markup=kb(*empty_rows),
+        )
+    rows = [(cb(button_tariff_name(p['title'], max_len=40), f"access_card:{p['id']}"),)
+            for p in purchases[:page_size]]
     buttons = []
     if page:
         buttons.append(cb('◀️ Предыдущие', f'accesses:{page - 1}'))
     if len(purchases) > page_size:
         buttons.append(cb('Следующие ▶️', f'accesses:{page + 1}'))
     if buttons:
-        await msg.answer(f'Мои доступы · страница {page + 1}', reply_markup=kb(buttons))
-    if perks:
-        upgrade_btns = [
-            btn for row in perks for btn in row
-            if getattr(btn, 'callback_data', '') and str(btn.callback_data).startswith('up_pay_options:')
-        ]
-        if upgrade_btns:
-            perk_lines = [
-                '👑 <b>VIP-привилегии участника</b>\n',
-                '• Апгрейд с зачётом прошлых покупок',
-            ]
-            await msg.answer('\n'.join(perk_lines), reply_markup=kb(*perks))
+        rows.append(tuple(buttons))
+    text = '🔓 <b>Мои доступы</b>\n\nВыбери приобретённый раздел.'
+    all_rows = [*rows, *perks]
+    await send_section(msg, {
+        'value': text, 'rich_html': '<h2>Мои доступы</h2><p>Выбери приобретённый раздел.</p>',
+        'edit_rich': isinstance(target, CallbackQuery),
+    }, markup=kb(*all_rows), rich_markup=kb(*all_rows, (cb('‹ Назад', 'home'),)))
+
+
+@router.callback_query(F.data.regexp(r'^access_card:[0-9]{1,18}$'))
+async def access_card(call: CallbackQuery, shop: Shop):
+    user_id = call.from_user.id
+    purchase_id = int(call.data.partition(':')[2])
+    async with shop.delivery_lock:
+        purchase = await shop.purchase_for_user(user_id, purchase_id)
+        grants = await shop.purchase_grants(purchase_id) if purchase else []
+    if not purchase:
+        return await call.answer('Доступ не найден.', show_alert=True)
+    await call.answer()
+    timestamp = now()
+    expired = bool(purchase['expires_at'] and purchase['expires_at'] <= timestamp)
+    if purchase['order_status'] == 'refunded':
+        state = 'Возвращён'
+    elif purchase['refund_requested_at']:
+        state = 'Возврат проверяется'
+    else:
+        state = 'Отозван' if purchase['revoked_by_admin'] else 'Истёк' if expired else 'Активен'
+    expiry = display_date(purchase['expires_at']) if purchase['expires_at'] else 'Навсегда'
+    term_label = 'Действовал до' if expired else 'Срок доступа'
+    rows = []
+    if state == 'Активен':
+        for index, url in enumerate(json.loads(purchase['delivery_urls']), 1):
+            rows.append((link(f'🔗 Открыть канал {index}', url, style='success'),))
+        for grant in grants:
+            if grant['state'] in ('expired', 'revoked'):
+                continue
+            enter_label = channel_entry_label(grant.get('channel_title'))
+            if grant['shared_url']:
+                rows.append((link(enter_label, grant['shared_url'], style='success'),))
+            elif grant['invite_url'] and (grant['invite_expires_at'] or '') > timestamp and grant['state'] in ('ready', 'joined'):
+                rows.append((link(enter_label, grant['invite_url'], style='success'),
+                             cb('Обновить', f"refresh:{grant['id']}")))
+            else:
+                refresh_label = channel_entry_label(
+                    grant.get('channel_title'), fallback='🔄 Получить ссылку', prefix='🔄 Ссылка · ', max_len=26,
+                )
+                rows.append((cb(refresh_label, f"refresh:{grant['id']}", style='primary'),))
+    if (purchase['expires_at'] and purchase['expires_at'] <= in_seconds(RENEWAL_WINDOW_SECONDS)
+            and not await shop.purchase_block(user_id, purchase['tariff_id'])
+            and tariff_is_available(await shop.get_tariff(purchase['tariff_id']))):
+        rows.append((cb('Продлить доступ', f"tariff:{purchase['tariff_id']}", style='success'),))
+    rows.append((cb('‹ Мои доступы', 'accesses'),))
+    title = esc(purchase['title'])
+    await send_section(call.message, {
+        'value': f"<b>{title}</b>\n\nСтатус · <b>{state}</b>\n{term_label} · <b>{expiry}</b>",
+        'rich_html': f'<h2>{title}</h2>' + rich_table([('Статус', state), (term_label, expiry)]),
+        'edit_rich': False,
+    }, markup=kb(*rows))
 
 
 @router.callback_query(F.data.regexp(r'^refresh:[0-9]{1,16}$'))
@@ -1061,15 +1358,18 @@ async def refresh_invite(call: CallbackQuery, access: AccessManager, bot: Bot):
         await call.answer('Не удалось обновить ссылку. Напиши в поддержку.', show_alert=True)
 
 
+@router.message(Command('promo'))
 @router.callback_query(F.data == 'promo')
-async def promo_start(call: CallbackQuery, state: FSMContext):
+async def promo_start(target: Message | CallbackQuery, state: FSMContext):
     await state.set_state(UserInput.promo)
-    await call.message.answer(
+    msg = target.message if hasattr(target, 'message') else target
+    await msg.answer(
         '🎫 <b>Активация промокода</b>\n\n'
-        'Отправь секретный промокод из рассылки или акции в ответном сообщении.\n\n'
-        'Для отмены нажми: /cancel'
+        'Отправь код одним сообщением. После применения увидишь итоговую цену в карточке товара.',
+        reply_markup=kb((cb('‹ В профиль', 'profile'),))
     )
-    await call.answer()
+    if msg is not target:
+        await target.answer()
 
 
 @router.callback_query(F.data == 'claim_promo')
@@ -1081,8 +1381,7 @@ async def claim_promo_one_click(call: CallbackQuery, shop: Shop, db: Database):
     try:
         promo = await shop.activate_promo(call.from_user.id, code)
         await call.answer(
-            f"🔥 Скидка {promo_discount_label(promo)} по промокоду {promo['code']} активирована! Открывай любой раздел — цена уже снижена.",
-            show_alert=True,
+            f"Скидка {promo_discount_label(promo)} применена.",
         )
     except ShopError as exc:
         await call.answer(str(exc), show_alert=True)
@@ -1128,38 +1427,65 @@ async def claim_promo_on_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db:
 
 # --- Help, Legal, and Cooperation ---
 
-async def render_help_message(target: Message | CallbackQuery, db: Database, bot: Bot, config: Config | None = None):
+def _rich_help(content: str) -> str:
+    blocks = []
+    for paragraph in re.split(r'\n[ \t]*\n', content):
+        question = re.fullmatch(r'(?:•\s*)?<b>([^<]+\?)</b>\s*\n(.+)', paragraph, re.S)
+        if question:
+            title, answer = question.groups()
+            blocks.append(f'<details><summary>{title}</summary>{rich_paragraphs(answer)}</details>')
+        else:
+            blocks.append(rich_paragraphs(paragraph))
+    return ''.join(blocks)
+
+
+async def _reviews_available(db: Database) -> bool:
+    if not await reviews_visible(db):
+        return False
+    if await db.read('SELECT 1 FROM reviews WHERE active=1 LIMIT 1'):
+        return True
+    setting = await db.setting('reviews_url') or {}
+    return is_https_url(setting.get('value', '').strip())
+
+
+async def render_help_message(target: Message | CallbackQuery, db: Database, bot: Bot, config: Config | None = None,
+                              *, preview_markup=None):
     bot_info = await bot.get_me()
     bot_username = bot_info.username or ''
     row = await rendered_section(db, 'help', name=target.from_user.full_name, bot_username=bot_username)
+    row['value'] = await _render_upgrade_note(db, 'help', row['value'])
     content = row['value']
+    heading, body = rich_section_heading(content, 'Помощь')
 
     visible = await contacts_visible(db)
     support_url = (await db.setting('support_url') or {}).get('value', '').strip() if visible else ''
-    show_reviews = await reviews_visible(db)
+    show_reviews = await _reviews_available(db)
 
-    rows = [[cb('🎫 Ввести промокод', 'promo')], [cb('👤 Профиль / Покупки', 'profile')]]
+    rows = []
     if is_https_url(support_url):
-        rows.append([link('💬 Поддержка ↗', support_url)])
+        rows.append([link('💬 Поддержка', support_url, style='primary')])
 
     if show_reviews:
-        reviews_url = (await db.setting('reviews_url') or {}).get('value', '').strip()
-        if is_https_url(reviews_url):
-            rows.append([link('⭐ Отзывы ↗', reviews_url)])
-        else:
-            rows.append([cb('⭐ Отзывы', 'contact:reviews')])
-
-    if visible and (await db.setting('partnership_contact') or {}).get('value', '').strip():
-        rows.append([cb('🤝 Сотрудничество', 'partnership')])
+        rows.append([await _reviews_button(db)])
 
     user_id = target.from_user.id if target.from_user else 0
+    if visible and (await db.setting('partnership_contact') or {}).get('value', '').strip():
+        rows.append([cb('🤝 Сотрудничество', 'partnership')])
+    if await db.read("SELECT 1 FROM partners WHERE user_id=? AND status='active'", (user_id,)):
+        rows.append([cb('📊 Кабинет партнёра', 'prt:home', style='success')])
+    elif await partners_visible(db):
+        rows.append([cb('🤝 Партнёрство · до 90%', 'prt:offer')])
+
+    rows.append([cb('🎫 Промокод', 'promo'), cb('👤 Профиль', 'profile')])
     if config and user_id in config.admin_ids:
         rows.append([cb('🛡 Панель управления (Admin)', 'adm:home')])
-
     msg = target.message if hasattr(target, 'message') else target
-    markup = kb(*rows) if rows else None
-    await send_section(msg, {'value': content, 'media_id': (row or {}).get('media_id', ''), 'media_type': (row or {}).get('media_type', '')},
-                       markup=markup, fallback=content)
+    markup = preview_markup or kb(*rows)
+    rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
+    await send_section(msg, {**row, 'rich_html': heading + _rich_help(body),
+                             'edit_rich': isinstance(target, CallbackQuery)},
+                       markup=markup, fallback=content, rich_markup=rich_markup)
+    await _track_view(db, target, 'help', skip=preview_markup is not None)
 
 
 @router.message(F.text.in_({MENU_HELP, MENU_HELP_SIMPLE, '💬 Помощь / Отзывы', '☏ Помощь', 'Помощь', '❓ Помощь/Отзывы'}))
@@ -1182,52 +1508,149 @@ async def support_fallback(call: CallbackQuery, db: Database):
     support_url = await _configured_support_url(db)
     if is_https_url(support_url):
         await call.answer()
-        await call.message.answer(
-            '💬 <b>Служба поддержки</b>\n\nНажми кнопку ниже, чтобы написать администратору:',
-            reply_markup=kb((link('💬 Написать в поддержку ↗', support_url),)),
-        )
+        support_row = (link('💬 Написать в поддержку ↗', support_url),)
+        await send_section(call.message, {
+            'value': '💬 <b>Служба поддержки</b>\n\nНажми кнопку ниже, чтобы написать администратору:',
+            'rich_html': '<h2>Служба поддержки</h2><p>Нажми кнопку ниже, чтобы написать администратору:</p>',
+            'edit_rich': True,
+        }, markup=kb(support_row), rich_markup=kb(support_row, (cb('‹ Назад', 'home'),)))
     else:
         await call.answer('Контакт поддержки недоступен.', show_alert=True)
 
 
-async def _send_inbot_review(call: CallbackQuery, db: Database, shop: Shop, index: int = 0) -> bool:
-    items = await db.read('SELECT * FROM reviews WHERE active=1 ORDER BY sort_order ASC, id ASC', many=True)
+REVIEW_PAGE_SIZE = 6
+
+
+async def _reviews_button(db: Database):
+    url = (await db.setting('reviews_url') or {}).get('value', '').strip()
+    if is_https_url(url) and not await db.read('SELECT 1 FROM reviews WHERE active=1 LIMIT 1'):
+        return link('⭐ Отзывы ↗', url)
+    return cb('⭐ Смотреть отзывы', 'contact:reviews', style='primary')
+
+
+def _review_caption(review: dict, name: str, project: str) -> str:
+    return render_push_template(review['caption'], name=name, project_name=project)
+
+
+async def send_review_gallery(call: CallbackQuery, db: Database, index: int = 0, *,
+                              gallery: bool = True, admin_preview: bool = False,
+                              from_catalog: bool = False) -> bool:
+    total = (await db.read('SELECT COUNT(*) AS n FROM reviews WHERE active=1'))['n']
+    if not total:
+        return False
+    pos = min(index * REVIEW_PAGE_SIZE, total - 1) if gallery else index % total
+    if gallery:
+        pos -= pos % REVIEW_PAGE_SIZE
+    items = await db.read("""SELECT * FROM reviews WHERE active=1 ORDER BY sort_order, id LIMIT ? OFFSET ?""",
+                          (REVIEW_PAGE_SIZE if gallery else 1, pos), many=True)
     if not items:
         return False
-    pos = index % len(items)
-    review = items[pos]
-    user = {'user_id': call.from_user.id, 'name': call.from_user.full_name}
-    caption, _ = await build_review_push(db, shop, user, review)
-    rows: list[tuple] = []
-    if len(items) > 1:
-        rows.append((cb(f'➡️ Следующий отзыв ({pos + 1}/{len(items)})', f'review_view:{(pos + 1) % len(items)}'),))
-    rows.append((cb('🔞 Открыть каталог', 'catalog', style='success'),))
-    return await safe_send_media(call.bot, call.from_user.id, review['media_id'], review['media_type'], caption, kb(*rows))
+    project = await db.project_name()
+    name = call.from_user.full_name
+    heading = f'⭐ Отзывы · {esc(project)}'
+    gallery_route = 'adm:rpush:gallery' if admin_preview else 'review_gallery'
+    item_route = 'adm:rpush:viewer' if admin_preview else 'review_view'
+    back = [(cb('◀️ К отзывам', 'adm:rpush:list:0'),)] if admin_preview else [(cb('‹ Назад', 'home'),)]
+    suffix = ':catalog' if from_catalog else ''
+    if from_catalog:
+        back = [(cb('‹ К каталогу', 'catalog'),)]
+    delivered = False
+    if gallery:
+        tags, media, captions = [], [], []
+        for review in items:
+            tag, embedded = rich_media(review['media_id'], review['media_type'], f"review_{review['id']}")
+            if embedded:
+                caption = plain_html(_review_caption(review, name, project)).strip()
+                tags.append(tag)
+                media.append(embedded)
+                if caption:
+                    captions.append((pos + len(tags), caption))
+        if media:
+            reviews = ''.join(tags)
+            if len(media) > 1:
+                reviews = f'<tg-slideshow>{reviews}</tg-slideshow>'
+            if captions:
+                notes = ''.join(rich_paragraphs(f'<b>{number}.</b> {esc(caption)}') for number, caption in captions)
+                reviews += f'<h3>Комментарии к скриншотам</h3>{notes}'
+            page = pos // REVIEW_PAGE_SIZE
+            pages = (total + REVIEW_PAGE_SIZE - 1) // REVIEW_PAGE_SIZE
+            navigation = []
+            if pos:
+                navigation.append(cb('‹ Предыдущая', f'{gallery_route}:{page - 1}{suffix}'))
+            if pos + REVIEW_PAGE_SIZE < total:
+                navigation.append(cb('Следующая подборка ›' if not pos else 'Следующая ›',
+                                     f'{gallery_route}:{page + 1}{suffix}'))
+            rows = [navigation] if navigation else []
+            url = (await db.setting('reviews_url') or {}).get('value', '').strip()
+            if is_https_url(url):
+                rows.append((link('Канал с отзывами', url),))
+            if len(media) > 1:
+                rows.append((cb('Открыть по одному', f'{item_route}:{pos}{suffix}'),))
+            rows.extend(back)
+            page_label = f'<footer>Подборка {page + 1}/{pages}</footer>' if pages > 1 else ''
+            body = f'<h2>{heading}</h2><p>Скриншоты отзывов о проекте.</p>{reviews}{page_label}'
+            if await send_rich_card(call.message, body, kb(*rows) if rows else None, media, edit=True):
+                delivered = True
+    if not delivered:
+        review = items[0]
+        caption = _review_caption(review, name, project).strip()
+        position_label = f'Отзыв {pos + 1} из {total}'
+        rows: list[tuple] = []
+        if total > 1:
+            if pos:
+                rows.append((cb('‹ Предыдущий', f'{item_route}:{pos - 1}{suffix}'),))
+            rows.append((cb(f'Следующий › ({pos + 1}/{total})', f'{item_route}:{(pos + 1) % total}{suffix}'),))
+        if not gallery and total > 1:
+            rows.append((cb('К карусели', f'{gallery_route}:{pos // REVIEW_PAGE_SIZE}{suffix}'),))
+        rows.extend(back)
+        markup = kb(*rows) if rows else None
+        tag, media = rich_media(review['media_id'], review['media_type'], 'review')
+        if media and not gallery and await send_rich_card(
+            call.message, f'<h2>{heading}</h2><p>{position_label}</p>{tag}' + rich_paragraphs(caption),
+            markup, [media], edit=True,
+        ):
+            delivered = True
+        else:
+            media_caption = f'<b>{heading}</b>\n{position_label}' + (f'\n\n{caption}' if caption else '')
+            if await safe_send_media(call.bot, call.from_user.id, review['media_id'], review['media_type'], media_caption, markup):
+                delivered = True
+            elif total > 1 and isinstance(call.message, Message):
+                await call.message.answer('Это фото сейчас недоступно. Можно открыть следующий отзыв.', reply_markup=markup)
+                delivered = True
+    if delivered and not admin_preview:
+        await _track_view(db, call, 'reviews')
+    return delivered
 
 
-@router.callback_query(F.data == 'contact:reviews')
+@router.callback_query(F.data.in_({'contact:reviews', 'contact:reviews:catalog'}))
 async def reviews_fallback(call: CallbackQuery, db: Database, shop: Shop):
     if not await reviews_visible(db):
         return await call.answer('Раздел временно недоступен.', show_alert=True)
     reviews_url = (await db.setting('reviews_url') or {}).get('value', '').strip()
-    if is_https_url(reviews_url):
+    from_catalog = call.data == 'contact:reviews:catalog'
+    if await send_review_gallery(call, db, from_catalog=from_catalog):
         await call.answer()
-        await call.message.answer(
-            '⭐ <b>Отзывы наших участников</b>\n\nНажми кнопку ниже, чтобы перейти в канал с отзывами:',
-            reply_markup=kb((link('⭐ Читать отзывы ↗', reviews_url),)),
-        )
-    elif await _send_inbot_review(call, db, shop, 0):
+    elif is_https_url(reviews_url):
         await call.answer()
+        reviews_row = (link('⭐ Читать отзывы ↗', reviews_url),)
+        back = (cb('‹ К каталогу', 'catalog'),) if from_catalog else (cb('‹ Назад', 'home'),)
+        await send_section(call.message, {
+            'value': '⭐ <b>Отзывы наших участников</b>\n\nНажми кнопку ниже, чтобы перейти в канал с отзывами:',
+            'rich_html': '<h2>Отзывы наших участников</h2><p>Нажми кнопку ниже, чтобы перейти в канал с отзывами:</p>',
+            'edit_rich': True,
+        }, markup=kb(reviews_row, back) if from_catalog else kb(reviews_row), rich_markup=kb(reviews_row, back))
+        await _track_view(db, call, 'reviews')
     else:
         await call.answer('Канал с отзывами временно настраивается администратором.', show_alert=True)
 
 
-@router.callback_query(F.data.regexp(r'^review_view:[0-9]{1,6}$'))
+@router.callback_query(F.data.regexp(r'^review_(?:view|gallery):[0-9]{1,6}(?::catalog)?$'))
 async def reviews_viewer_next(call: CallbackQuery, db: Database, shop: Shop):
     if not await reviews_visible(db):
         return await call.answer('Раздел временно недоступен.', show_alert=True)
-    idx = int(call.data.partition(':')[2])
-    if not await _send_inbot_review(call, db, shop, idx):
+    route, index, *context = call.data.split(':')
+    if not await send_review_gallery(call, db, int(index), gallery=route == 'review_gallery',
+                                     from_catalog=bool(context)):
         return await call.answer('Отзывы временно недоступны.', show_alert=True)
     await call.answer()
 
@@ -1252,9 +1675,17 @@ async def partnership_handler(call: CallbackQuery, db: Database):
         rows.append([link('💬 Написать менеджеру ↗', contact)])
     if await help_visible(db):
         rows.append([cb('◀️ Назад в Помощь', 'help_menu')])
+        await call.answer()
+        await call.message.answer(text, reply_markup=kb(*rows))
+        return
 
     await call.answer()
-    await call.message.answer(text, reply_markup=kb(*rows) if rows else None)
+    await send_section(
+        call.message,
+        {'value': text, 'rich_html': rich_paragraphs(text), 'edit_rich': True},
+        markup=kb(*rows) if rows else None,
+        rich_markup=kb(*rows, (cb('‹ Назад', 'home'),)),
+    )
 
 
 # Legal Documents Handlers
@@ -1288,56 +1719,72 @@ async def privacy_cmd(message: Message, db: Database):
 # --- Info ---
 
 @router.message(F.text.in_({MENU_REVIEWS, MENU_INFO, '⭐ Отзывы и обновления', '≡ Информация', 'Информация', 'ℹ️ Информация'}))
-async def info_message(message: Message, db: Database):
-    rows = []
-    if await reviews_visible(db):
-        reviews_url = (await db.setting('reviews_url') or {}).get('value', '').strip()
-        if is_https_url(reviews_url):
-            rows.append([link('⭐ Отзывы ↗', reviews_url)])
-        else:
-            rows.append([cb('⭐ Смотреть отзывы', 'contact:reviews')])
-    row = await rendered_section(db, 'info', name=message.from_user.full_name)
-    await send_section(message, row, markup=kb(*rows) if rows else None)
+@router.callback_query(F.data == 'info')
+async def info_message(message: Message | CallbackQuery, db: Database):
+    if isinstance(message, CallbackQuery):
+        await message.answer()
+    await render_info(message, db)
+
+
+async def render_info(target: Message | CallbackQuery, db: Database, *, preview_markup=None):
+    rows = [(cb('✨ Открыть каталог', 'catalog', style='primary'),)]
+    if preview_markup is None and await _reviews_available(db):
+        rows.append((await _reviews_button(db),))
+    markup = preview_markup or kb(*rows)
+    rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
+    row = await rendered_section(db, 'info', name=target.from_user.full_name)
+    started = await db.setting('project_started_at')
+    since = (started or {}).get('value', '')[:10]
+    facts = [('Доступ после оплаты', 'Автоматически')]
+    if since:
+        facts.insert(0, ('Дата запуска', since))
+    heading, body = rich_section_heading(row['value'], '💎 О клубе')
+    row['rich_html'] = heading + rich_paragraphs(body) + rich_table(facts)
+    row['value'] += '\n\n' + '\n'.join(f'{esc(label)} · <b>{esc(str(value))}</b>' for label, value in facts)
+    row['edit_rich'] = isinstance(target, CallbackQuery)
+    await send_section(target.message if row['edit_rich'] else target, row, markup=markup, rich_markup=rich_markup)
+    await _track_view(db, target, 'info', skip=preview_markup is not None)
 
 
 # --- Statistics & Live Recent Purchases ---
 
 
-async def render_stats(target: Message | CallbackQuery, shop: Shop, db: Database):
-    stats = await shop.get_stats_data()
-    live = await get_live_recent_purchases(shop, db)
-
-    recent = live['recent_purchases'] if live['recent_purchases'] else stats['recent_purchases']
-    lines = '\n'.join(f"✅ {esc(title)} — {ago}" for title, ago in recent)
-
-    project_name = await db.project_name()
-    stats_days_setting = (await db.setting('stats_days') or {}).get('value')
-    base_days = int(stats_days_setting) if stats_days_setting and stats_days_setting.isdigit() else 450
-    days_working = base_days + stats['days_working']
-    days_word = ('день' if days_working % 10 == 1 and days_working % 100 != 11
-                 else 'дня' if 2 <= days_working % 10 <= 4 and not 12 <= days_working % 100 <= 14
-                 else 'дней')
-
-    users_today = max(stats['new_users_today'], live['users_today'])
-    sales_today = live['total_sales_today']
-    popular_cat = live['popular_category'] or stats['popular_category']
-
-    text = (
-        f"📊 <b>Живая статистика {esc(project_name)}</b>\n\n"
-        f"⚡️ Проект стабильно работает: <b>{days_working} {days_word}</b>\n"
-        f"👥 Новых участников сегодня: <b>{users_today}</b>\n"
-        f"🛒 Оформлено доступов сегодня: <b>{sales_today}</b>\n\n"
-        f"<blockquote>🔥 Топ продаж сегодня — <b>{esc(popular_cat)}</b></blockquote>\n"
-        "━━━━━━━━━━━━━━━\n"
-        "🛒 <b>ПОСЛЕДНИЕ ПОКУПКИ В РЕАЛЬНОМ ВРЕМЕНИ:</b>\n"
-        f"{lines}\n\n"
-        "🔒 <i>Все доступы выдаются автоматически 24/7. Статистика обновляется онлайн.</i>"
+async def render_stats(target: Message | CallbackQuery, shop: Shop, db: Database, *, preview_markup=None):
+    stats = await get_live_recent_purchases(shop, db)
+    lines = '\n'.join(
+        f"✅ {esc(title)} — {esc(ago)}"
+        for title, ago, _ in stats['recent_feed']
     )
-    markup = kb((cb('🔄 Обновить статистику', 'refresh_stats'),))
-    stats_row = await db.setting('stats')
+    project_name = await db.project_name()
+    heading = f'Статистика · {esc(project_name)}'
+    facts = []
+    if stats['days_working']:
+        facts.append(('Проект работает', f"{stats['days_working']} дн."))
+    if stats['featured_tariff']:
+        facts.append(('Популярный раздел', stats['featured_tariff']))
 
+    text = f"📊 <b>{heading}</b>"
+    rich = f'<h2>{heading}</h2>'
+    if facts:
+        text += '\n\n' + '\n'.join(f'{label} · <b>{esc(str(value))}</b>' for label, value in facts)
+        rich += rich_table(facts)
+    if lines:
+        text += f"\n\n🛒 <b>Лента покупок</b>\n{lines}"
+        rich += '<h3>Лента покупок</h3>' + rich_paragraphs(lines)
+    else:
+        empty = 'Пока в ленте нет событий.'
+        text += f'\n\n{empty}'
+        rich += rich_paragraphs(empty)
+
+    refresh_row = (cb('🔄 Обновить статистику', 'refresh_stats'),)
+    markup = preview_markup or kb(refresh_row)
+    rich_markup = kb(refresh_row, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
+    stats_row = await db.setting('stats')
     msg = target.message if hasattr(target, 'message') else target
-    await send_section(msg, {**(stats_row or {}), 'value': text}, markup=markup)
+    await send_section(msg, {**(stats_row or {}), 'value': text, 'rich_html': rich,
+                             'edit_rich': isinstance(target, CallbackQuery)},
+                       markup=markup, rich_markup=rich_markup)
+    await _track_view(db, target, 'stats', skip=preview_markup is not None)
 
 
 @router.message(F.text.startswith((MENU_STATS_PREFIX, '💜 Статистика', '▥ Статистика', 'Статистика')))
@@ -1345,25 +1792,72 @@ async def stats_message(message: Message, shop: Shop, db: Database):
     await render_stats(message, shop, db)
 
 
-@router.callback_query(F.data == 'refresh_stats')
+@router.callback_query(F.data.in_({'stats', 'refresh_stats'}))
 async def refresh_stats_callback(call: CallbackQuery, shop: Shop, db: Database):
-    await call.answer('Статистика обновлена!')
+    await call.answer('Статистика обновлена!' if call.data == 'refresh_stats' else None)
     await render_stats(call, shop, db)
 
 
 @router.message(Command('paysupport'))
-async def payment_support(message: Message, db: Database, payments: Payments | None = None):
-    url = await _configured_support_url(db)
-    methods = 'Telegram Stars и CryptoBot' if payments and payments.crypto_enabled else 'Telegram Stars'
-    text = (
-        '🛟 <b>Поддержка по оплате и возвратам</b>\n\n'
-        f'По вопросам оплаты {methods}, квитанций и возвратов обратись в службу поддержки.\n\n'
-        '<i>💡 Сохрани чек об оплате. По нему проще найти платёж.</i>'
-    )
-    if is_https_url(url):
-        await message.answer(text, reply_markup=kb((link('💬 Написать в поддержку ↗', url),)))
+async def payment_support(message: Message, state: FSMContext):
+    await state.set_state(UserInput.payment_support)
+    await message.answer('🛟 Опиши вопрос об оплате одним сообщением. Чтобы выйти, отправь /cancel.')
+
+
+@router.message(UserInput.payment_support)
+async def submit_payment_support(message: Message, db: Database, config: Config, bot: Bot, state: FSMContext):
+    body = (message.text or '').strip()
+    if not body or len(body.encode('utf-16-le')) // 2 > 3000:
+        return await message.answer('Пришли текст обращения до 3000 символов.')
+    user = message.from_user
+    username = user.username or ''
+    name = user.full_name
+
+    def save(con):
+        return con.execute("""INSERT INTO payment_support_tickets(user_id,name,username,body,created_at)
+            VALUES(?,?,?,?,?)""", (user.id, name, username, body, now())).lastrowid
+
+    ticket = await db.atomic(save)
+    await state.clear()
+    if await deliver_support_ticket(bot, db, config, ticket):
+        await message.answer(f'Обращение №{ticket} отправлено администратору.')
     else:
-        await message.answer(text)
+        await message.answer(f'Обращение №{ticket} сохранено. Бот повторит отправку администратору.')
+
+
+async def deliver_support_ticket(bot: Bot, db: Database, config: Config, ticket_id: int) -> bool:
+    def claim(con):
+        return con.execute("""UPDATE payment_support_tickets SET notify_retry_at=?
+            WHERE id=? AND notified_at IS NULL AND COALESCE(notify_retry_at,'')<=?
+            RETURNING user_id,name,username,body""", (in_seconds(120), ticket_id, now())).fetchone()
+
+    ticket = await db.atomic(claim)
+    if not ticket:
+        return bool(await db.read('SELECT 1 FROM payment_support_tickets WHERE id=? AND notified_at IS NOT NULL',
+                                  (ticket_id,)))
+    sent = False
+    username = '@' + ticket['username'] if ticket['username'] else 'без username'
+    for admin_id in config.admin_ids:
+        try:
+            await bot.send_message(
+                admin_id, f"🛟 Обращение по оплате №{ticket_id}\n"
+                f"От {ticket['name']} · {username} · ID {ticket['user_id']}\n\n{ticket['body']}",
+                parse_mode=None, request_timeout=5,
+                reply_markup=kb((cb('Ответить', f'adm:paysupport:{ticket_id}'),)),
+            )
+            sent = True
+        except (TelegramAPIError, TimeoutError):
+            logger.warning('Payment support ticket %s could not be sent to an administrator', ticket_id)
+    if sent:
+        await db.execute('UPDATE payment_support_tickets SET notified_at=? WHERE id=?', (now(), ticket_id))
+    return sent
+
+
+async def retry_payment_support(bot: Bot, db: Database, config: Config):
+    pending = await db.read("""SELECT id FROM payment_support_tickets WHERE notified_at IS NULL
+        AND COALESCE(notify_retry_at,'')<=? ORDER BY id LIMIT 15""", (now(),), many=True)
+    for ticket in pending:
+        await deliver_support_ticket(bot, db, config, ticket['id'])
 
 
 @router.message(UserInput.promo, ~F.text.startswith('/'))
@@ -1375,10 +1869,9 @@ async def promo_finish(message: Message, state: FSMContext, shop: Shop, db: Data
         promo = await shop.activate_promo(message.from_user.id, message.text)
         await state.clear()
         await message.answer(
-            f"✅ <b>Промокод</b> <code>{esc(promo['code'])}</code> <b>успешно активирован!</b> 🎉\n\n"
-            f"Скидка <b>{promo_discount_label(promo)}</b> активирована — в карточках тарифов уже отображается сниженная цена.\n"
-            "Открывай каталог и забирай доступ 👇",
-            reply_markup=kb((cb('🔐 Открыть каталог со скидкой', 'catalog', style='success'),))
+            f"🎫 <b>Скидка {promo_discount_label(promo)} применена</b>\n\n"
+            f"Код <code>{esc(promo['code'])}</code>. Итоговая цена указана в карточках товаров.",
+            reply_markup=kb((cb('✨ Каталог со скидкой', 'catalog', style='primary'),))
         )
     except ShopError as exc:
         await message.answer(esc(exc) + '\nПопробуй другой код или введи /cancel.')

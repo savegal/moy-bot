@@ -56,6 +56,8 @@ class Config:
     poll_seconds: int = 30
     telegram_test_mode: bool = False
     gateway_2328_url: str = ''
+    cactuspay_token: str = ''
+    cactuspay_url: str = ''
 
     @property
     def crypto_enabled(self) -> bool:
@@ -63,11 +65,23 @@ class Config:
 
     @property
     def gateway_enabled(self) -> bool:
-        return self.allow_external_methods and self.gateway_configured and _https_base_url(self.public_base_url)
+        return self.allow_external_methods and self.gateway_configured and self.public_https_configured
+
+    @property
+    def public_https_configured(self) -> bool:
+        return _https_base_url(self.public_base_url)
 
     @property
     def gateway_configured(self) -> bool:
         return bool(self.project_2328 and self.key_2328)
+
+    @property
+    def cactuspay_configured(self) -> bool:
+        return bool(self.cactuspay_token)
+
+    @property
+    def cactuspay_enabled(self) -> bool:
+        return self.allow_external_methods and self.cactuspay_configured and self.public_https_configured
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -102,6 +116,9 @@ class Config:
         gateway_url = os.getenv('GATEWAY_2328_URL', '').strip().rstrip('/')
         if gateway_url and not _https_base_url(gateway_url):
             raise ValueError('GATEWAY_2328_URL должен быть корректным HTTPS URL')
+        cactuspay_url = os.getenv('CACTUSPAY_URL', '').strip().rstrip('/')
+        if cactuspay_url and not _https_base_url(cactuspay_url):
+            raise ValueError('CACTUSPAY_URL должен быть корректным HTTPS URL')
         return cls(
             token=token, admin_ids=ids,
             db_path=str(db_path.resolve()),
@@ -115,4 +132,6 @@ class Config:
             poll_seconds=poll_seconds,
             telegram_test_mode=test_mode,
             gateway_2328_url=gateway_url,
+            cactuspay_token=os.getenv('CACTUSPAY_TOKEN', '').strip(),
+            cactuspay_url=cactuspay_url,
         )

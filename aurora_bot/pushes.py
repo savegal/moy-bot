@@ -5,14 +5,27 @@ import asyncio
 import logging
 import re
 import secrets
+from datetime import datetime, timedelta, timezone
 
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramNotFound,
+    TelegramRetryAfter, TelegramServerError,
+)
 
-from .alerts import _lock_for
-from .analytics import campaign_delivered, prepare_campaign
-from .db import DEFAULT_PROJECT_NAME, Database, in_seconds, now
-from .service import Shop, price_with_promo, promo_discount_label, tariff_tier_kind
-from .ui import _utf16_len, button_tariff_name, cb, esc, fmt_rub, is_https_url, kb, link, remaining_time_label, send_text
+from .alerts import _find_entry_tariff, _find_ultra_tariff, _lock_for
+from .analytics import (
+    PERMANENT_BLOCK_UNTIL, campaign_delivered, claim_marketing_touch, discard_marketing_touch,
+    is_permanent_delivery_error, mark_permanent_delivery_block, marketing_ready_sql, tracked_campaign_markup,
+)
+from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, in_seconds, now
+from .experiments import PROMO_HOLDOUT_SQL, promo_experiment_assignment, promo_experiment_delivered
+from .service import Shop, price_with_promo, promo_discount_label, tariff_is_available
+from .storefront import INLINE_LAYOUT, selected_layout, storefront_layout_for, storefront_scope
+from .ui import (
+    _utf16_len, build_rich_post, button_tariff_name, cb, esc, fmt_rub, is_https_url, kb, link,
+    remaining_time_label, rich_media, rich_paragraphs, send_text,
+)
 
 
 def parse_push_discount(raw: str | int | None, *, strict: bool = False, default_rub: int = 150) -> tuple[int, int]:
@@ -84,6 +97,18 @@ async def _send_push_media(bot, chat_id: int, media_id: str, media_type: str,
         return
 
     caption_fits = _utf16_len(caption) <= 950
+    if not caption_fits and isinstance(bot, Bot):
+        tag, media = rich_media(media_id, media_type, 'notification')
+        inline = storefront_layout_for(chat_id) == INLINE_LAYOUT
+        rich = build_rich_post(tag + rich_paragraphs(caption), None if inline else markup, [media])
+        if rich:
+            try:
+                await _send_request(bot.send_rich_message, chat_id=chat_id, rich_message=rich,
+                                    reply_markup=markup if inline else None, retry_flood=retry_flood)
+                return
+            except (TelegramBadRequest, TelegramNotFound) as exc:
+                if _is_permanent_delivery_error(exc):
+                    raise
     await _send_request(
         sender, chat_id, media_id,
         caption=caption if caption_fits and caption.strip() else None,
@@ -96,23 +121,7 @@ async def _send_push_media(bot, chat_id: int, media_id: str, media_type: str,
             log.debug('Review media delivered to %s, but caption failed: %s', chat_id, type(exc).__name__)
 
 
-PERMANENT_BLOCK_UNTIL = '9999-12-31T23:59:59+00:00'
-_PERMANENT_ERROR_PATTERNS = (
-    'bot was blocked',
-    'user is deactivated',
-    'chat not found',
-    'user not found',
-    "bot can't initiate",
-)
-
-
-def _is_permanent_delivery_error(exc: Exception) -> bool:
-    if isinstance(exc, TelegramForbiddenError):
-        return True
-    if isinstance(exc, TelegramBadRequest):
-        msg = str(exc).lower()
-        return any(pattern in msg for pattern in _PERMANENT_ERROR_PATTERNS)
-    return False
+_is_permanent_delivery_error = is_permanent_delivery_error
 
 
 def _retry_at(exc: Exception) -> str:
@@ -145,6 +154,8 @@ async def push_settings(db: Database) -> dict[str, str]:
                'promo_push_enabled', 'promo_push_mode', 'promo_push_code',
                'promo_push_prefix', 'promo_push_discount', 'promo_push_ttl_hours',
                'promo_push_delay_min', 'promo_push_text',
+               'promo_push_premium_delay_hours', 'promo_push_premium_discount', 'promo_push_premium_text',
+               'cold_nudge_enabled', 'winback_push_enabled',
                'review_push_enabled', 'review_push_audience', 'review_push_delay_min',
                'review_push_interval_hours', 'review_push_max_per_user',
                'review_push_order', 'review_push_text'
@@ -227,6 +238,19 @@ async def create_personal_promo(db: Database, user_id: int, prefix: str,
     return await db.atomic(txn)
 
 
+def promo_deadline_note(expires_at: str | None) -> str:
+    if not expires_at:
+        return ''
+    try:
+        deadline = datetime.fromisoformat(expires_at)
+    except ValueError:
+        return ''
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    moscow_time = deadline.astimezone(timezone(timedelta(hours=3)))
+    return f" (до {moscow_time:%d.%m.%Y %H:%M} МСК)"
+
+
 async def prepare_promo_push(db: Database, user: dict, *,
                              settings: dict[str, str] | None = None,
                              dry_run: bool = False) -> tuple[str, object, str, bool] | None:
@@ -238,7 +262,14 @@ async def prepare_promo_push(db: Database, user: dict, *,
 
     if mode == 'personal':
         prefix = _sanitized_prefix(cfg.get('promo_push_prefix', 'VIP'))
-        discount, discount_percent = parse_push_discount(cfg.get('promo_push_discount'))
+        is_prem = bool(user.get('is_premium'))
+        if is_prem:
+            discount, discount_percent = parse_push_discount(
+                cfg.get('promo_push_premium_discount') or DEFAULT_SETTINGS['promo_push_premium_discount'],
+            )
+            template = cfg.get('promo_push_premium_text') or DEFAULT_SETTINGS['promo_push_premium_text']
+        else:
+            discount, discount_percent = parse_push_discount(cfg.get('promo_push_discount'))
         if discount <= 0 and discount_percent <= 0:
             return None
         ttl_hours = int_setting(cfg, 'promo_push_ttl_hours', 0, minimum=0)
@@ -261,15 +292,13 @@ async def prepare_promo_push(db: Database, user: dict, *,
                 code = existing['code']
                 discount = existing['discount']
                 discount_percent = int(existing.get('discount_percent') or 0)
-                if existing['expires_at']:
-                    ttl_note = f' (действует {ttl_hours} ч.)' if ttl_hours > 0 else ' (ограничен по времени)'
-                else:
-                    ttl_note = ''
+                ttl_note = promo_deadline_note(existing['expires_at'])
             else:
                 promo = await create_personal_promo(
                     db, user['user_id'], prefix, discount, ttl_hours, discount_percent=discount_percent,
                 )
                 code = promo['code']
+                ttl_note = promo_deadline_note(promo['expires_at'])
         is_personal = True
     else:
         shared_code = (cfg.get('promo_push_code') or '').strip().upper()
@@ -279,7 +308,7 @@ async def prepare_promo_push(db: Database, user: dict, *,
         code = promo['code']
         discount = promo['discount']
         discount_percent = int(promo.get('discount_percent') or 0)
-        ttl_note = ''
+        ttl_note = promo_deadline_note(promo['expires_at'])
         is_personal = False
 
     discount_label = promo_discount_label({'discount': discount, 'discount_percent': discount_percent})
@@ -298,15 +327,11 @@ async def prepare_promo_push(db: Database, user: dict, *,
     viewed_tid = user.get('last_viewed_tariff_id') if not dry_run else None
     second_btn = None
     if viewed_tid:
-        viewed = await db.read(
-            """SELECT id, title FROM tariffs
-               WHERE id=? AND active=1 AND (channel_ids!='' OR delivery_urls!='[]' OR allow_no_channel=1)""",
-            (viewed_tid,),
-        )
-        if viewed:
+        viewed = await db.read('SELECT * FROM tariffs WHERE id=?', (viewed_tid,))
+        if tariff_is_available(viewed):
             v_label = button_tariff_name(viewed['title'], 'тариф', max_len=20)
-            second_btn = cb(f'🔓 «{v_label}» со скидкой', f"claim_tariff:{viewed['id']}:{code}", style='primary')
-    btn_text = f'🎟 Применить промокод · {discount_label}' if is_personal else f'🎟 Применить промокод · {discount_label} · {code}'
+            second_btn = cb(f'🔓 {v_label} со скидкой', f"claim_tariff:{viewed['id']}:{code}")
+    btn_text = f'🎫 Применить скидку {discount_label}'
     rows = [(cb(btn_text, f'claim_promo:{code}', style='success'),)]
     if second_btn:
         rows.append((second_btn,))
@@ -336,8 +361,8 @@ async def build_review_push(db: Database, shop: Shop, user: dict, review: dict, 
         )
     if is_paying is None:
         is_paying = await shop.is_paying_user(user['user_id'])
-    cta_label = '🔥 Другие разделы и апгрейд' if is_paying else '📂 Смотреть свежие заливы'
-    rows: list[tuple] = [(cb(cta_label, 'catalog', style='success'),)]
+    cta_label = '✨ Каталог и апгрейд' if is_paying else '✨ Открыть каталог'
+    rows: list[tuple] = [(cb(cta_label, 'catalog', style='primary'),)]
     if is_https_url(reviews_url):
         rows.append((link('⭐ Все отзывы в канале ↗', reviews_url),))
     return caption, kb(*rows)
@@ -358,11 +383,19 @@ def _audience_sql(audience: str) -> str:
     )
 
 
+_NO_CHECKOUT_IN_PROGRESS = """NOT EXISTS (
+    SELECT 1 FROM orders checkout WHERE checkout.user_id=u.user_id
+      AND checkout.status IN ('pending','expired') AND checkout.refund_requested_at IS NULL
+      AND checkout.checkout_id!='' AND checkout.checkout_until>:timestamp
+)"""
+
+
 PROMO_PUSH_ELIGIBLE_SQL = f"""
     u.promo_push_sent=0 AND u.first_start_at IS NOT NULL
-    AND COALESCE(u.broadcast_opt_out, 0)=0
+    AND {marketing_ready_sql('u.user_id')}
     AND (u.promo_push_retry_at IS NULL OR u.promo_push_retry_at<=:timestamp)
     AND {_audience_sql('cold')}
+    AND {_NO_CHECKOUT_IN_PROGRESS}
     AND NOT EXISTS (
         SELECT 1 FROM promos p WHERE p.code=u.active_promo AND p.enabled=1 AND p.used<p.max_uses
           AND (p.discount>0 OR COALESCE(p.discount_percent,0)>0)
@@ -376,45 +409,53 @@ PROMO_PUSH_ELIGIBLE_SQL = f"""
 
 
 async def send_promo_push_to_user(
-    bot, db: Database, user: dict, cfg: dict[str, str], *, retry_flood: bool = False
+    bot, db: Database, user: dict, cfg: dict[str, str], *, retry_flood: bool = False, automatic: bool = False,
 ) -> str:
     """Validate promo eligibility, atomically claim user slot, and deliver promo push.
 
     A 'flooded' result tells the caller to halt the batch.
     """
     user_id = user['user_id']
+    assignment = await promo_experiment_assignment(db, user_id, PROMO_PUSH_ELIGIBLE_SQL) if automatic else None
+    if assignment and assignment[1] == 'holdout':
+        return 'skipped'
     lease = in_seconds(_PUSH_LEASE_SECONDS)
-    claimed = await db.execute(
+    touch_id = await claim_marketing_touch(
+        db, user_id, 'promo',
         f"""UPDATE users AS u SET promo_push_retry_at=:lease
             WHERE u.user_id=:user_id AND {PROMO_PUSH_ELIGIBLE_SQL}""",
         {'lease': lease, 'user_id': user_id, 'timestamp': now()},
     )
-    if not claimed:
+    if touch_id is None:
         return 'skipped'
 
     payload = None
     try:
         settings = await refresh_push_brand(db, cfg, 'promo_push_text')
-        latest = await db.read('SELECT broadcast_opt_out FROM users WHERE user_id=?', (user_id,))
-        if latest and not latest['broadcast_opt_out']:
-            payload = await prepare_promo_push(db, user, settings=settings)
+        payload = await prepare_promo_push(db, user, settings=settings)
         if payload:
             text, markup, code, _ = payload
-            touch_id, markup = await prepare_campaign(db, user_id, 'promo', markup)
+            markup = tracked_campaign_markup(touch_id, markup)
             media_id = settings.get('media_id') or ''
             media_type = settings.get('media_type') or 'photo'
-            if media_id:
-                await _send_push_media(bot, user_id, media_id, media_type, text, markup, retry_flood=retry_flood)
-            else:
-                await _send_push_text(bot, user_id, text, markup, retry_flood=retry_flood)
+            layout = storefront_layout_for(user_id) or await selected_layout(db)
+            with storefront_scope(layout, user_id):
+                if media_id:
+                    await _send_push_media(bot, user_id, media_id, media_type, text, markup, retry_flood=retry_flood)
+                else:
+                    await _send_push_text(bot, user_id, text, markup, retry_flood=retry_flood)
             await campaign_delivered(db, touch_id)
+            if assignment:
+                await promo_experiment_delivered(db, assignment[0], user_id)
     except (TelegramAPIError, TimeoutError) as exc:
         retry_at = _retry_at(exc)
-        timed_out = isinstance(exc, TimeoutError)
+        delivery_uncertain = isinstance(exc, (TimeoutError, TelegramNetworkError, TelegramServerError))
+        if not payload or not delivery_uncertain:
+            await discard_marketing_touch(db, touch_id)
         log.debug('Promo push delivery to %s failed: %s', user_id, type(exc).__name__)
 
         def failed(con):
-            if payload and payload[3] and not timed_out:
+            if payload and payload[3] and not delivery_uncertain:
                 deleted = con.execute(
                     """DELETE FROM promos WHERE code=? AND is_personal=1 AND used=0
                        AND NOT EXISTS (SELECT 1 FROM promo_redemptions WHERE code=promos.code)""",
@@ -424,7 +465,7 @@ async def send_promo_push_to_user(
                     con.execute('UPDATE promos SET enabled=0 WHERE code=?', (payload[2],))
             # Keep the generated personal promo code when Telegram timed out because
             # the message may already have been delivered to the user.
-            if payload and payload[3] and timed_out:
+            if payload and payload[3] and delivery_uncertain:
                 con.execute(
                     """UPDATE users SET promo_push_retry_at=?, promo_push_code=?
                        WHERE user_id=? AND promo_push_retry_at=?""",
@@ -448,6 +489,7 @@ async def send_promo_push_to_user(
             (now(), code, user_id, lease),
         )
         return 'sent'
+    await discard_marketing_touch(db, touch_id)
     await db.execute(
         'UPDATE users SET promo_push_retry_at=NULL WHERE user_id=? AND promo_push_retry_at=?',
         (user_id, lease),
@@ -470,26 +512,37 @@ async def dispatch_promo_pushes(
         if not promo:
             return 0
         shared_code = promo['code']
-    delay_min = int_setting(cfg, 'promo_push_delay_min', 30, minimum=1)
+    delay_min = int_setting(cfg, 'promo_push_delay_min', int(DEFAULT_SETTINGS['promo_push_delay_min']), minimum=1)
     min_age = in_seconds(-delay_min * 60)
     max_age = in_seconds(-delay_min * 60 - max_age_hours * 3600)
+    prem_delay_hours = int_setting(cfg, 'promo_push_premium_delay_hours', 24, minimum=1)
+    prem_min_age = in_seconds(-prem_delay_hours * 3600)
+    prem_max_age = in_seconds(-prem_delay_hours * 3600 - max_age_hours * 3600)
     sent = 0
     async with _lock_for(db):
         rows = await db.read(
             f"""SELECT u.*
                FROM users u
                WHERE {PROMO_PUSH_ELIGIBLE_SQL}
-                 AND u.first_start_at BETWEEN :max_age AND :min_age
+                 AND NOT (COALESCE(u.source_kind,'')!='partner' AND {PROMO_HOLDOUT_SQL}
+                          AND NOT EXISTS (SELECT 1 FROM partners p WHERE p.user_id=u.user_id))
+                 AND (
+                   (COALESCE(u.is_premium, 0) = 0 AND u.first_start_at BETWEEN :max_age AND :min_age)
+                   OR
+                   (COALESCE(u.is_premium, 0) = 1 AND u.first_start_at BETWEEN :prem_max_age AND :prem_min_age)
+                 )
                  AND NOT EXISTS (
                      SELECT 1 FROM promo_redemptions pr WHERE pr.code=:shared_code AND pr.user_id=u.user_id
                  )
                ORDER BY u.first_start_at, u.user_id
                LIMIT :limit""",
-            {'timestamp': now(), 'max_age': max_age, 'min_age': min_age, 'shared_code': shared_code, 'limit': limit},
+            {'timestamp': now(), 'max_age': max_age, 'min_age': min_age,
+             'prem_max_age': prem_max_age, 'prem_min_age': prem_min_age,
+             'shared_code': shared_code, 'limit': limit},
             many=True,
         )
         for user in rows:
-            result = await send_promo_push_to_user(bot, db, user, cfg)
+            result = await send_promo_push_to_user(bot, db, user, cfg, automatic=True)
             if result == 'flooded':
                 break
             if result == 'sent':
@@ -529,12 +582,12 @@ async def send_review_push_to_user(
     params = (lease, user_id, now(), review_id, active_only, user_id, review_id)
     if scheduled:
         where = f"""AND u.last_review_push_at IS ?
-                     AND (u.promo_push_sent_at IS NULL OR u.promo_push_sent_at<=?)
                      AND {_audience_sql(cfg.get('review_push_audience', 'cold'))}"""
-        params += (user['last_review_push_at'], in_seconds(-15 * 60))
-    claimed = await db.execute(
+        params += (user['last_review_push_at'],)
+    touch_id = await claim_marketing_touch(
+        db, user_id, 'review',
         f"""UPDATE users AS u SET review_push_retry_at=?
-           WHERE user_id=? AND COALESCE(broadcast_opt_out, 0)=0
+           WHERE user_id=?
              AND EXISTS (SELECT 1 FROM settings WHERE key='reviews_visible' AND value='1')
              AND (review_push_retry_at IS NULL OR review_push_retry_at<=?)
              AND EXISTS (SELECT 1 FROM reviews WHERE id=? AND (?=0 OR active=1))
@@ -542,13 +595,12 @@ async def send_review_push_to_user(
              {where}""",
         params,
     )
-    if not claimed:
+    if touch_id is None:
         return 'skipped'
 
-    latest = await db.read("""SELECT broadcast_opt_out,
-        (SELECT value FROM settings WHERE key='reviews_visible') AS reviews_visible
-        FROM users WHERE user_id=?""", (user_id,))
-    if not latest or latest['broadcast_opt_out'] or latest['reviews_visible'] != '1':
+    visible = await db.setting('reviews_visible')
+    if not visible or visible['value'] != '1':
+        await discard_marketing_touch(db, touch_id)
         await db.execute(
             'UPDATE users SET review_push_retry_at=NULL WHERE user_id=? AND review_push_retry_at=?',
             (user_id, lease),
@@ -558,12 +610,16 @@ async def send_review_push_to_user(
     settings = await refresh_push_brand(db, cfg, 'review_push_text')
     caption, markup = await build_review_push(db, shop, user, review, settings=settings)
     try:
-        touch_id, markup = await prepare_campaign(db, user_id, 'review', markup)
-        await _send_push_media(
-            bot, user_id, review['media_id'], review['media_type'], caption, markup, retry_flood=retry_flood,
-        )
+        markup = tracked_campaign_markup(touch_id, markup)
+        layout = storefront_layout_for(user_id) or await selected_layout(db)
+        with storefront_scope(layout, user_id):
+            await _send_push_media(
+                bot, user_id, review['media_id'], review['media_type'], caption, markup, retry_flood=retry_flood,
+            )
         await campaign_delivered(db, touch_id)
     except (TelegramAPIError, TimeoutError) as exc:
+        if not isinstance(exc, (TimeoutError, TelegramNetworkError, TelegramServerError)):
+            await discard_marketing_touch(db, touch_id)
         log.debug('Review delivery to %s failed: %s', user_id, type(exc).__name__)
         await db.execute(
             'UPDATE users SET review_push_retry_at=? WHERE user_id=? AND review_push_retry_at=?',
@@ -609,7 +665,6 @@ async def dispatch_review_pushes(
     first_cutoff = in_seconds(-delay_min * 60)
     max_age = in_seconds(-delay_min * 60 - max_age_hours * 3600)
     repeat_cutoff = in_seconds(-interval_hours * 3600) if interval_hours > 0 else '1970-01-01T00:00:00+00:00'
-    promo_cooldown = in_seconds(-15 * 60)
     audience_where = _audience_sql(audience)
     anchor_expr = (
         "COALESCE((SELECT MAX(COALESCE(o2.paid_at, o2.created_at)) FROM orders o2 "
@@ -623,9 +678,8 @@ async def dispatch_review_pushes(
             f"""SELECT u.*
                 FROM users u
                 WHERE {audience_where}
-                  AND COALESCE(u.broadcast_opt_out, 0)=0
                   AND (u.review_push_retry_at IS NULL OR u.review_push_retry_at<=?)
-                  AND (u.promo_push_sent_at IS NULL OR u.promo_push_sent_at<=?)
+                  AND {marketing_ready_sql('u.user_id')}
                   AND (? = 0 OR (SELECT COUNT(*) FROM user_review_pushes urp WHERE urp.user_id=u.user_id) < ?)
                   AND (
                       (u.last_review_push_at IS NULL AND {anchor_expr} BETWEEN ? AND ?)
@@ -641,7 +695,7 @@ async def dispatch_review_pushes(
                   )
                 ORDER BY COALESCE(u.last_review_push_at, u.created_at) ASC
                 LIMIT ?""",
-            (now(), promo_cooldown, max_per_user, max_per_user, max_age, first_cutoff,
+            (now(), max_per_user, max_per_user, max_age, first_cutoff,
              interval_hours, repeat_cutoff, limit),
             many=True,
         )
@@ -658,91 +712,94 @@ async def dispatch_promo_expiry_reminders(
     bot, db: Database, shop: Shop, *, window_seconds: int = 3600, min_age_seconds: int = 1800, limit: int = 15
 ) -> int:
     """Send a single last-chance reminder in the final hour before a user's personal promo expires."""
-    del shop
     cfg = await push_settings(db)
     if cfg.get('promo_push_enabled') != '1':
         return 0
-    project_name = cfg.get('project_name') or DEFAULT_PROJECT_NAME
     now_ts = now()
     exp_cutoff = in_seconds(window_seconds)
     min_sent_at = in_seconds(-min_age_seconds)
     sent = 0
     async with _lock_for(db):
         rows = await db.read(
-            """SELECT u.user_id, u.name, u.last_viewed_tariff_id,
+            f"""SELECT u.user_id, u.last_viewed_tariff_id,
                       p.code, p.discount, p.discount_percent, p.expires_at
                FROM users u
                JOIN promos p ON p.code=u.promo_push_code
                WHERE u.promo_push_sent=1
                  AND u.promo_push_code!=''
                  AND COALESCE(u.promo_expiry_reminder_sent, 0)=0
-                 AND COALESCE(u.broadcast_opt_out, 0)=0
-                 AND u.promo_push_sent_at IS NOT NULL AND u.promo_push_sent_at<=?
+                 AND u.promo_push_sent_at IS NOT NULL AND u.promo_push_sent_at<=:min_sent_at
+                 AND {marketing_ready_sql('u.user_id')}
+                 AND (u.promo_push_retry_at IS NULL OR u.promo_push_retry_at<=:timestamp)
                  AND p.is_personal=1 AND p.enabled=1 AND p.used<p.max_uses
                  AND (p.discount>0 OR COALESCE(p.discount_percent, 0)>0)
-                 AND p.expires_at IS NOT NULL AND p.expires_at>? AND p.expires_at<=?
-                 AND NOT EXISTS (
-                     SELECT 1 FROM orders o WHERE o.user_id=u.user_id
-                       AND ((o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL)
-                            OR o.status='review')
-                 )
+                 AND p.expires_at IS NOT NULL AND p.expires_at>:timestamp AND p.expires_at<=:exp_cutoff
+                 AND {_audience_sql('cold')}
+                 AND {_NO_CHECKOUT_IN_PROGRESS}
                  AND NOT EXISTS (
                      SELECT 1 FROM promo_redemptions pr WHERE pr.code=p.code AND pr.user_id=u.user_id
                  )
                ORDER BY p.expires_at ASC, u.user_id
-               LIMIT ?""",
-            (min_sent_at, now_ts, exp_cutoff, limit),
+               LIMIT :limit""",
+            {'min_sent_at': min_sent_at, 'timestamp': now_ts, 'exp_cutoff': exp_cutoff, 'limit': limit},
             many=True,
         )
+        if not rows:
+            return 0
+        entry = await _find_entry_tariff(shop)
+        if not entry:
+            return 0
         for row in rows:
-            claimed = await db.execute(
-                'UPDATE users SET promo_expiry_reminder_sent=1 WHERE user_id=? AND COALESCE(promo_expiry_reminder_sent, 0)=0',
-                (row['user_id'],),
+            rem = remaining_time_label(row['expires_at'])
+            if not rem:
+                continue
+            touch_id = await claim_marketing_touch(
+                db, row['user_id'], 'promo_exp',
+                f"""UPDATE users AS u SET promo_expiry_reminder_sent=1
+                   WHERE u.user_id=:user_id AND COALESCE(u.promo_expiry_reminder_sent, 0)=0
+                     AND {_audience_sql('cold')}
+                     AND {_NO_CHECKOUT_IN_PROGRESS}
+                     AND u.promo_push_code=:code AND EXISTS (
+                        SELECT 1 FROM promos p WHERE p.code=u.promo_push_code
+                          AND p.owner_user_id=u.user_id AND p.enabled=1 AND p.used<p.max_uses
+                          AND p.expires_at>:timestamp
+                          AND NOT EXISTS (SELECT 1 FROM promo_redemptions r
+                                WHERE r.code=p.code AND r.user_id=u.user_id)
+                     )""",
+                {'user_id': row['user_id'], 'code': row['code'], 'timestamp': now()},
             )
-            if not claimed:
+            if touch_id is None:
                 continue
             code = row['code']
             d_label = promo_discount_label(row)
-            rem = remaining_time_label(row['expires_at']) or '30 минут'
-            buttons: list[tuple] = []
-            viewed = None
-            if row.get('last_viewed_tariff_id'):
-                viewed = await db.read(
-                    """SELECT id, title, rub, stars FROM tariffs
-                       WHERE id=? AND active=1 AND (channel_ids!='' OR delivery_urls!='[]' OR allow_no_channel=1)""",
-                    (row['last_viewed_tariff_id'],),
-                )
-            if viewed:
-                v_name = button_tariff_name(viewed['title'], 'тариф', max_len=20)
-                v_disc, _ = price_with_promo(
-                    viewed['rub'], viewed['stars'],
-                    row['discount'], int(row.get('discount_percent') or 0),
-                )
-                buttons.append((cb(f'⚡ Оформить со скидкой {d_label} · {fmt_rub(v_disc)} ₽', f"claim_pay:{viewed['id']}:{code}", style='success'),))
-            else:
-                entry = await db.read(
-                    """SELECT id, title, rub, stars FROM tariffs
-                       WHERE active=1 AND (channel_ids!='' OR delivery_urls!='[]' OR allow_no_channel=1)
-                       ORDER BY CASE WHEN duration_days BETWEEN 1 AND 3 THEN 0 ELSE 1 END, rub ASC, stars ASC, id ASC
-                       LIMIT 1"""
-                )
-                if entry:
-                    e_name = button_tariff_name(entry['title'], 'пропуск', max_len=20)
-                    e_disc, _ = price_with_promo(
-                        entry['rub'], entry['stars'],
-                        row['discount'], int(row.get('discount_percent') or 0),
-                    )
-                    buttons.append((cb(f'⚡ Оформить со скидкой {d_label} · {fmt_rub(e_disc)} ₽', f"claim_pay:{entry['id']}:{code}", style='success'),))
-            buttons.append((cb('📂 Открыть каталог со скидкой', f'claim_promo:{code}'),))
-            text = (
-                f"⏳ <b>Твоя персональная скидка {d_label} сгорает через {rem}</b>\n"
-                "После этого промокод аннулируется, а цены вернутся к базовым.\n"
-                "👇 <b>Зафиксировать скидку до сгорания:</b>"
+            viewed = await shop.get_tariff(row['last_viewed_tariff_id']) if row['last_viewed_tariff_id'] else None
+            tariff = viewed if tariff_is_available(viewed) else entry
+            discounted_rub, _ = price_with_promo(
+                tariff['rub'], tariff['stars'], row['discount'], row['discount_percent'],
             )
-            touch_id, tracked_markup = await prepare_campaign(db, row['user_id'], 'promo_exp', kb(*buttons))
-            if await safe_send_push_text(bot, row['user_id'], text, tracked_markup):
-                await campaign_delivered(db, touch_id)
-                sent += 1
+            buttons = [
+                (cb(f'💳 К оплате · {fmt_rub(discounted_rub)} ₽',
+                    f"claim_pay:{tariff['id']}:{code}", style='success'),),
+                (cb('📂 Открыть каталог со скидкой', f'claim_promo:{code}'),),
+            ]
+            text = (
+                f"⏳ <b>Персональный промокод на {d_label} действует ещё {rem}</b>\n"
+                "👇 <b>Открыть тарифы со скидкой:</b>"
+            )
+            tracked_markup = tracked_campaign_markup(touch_id, kb(*buttons))
+            try:
+                await _send_push_text(bot, row['user_id'], text, tracked_markup, retry_flood=False)
+            except (TelegramAPIError, TimeoutError) as exc:
+                if is_permanent_delivery_error(exc):
+                    await discard_marketing_touch(db, touch_id)
+                    await mark_permanent_delivery_block(db, row['user_id'])
+                elif isinstance(exc, TelegramRetryAfter):
+                    await discard_marketing_touch(db, touch_id)
+                    break
+                log.debug('Promo expiry delivery to %s failed: %s', row['user_id'], type(exc).__name__)
+                continue
+            await campaign_delivered(db, touch_id)
+            sent += 1
     return sent
 
 
@@ -758,72 +815,66 @@ async def dispatch_winback_pushes(
 ) -> int:
     """Send a single winback push with 30% discount to non-buying cold leads after 28 hours."""
     cfg = await push_settings(db)
-    if cfg.get('promo_push_enabled') != '1' or (cfg.get('promo_push_mode') or 'shared') != 'personal':
+    if (cfg.get('winback_push_enabled') == '0' or cfg.get('promo_push_enabled') != '1'
+            or (cfg.get('promo_push_mode') or 'shared') != 'personal'):
         return 0
     wb_pct = 30
     wb_disc = 0
 
     project_name = cfg.get('project_name') or DEFAULT_PROJECT_NAME
-    now_ts = now()
-    min_sent_at = in_seconds(-min_age_hours * 3600)
-    max_sent_at = in_seconds(-max_age_days * 86400)
+    eligible = f"""
+        u.promo_push_sent=1 AND COALESCE(u.winback_push_sent, 0)=0
+        AND (u.promo_push_retry_at IS NULL OR u.promo_push_retry_at<=:timestamp)
+        AND u.promo_push_sent_at BETWEEN :max_sent_at AND :min_sent_at
+        AND {marketing_ready_sql('u.user_id')}
+        AND {_audience_sql('cold')}
+        AND {_NO_CHECKOUT_IN_PROGRESS}
+        AND NOT EXISTS (
+            SELECT 1 FROM promos p WHERE p.code=u.promo_push_code AND p.enabled=1 AND p.used<p.max_uses
+              AND (p.expires_at IS NULL OR p.expires_at>:timestamp)
+        )
+    """
+    window = {'max_sent_at': in_seconds(-max_age_days * 86400), 'min_sent_at': in_seconds(-min_age_hours * 3600)}
     sent = 0
     async with _lock_for(db):
+        timestamp = now()
+        if getattr(db, '_winback_retry_at', '') > timestamp:
+            return 0
         rows = await db.read(
-            """SELECT u.user_id, u.name, u.last_viewed_tariff_id
-               FROM users u
-               LEFT JOIN promos p ON p.code=u.promo_push_code
-               WHERE u.promo_push_sent=1
-                 AND COALESCE(u.winback_push_sent, 0)=0
-                 AND COALESCE(u.broadcast_opt_out, 0)=0
-                 AND u.promo_push_sent_at IS NOT NULL
-                 AND u.promo_push_sent_at BETWEEN ? AND ?
-                 AND (
-                     p.code IS NULL
-                     OR p.enabled=0
-                     OR p.used>=p.max_uses
-                     OR (p.expires_at IS NOT NULL AND p.expires_at<=?)
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM orders o WHERE o.user_id=u.user_id
-                       AND ((o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL)
-                            OR o.status='review')
-                 )
-               ORDER BY u.promo_push_sent_at ASC, u.user_id
-               LIMIT ?""",
-            (max_sent_at, min_sent_at, now_ts, limit),
+            f"""SELECT u.user_id, u.last_viewed_tariff_id FROM users u WHERE {eligible}
+               ORDER BY u.promo_push_sent_at ASC, u.user_id LIMIT :limit""",
+            {**window, 'timestamp': timestamp, 'limit': limit},
             many=True,
         )
         if not rows:
             return 0
-        ultra = next((tariff for tariff in await shop.catalogs()
-                      if tariff_tier_kind(tariff['title'], tariff.get('tier', '')) == 'ultra'
-                      and (tariff['channel_ids'] or tariff['delivery_urls'] != '[]'
-                           or tariff['allow_no_channel'])), None)
-        entry = await db.read(
-            """SELECT id, title, rub, stars FROM tariffs
-               WHERE active=1 AND (channel_ids!='' OR delivery_urls!='[]' OR allow_no_channel=1)
-               ORDER BY CASE WHEN duration_days BETWEEN 1 AND 3 THEN 0 ELSE 1 END, rub ASC, stars ASC, id ASC
-               LIMIT 1"""
-        )
+        entry = await _find_entry_tariff(shop)
+        ultra = _find_ultra_tariff(await shop.catalogs())
+        if not entry and not ultra:
+            return 0
         for row in rows:
-            claimed = await db.execute(
-                'UPDATE users SET winback_push_sent=1 WHERE user_id=? AND COALESCE(winback_push_sent, 0)=0',
-                (row['user_id'],),
-            )
-            if not claimed:
+            user_id = row['user_id']
+            viewed_tid = row.get('last_viewed_tariff_id')
+            viewed = await shop.get_tariff(viewed_tid) if viewed_tid else None
+            if not tariff_is_available(viewed):
+                viewed = None
+            primary = viewed if (viewed and (not ultra or viewed['id'] != ultra['id'])) else entry
+            featured = {tariff['id']: tariff for tariff in (primary, ultra) if tariff}
+            if not featured:
                 continue
-            promo = await create_personal_promo(
-                db, row['user_id'], 'WIN', wb_disc, ttl_hours, discount_percent=wb_pct,
+            lease = in_seconds(_PUSH_LEASE_SECONDS)
+            touch_id = await claim_marketing_touch(
+                db, user_id, 'winback',
+                f"""UPDATE users AS u SET promo_push_retry_at=:lease
+                    WHERE u.user_id=:user_id AND {eligible}""",
+                {**window, 'timestamp': now(), 'user_id': user_id, 'lease': lease},
             )
+            if touch_id is None:
+                continue
+            promo = await create_personal_promo(db, user_id, 'WIN', wb_disc, ttl_hours, discount_percent=wb_pct)
             code = promo['code']
-            await db.execute(
-                'UPDATE users SET promo_push_code=?, promo_expiry_reminder_sent=1 WHERE user_id=?',
-                (code, row['user_id']),
-            )
             buttons: list[tuple] = []
             price_lines = []
-            featured = {tariff['id']: tariff for tariff in (entry, ultra) if tariff}
             for tariff in featured.values():
                 discounted_rub, _ = price_with_promo(tariff['rub'], tariff['stars'], wb_disc, wb_pct)
                 name = button_tariff_name(tariff['title'])
@@ -836,14 +887,47 @@ async def dispatch_winback_pushes(
                 )
             buttons.append((cb(f'📂 Открыть весь каталог со скидкой {wb_pct}%', f'claim_promo:{code}'),))
             text = (
-                f"👋 <b>Давно не заходил в {esc(project_name)}</b>\n"
-                "За это время в архивы выгрузили больше 40 новых эксклюзивных роликов.\n"
+                f"👋 <b>Промокод на доступ к {esc(project_name)}</b>\n"
                 f"Твой промокод на <b>скидку {wb_pct}%</b> действует {ttl_hours} ч.\n"
                 f"{''.join(price_lines)}"
                 "👇 <b>Активируй в 1 клик, пока действует скидка:</b>"
             )
-            touch_id, tracked_markup = await prepare_campaign(db, row['user_id'], 'winback', kb(*buttons))
-            if await safe_send_push_text(bot, row['user_id'], text, tracked_markup):
+            tracked_markup = tracked_campaign_markup(touch_id, kb(*buttons))
+            delivered = False
+            try:
+                await _send_push_text(bot, user_id, text, tracked_markup, retry_flood=False)
+                delivered = True
+            except (TimeoutError, TelegramNetworkError, TelegramServerError):
+                # Telegram may have delivered the message. Keep the code valid and avoid a second send.
+                pass
+            except TelegramAPIError as exc:
+                await discard_marketing_touch(db, touch_id)
+                log.debug('Winback push to %s failed: %s', user_id, type(exc).__name__)
+                retry_at = _retry_at(exc)
+
+                def defer(con):
+                    con.execute(
+                        """DELETE FROM promos WHERE code=? AND is_personal=1 AND used=0
+                           AND NOT EXISTS (SELECT 1 FROM promo_redemptions WHERE code=promos.code)""",
+                        (code,),
+                    )
+                    con.execute(
+                        'UPDATE users SET promo_push_retry_at=? WHERE user_id=? AND promo_push_retry_at=?',
+                        (retry_at, user_id, lease),
+                    )
+
+                await db.atomic(defer)
+                if isinstance(exc, TelegramRetryAfter):
+                    db._winback_retry_at = retry_at
+                    break
+                continue
+
+            await db.execute(
+                """UPDATE users SET winback_push_sent=1, promo_push_code=?, promo_expiry_reminder_sent=0,
+                   promo_push_retry_at=NULL WHERE user_id=? AND promo_push_retry_at=?""",
+                (code, user_id, lease),
+            )
+            if delivered:
                 await campaign_delivered(db, touch_id)
                 sent += 1
     return sent

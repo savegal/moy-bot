@@ -102,7 +102,9 @@ class AuditFixRegressionTests(unittest.IsolatedAsyncioTestCase):
         ):
             c_ok = self._user_call('ext_pay:cryptopay:1', 101)
             await external_pay_invoice(c_ok, self.bot, self.shop, self.db, payments, self.cfg)
-            self.assertIn('Перейти к оплате', c_ok.message.answer.await_args.kwargs['reply_markup'].inline_keyboard[0][0].text)
+            invoice = c_ok.message.answer.await_args.kwargs['reply_markup'].inline_keyboard[0][0]
+            self.assertIn('Открыть счёт в CryptoBot', invoice.text)
+            self.assertEqual(invoice.url, 'https://t.me/CryptoBot?start=cp1')
 
         # Even if a leftover unissued pending external order exists in DB, my_orders hides its Check button
         # and authorize_stars ignores it for shared promo capacity.
