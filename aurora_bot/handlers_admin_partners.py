@@ -756,13 +756,15 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
     subtitle = f"Партнёров: {len(rows_data)} · Страница {page + 1} из {total_pages}" if total_pages > 1 else ''
     if rows_data:
         totals_line = '<b>Итого по всем партнёрам</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in summary_rows) + '\n\n'
-        text = f"<b>{heading}</b>" + (f"\n{subtitle}" if subtitle else '') + f"\n\n{totals_line}" + "\n\n".join(plain_blocks)
+        note = 'До сверки начисления по CactusPay рассчитаны по комиссии из настроек.'
+        text = (f"<b>{heading}</b>" + (f"\n{subtitle}" if subtitle else '') + f"\n\n{totals_line}"
+                + "\n\n".join(plain_blocks) + f"\n\n<i>{note}</i>")
         rich = (
             f"<h2>{heading}</h2>"
             + (f"<p>Партнёров: <b>{len(rows_data)}</b> · Страница {page + 1} из {total_pages}</p>" if subtitle else '')
             + "<h3>Итого за период</h3>" + rich_table(summary_rows)
             + ''.join(rich_blocks)
-            + "<footer>Нажмите на партнёра ниже для карточки, изменения ставки или выплаты.</footer>"
+            + f"<footer>{note}</footer>"
         )
     else:
         empty = 'Партнёров пока нет.'
@@ -782,7 +784,7 @@ async def partner_settings_screen(call: CallbackQuery, db: Database):
     visible = cfg['partners_visible'] == '1'
     facts = [
         ('Кнопка «Сотрудничество»', 'Видна в Профиле и Помощи' if visible else 'Скрыта'),
-        ('Комиссия СБП / карт', f"{cfg['partner_sbp_fee_pct']}%"),
+        ('Расчётная комиссия СБП / карт', f"{cfg['partner_sbp_fee_pct']}%"),
         ('Комиссия CryptoBot', f"{cfg['partner_crypto_fee_pct']}%"),
         ('Холд Telegram Stars', f"{cfg['partner_stars_hold_days']} дн."),
         ('Мин. запрос выплаты', f"{cfg['partner_min_payout_rub']} ₽"),

@@ -17,6 +17,7 @@ from aurora_bot.db import Database
 from aurora_bot.service import Shop
 from aurora_bot.payments import Payments
 from aurora_bot.access import AccessManager
+from aurora_bot.alerts import dispatch_partner_purchase_alerts
 from aurora_bot.workers import (
     dispatch_marketing, maintain_access, notify_purchase_expiry, reconcile_external, reconcile_stars, run_periodically,
 )
@@ -103,6 +104,7 @@ async def main():
         await resume_manual_broadcast(bot, db)
         jobs = [
             ('access', 5, maintain_access, bot, db, access, config),
+            ('partner_purchase_alerts', 5, dispatch_partner_purchase_alerts, bot, db),
             ('access_notices', 10, notify_purchase_expiry, bot, access),
             ('payment_support', 15, retry_payment_support, bot, db, config),
             ('marketing', 30, dispatch_marketing, bot, db, shop, payments),

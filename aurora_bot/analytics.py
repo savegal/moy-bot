@@ -581,7 +581,7 @@ def net_revenue_sql(alias: str = '') -> str:
     p = f'{alias}.' if alias else ''
     return (
         f"CASE WHEN {p}provider IN ('stars','admin') THEN 0 "
-        f"WHEN {p}net_rub>0 THEN {p}net_rub "
+        f"WHEN {p}net_rub>0 OR {p}cactus_fee_minor IS NOT NULL THEN {p}net_rub "
         f"WHEN {p}provider='cryptopay' THEN ROUND({p}amount_rub*(100.0-:crypto_fee)/100.0, 2) "
         f"ELSE ROUND({p}amount_rub*(100.0-:sbp_fee)/100.0, 2) END"
     )
@@ -596,7 +596,11 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
         COALESCE(SUM(CASE WHEN partner_id IS NOT NULL THEN {net_expr} ELSE 0 END), 0) AS partners_net_rub,
         COALESCE(SUM(CASE WHEN partner_id IS NOT NULL AND provider='stars' THEN amount_stars ELSE 0 END), 0) AS partners_stars,
         COALESCE(SUM(CASE WHEN partner_id IS NOT NULL THEN partner_rub ELSE 0 END), 0) AS partner_share_rub,
-        COALESCE(SUM(CASE WHEN partner_id IS NOT NULL THEN partner_stars ELSE 0 END), 0) AS partner_share_stars
+        COALESCE(SUM(CASE WHEN partner_id IS NOT NULL THEN partner_stars ELSE 0 END), 0) AS partner_share_stars,
+        COUNT(CASE WHEN provider='cactuspay' AND cactus_fee_minor IS NULL AND partner_id IS NULL THEN 1 END)
+            AS own_cactus_pending,
+        COUNT(CASE WHEN provider='cactuspay' AND cactus_fee_minor IS NULL AND partner_id IS NOT NULL THEN 1 END)
+            AS partner_cactus_pending
         FROM orders WHERE status='paid' AND provider!='admin' AND refund_requested_at IS NULL AND paid_at>=:cutoff""",
         {'cutoff': report_cutoff(days), **rates})
     timestamp = now()
@@ -638,6 +642,8 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
         'owner_total_stars': owner_total_stars,
         'cash_net_rub': round(own_net_rub + partners_net_rub, 2),
         'cash_stars': own_stars + partners_stars,
+        'own_cactus_pending': row['own_cactus_pending'],
+        'partner_cactus_pending': row['partner_cactus_pending'],
         'all_due_rub': round(float(liabilities['due_rub']), 2),
         'all_due_stars': int(liabilities['due_stars']),
         'all_hold_stars': int(liabilities['hold_stars'] or 0),

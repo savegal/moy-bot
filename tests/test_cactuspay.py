@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from aiohttp.test_utils import TestClient, TestServer
 from aiogram import Bot, Dispatcher
@@ -16,8 +17,9 @@ from aiogram.types import Update
 
 from aurora_bot.access import AccessManager
 from aurora_bot.admin_ui import PROVIDERS
+from aurora_bot.analytics import owner_pnl_summary, partner_balance
 from aurora_bot.config import Config
-from aurora_bot.db import Database, in_seconds
+from aurora_bot.db import Database, in_seconds, now
 from aurora_bot.handlers_admin import router as admin_router
 from aurora_bot.handlers_user import router as user_router
 from aurora_bot.payments import (
@@ -28,7 +30,7 @@ from aurora_bot.payments import (
     Payments,
 )
 from aurora_bot.server import make_app
-from aurora_bot.service import Shop
+from aurora_bot.service import Shop, ShopError
 from aurora_bot.workers import reconcile_external
 
 
@@ -163,6 +165,59 @@ class CactusPayAdapterTests(unittest.IsolatedAsyncioTestCase):
         empty_cfg = Config('123:mock', frozenset({99}), allow_external_methods=True,
                            public_base_url='https://aurorapay.shop')
         self.assertIsNone(Payments(empty_cfg, Shop(self.db)).bank_adapter)
+
+    async def test_cactus_credit_uses_reported_fee_and_usd_per_order(self):
+        await self.db.set_setting('partner_sbp_fee_pct', '14')
+        await self.db.register(301)
+        await self.db.execute(
+            "INSERT INTO partners(user_id,project_name,share_pct,status,created_at) VALUES(301,'Test',80,'active',?)",
+            (now(),),
+        )
+        entries = []
+        for offset, (gross, fee, usd) in enumerate(((747, 171, '5.7501'), (1007, 161, '8.4561'),
+                                                   (1007, 161, '8.4561'), (806, 185, '6.2043'))):
+            uid = 400 + offset
+            await self.db.register(uid)
+            await self.db.execute('UPDATE tariffs SET rub=? WHERE id=1', (gross,))
+            order = await self.shop.create_order(uid, 1, 'cactuspay')
+            if not offset:
+                await self.db.execute('UPDATE orders SET partner_id=301 WHERE id=?', (order['id'],))
+            reference = str(uuid4())
+            await self.shop.set_external(order['id'], 'cactuspay', reference, 'https://pay.example/invoice')
+            await self.shop.settle(order['id'], 'cactuspay', external_id=reference)
+            notice = (f'✅ Успешная оплата!  ©️ Test\n💱 Сумма: {gross} руб.\n➗ Комиссия: {fee} руб.\n'
+                      f'💲 Зачислено: {usd} USD\n〰️ {reference}')
+            entries.append((order['id'], notice, gross - fee, usd))
+
+        before = await owner_pnl_summary(self.db, None)
+        self.assertEqual(before['cash_net_rub'], 3067.62)
+        self.assertEqual((before['own_cactus_pending'], before['partner_cactus_pending']), (3, 1))
+        first_id, first_notice, _, _ = entries[0]
+        with self.assertRaisesRegex(ShopError, 'Идентификатор'):
+            await self.shop.record_cactus_credit(entries[1][0], first_notice, 99)
+        with self.assertRaisesRegex(ShopError, 'Сумма'):
+            await self.shop.record_cactus_credit(first_id, first_notice.replace('747 руб.', '746 руб.'), 99)
+
+        self.start_dispatcher()
+        await self.click(99, f'adm:cactuscredit:{first_id}')
+        await self.dp.feed_update(self.bot, Update.model_validate({'update_id': 2, 'message': {
+            'message_id': 2, 'date': 1794220000, 'from': {'id': 99, 'is_bot': False, 'first_name': 'Admin'},
+            'chat': {'id': 99, 'type': 'private'}, 'text': first_notice,
+        }}))
+        self.assertIn('5.7501 USD', self.session.sent_messages[-1].text)
+        self.assertFalse(await self.shop.record_cactus_credit(first_id, first_notice, 99))
+        with self.assertRaisesRegex(ShopError, 'другие данные'):
+            await self.shop.record_cactus_credit(first_id, first_notice.replace('171 руб.', '172 руб.'), 99)
+        for order_id, notice, _, _ in entries[1:]:
+            self.assertTrue(await self.shop.record_cactus_credit(order_id, notice, 99))
+        for order_id, _, net, usd in entries:
+            saved = await self.shop.order(order_id)
+            self.assertEqual((saved['net_rub'], saved['cactus_credit_usd']), (net, usd))
+
+        after = await owner_pnl_summary(self.db, None)
+        self.assertEqual(after['cash_net_rub'], 2889)
+        self.assertEqual((after['own_cactus_pending'], after['partner_cactus_pending']), (0, 0))
+        self.assertEqual((await partner_balance(self.db, 301))['available_rub'], 460.8)
 
     async def test_create_and_lookup_invoice_validation(self):
         adapter = self.payments.bank_adapter

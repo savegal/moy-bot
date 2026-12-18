@@ -5,6 +5,8 @@ import asyncio
 import json
 import logging
 
+from aiogram.exceptions import TelegramRetryAfter
+
 from .admin_ui import PROVIDERS
 from .config import Config
 from .analytics import (
@@ -17,7 +19,7 @@ from .service import (
     tariff_tier_kind, upgrade_settings,
 )
 from .ui import (
-    button_tariff_name, cb, duration_phrase, esc, fmt_rub, kb, plural_channels, remaining_time_label,
+    button_tariff_name, cb, duration_phrase, esc, fmt_money, fmt_rub, kb, plural_channels, remaining_time_label,
     tariff_channel_count,
 )
 
@@ -288,6 +290,46 @@ async def dispatch_whale_alerts(bot, db: Database, config: Config | None) -> int
                 await db.execute('UPDATE orders SET whale_alert_sent=1 WHERE id=?', (order['id'],))
                 alerts_sent += 1
     return alerts_sent
+
+
+async def dispatch_partner_purchase_alerts(bot, db: Database) -> int:
+    """Deliver each newly credited sale to its partner's private chat."""
+    orders = await db.read("""SELECT o.id,o.provider,o.partner_id,o.partner_rub,o.partner_stars,o.partner_alert_due_at
+        FROM orders o JOIN partners p ON p.user_id=o.partner_id AND p.status='active'
+        WHERE o.status='paid' AND o.refund_requested_at IS NULL AND o.partner_alert_due_at<=?
+        ORDER BY o.partner_alert_due_at,o.id LIMIT 25""", (now(),), many=True)
+    sent = 0
+    for order in orders:
+        order_id = order['id']
+        retry_at = in_seconds(60)
+        claimed = await db.execute("""UPDATE orders SET partner_alert_due_at=?
+            WHERE id=? AND partner_alert_due_at=? AND status='paid' AND refund_requested_at IS NULL
+              AND partner_id IN (SELECT user_id FROM partners WHERE status='active')""",
+            (retry_at, order_id, order['partner_alert_due_at']))
+        if not claimed:
+            continue
+
+        stars = order['provider'] == 'stars'
+        share = f"{fmt_rub(order['partner_stars'])} ⭐" if stars else f"{fmt_money(order['partner_rub'])} ₽"
+        text = (
+            f'🤝 Твоя доля с продажи · <b>≈ {share}</b>\n\n'
+            'При выводе возможна комиссия сервиса.'
+        )
+        try:
+            await _deliver_html(bot, order['partner_id'], text)
+        except TelegramRetryAfter as exc:
+            await db.execute('UPDATE orders SET partner_alert_due_at=? WHERE id=? AND partner_alert_due_at=?',
+                             (in_seconds(max(60, exc.retry_after)), order_id, retry_at))
+            break
+        except Exception as exc:
+            if not is_permanent_delivery_error(exc):
+                log.info('Partner purchase alert for order %s deferred: %s', order_id, type(exc).__name__)
+                continue
+        else:
+            sent += 1
+        await db.execute('UPDATE orders SET partner_alert_due_at=NULL WHERE id=? AND partner_alert_due_at=?',
+                         (order_id, retry_at))
+    return sent
 
 
 async def send_expiry_upsell_if_needed(bot, db: Database, shop: Shop, purchase_id: int) -> bool:

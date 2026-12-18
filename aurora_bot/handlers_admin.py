@@ -107,6 +107,7 @@ async def clear_admin_form(handler, event, data):
 
 
 class AdminState(StatesGroup):
+    cactus_credit = State()
     traffic_invite = State()
     payment_support_reply = State()
     correct_access_link = State()
@@ -540,13 +541,15 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
     ])
     pnl = await owner_pnl_summary(db, days)
     if source in ('all', 'partner'):
+        cactus_pending = pnl['partner_cactus_pending']
         if source == 'all':
+            cactus_pending += pnl['own_cactus_pending']
             owner_eq = pnl['owner_total_rub'] + pnl['owner_total_stars'] * pnl['star_usd'] * pnl['usd_rub']
-            pnl_heading = 'Твой чистый заработок (P&L)'
+            pnl_heading = 'Расчётный доход (P&L)'
             pnl_rows = [
                 ('💎 Твой трафик (100% Net)', f"{fmt_money(pnl['own_net_rub'])} ₽ · {fmt_rub(pnl['own_stars'])} ⭐"),
                 ('🤝 Твоя доля с партнёров', f"{fmt_money(pnl['owner_from_partners_rub'])} ₽ · {fmt_rub(pnl['owner_from_partners_stars'])} ⭐"),
-                ('💰 ТВОЙ ЧИСТЫЙ ИТОГ', f"{fmt_money(pnl['owner_total_rub'])} ₽ · {fmt_rub(pnl['owner_total_stars'])} ⭐"),
+                ('💰 Твой итог до вывода', f"{fmt_money(pnl['owner_total_rub'])} ₽ · {fmt_rub(pnl['owner_total_stars'])} ⭐"),
                 ('≈ Эквивалент с учётом ⭐', f"~{fmt_rub(round(owner_eq))} ₽"),
                 ('🏦 Вся касса Net', f"{fmt_money(pnl['cash_net_rub'])} ₽ · {fmt_rub(pnl['cash_stars'])} ⭐"),
                 ('🧾 Долг партнёрам (всего)', f"{fmt_money(pnl['all_due_rub'])} ₽ · {fmt_rub(pnl['all_due_stars'])} ⭐"),
@@ -561,8 +564,12 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
             ]
         if pnl['all_hold_stars']:
             pnl_rows.append(('⏳ Stars в холде (всего)', f"{fmt_rub(pnl['all_hold_stars'])} ⭐"))
-        text += f'<b>{pnl_heading}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in pnl_rows) + '\n\n'
-        rich += f'<h3>{pnl_heading}</h3>' + rich_table(pnl_rows)
+        if cactus_pending:
+            pnl_rows.append(('CactusPay по расчётной комиссии', f'{fmt_rub(cactus_pending)} оплат ждут сверки'))
+        pnl_note = 'Доход показан до расходов на вывод.'
+        text += (f'<b>{pnl_heading}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in pnl_rows)
+                 + f'\n<i>{pnl_note}</i>\n\n')
+        rich += f'<h3>{pnl_heading}</h3>' + rich_table(pnl_rows) + f'<p>{pnl_note}</p>'
     if source in ('all', 'owner'):
         requests = await db.owner_acquisition_requests(request_cutoff(days))
         rate = REQUEST_RATE_RUB
@@ -574,11 +581,13 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         comparison_rows = [
             ('Мои заявки', f'{fmt_rub(requests)} × {rate} ₽'),
             ('У Юры за заявки', f'{fmt_rub(lead_income)} ₽'),
-            ('В боте после комиссий', f'{"≈ " if pnl["own_stars"] else ""}{fmt_money(bot_income)} ₽'),
+            ('Расчётный доход в боте', f'≈ {fmt_money(bot_income)} ₽'),
             ('Разница (бот − Юра)', f'{sign}{fmt_money(abs(difference))} ₽'),
         ]
         comparison_note = ('Заявки (уникальные пользователи) и оплаты учитываются по их датам за выбранный период. '
                            'Повторные заявки одного человека не дублируются. Stars пересчитаны по курсу из настроек.')
+        if pnl['own_cactus_pending']:
+            comparison_note += f" CactusPay по расчётной комиссии · {fmt_rub(pnl['own_cactus_pending'])} оплат."
         text += (f'<b>{comparison_heading}</b>\n'
                  + '\n'.join(f'{label} · <b>{value}</b>' for label, value in comparison_rows)
                  + f'\n<i>{comparison_note}</i>\n\n')
@@ -1647,6 +1656,7 @@ async def views_payments_report(call: CallbackQuery, db: Database):
 
 
 AUDIT_ACTIONS = {
+    'cactus_credit_recorded': 'Сверено зачисление CactusPay',
     'traffic_invite_created': 'Создана именная ссылка',
     'sales_experiment_start': 'Запущен эксперимент',
     'sales_experiment_stop': 'Завершён эксперимент',
@@ -3338,6 +3348,16 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
     payment_id = order['charge_id'] or order['external_id']
     if payment_id:
         text += f"ID платежа <code>{esc(payment_id[:200])}</code>\n"
+    if order['provider'] == 'cactuspay' and order['paid_at']:
+        if order.get('cactus_fee_minor') is not None:
+            text += (f"Комиссия CactusPay · <b>{fmt_money(order['cactus_fee_minor'] / 100)} ₽</b>\n"
+                     f"После комиссии · <b>{fmt_money(order['net_rub'])} ₽</b>\n"
+                     f"Зачислено в кассе · <b>{esc(order['cactus_credit_usd'])} USD</b>\n")
+        else:
+            text += (f"По расчётной комиссии ({fmt_money(order['fee_pct'])}%) · "
+                     f"<b>≈ {fmt_money(order['net_rub'])} ₽</b>\n")
+            if order['status'] == 'paid' and not order['refund_requested_at']:
+                rows.append((cb('💱 Сверить зачисление', f'adm:cactuscredit:{order_id}', style='primary'),))
     if order['promo_code']:
         text += f"Промокод <code>{esc(order['promo_code'])}</code>\n"
     if order['greeting_event_id']:
@@ -3385,6 +3405,31 @@ async def order_card(call: CallbackQuery, shop: Shop, db: Database):
         return await call.answer('Заказ не найден.', show_alert=True)
     await call.answer()
     await order_details(call, db, order)
+
+
+@router.callback_query(F.data.regexp(r'^adm:cactuscredit:[a-f0-9]{32}$'))
+async def cactus_credit_start(call: CallbackQuery, state: FSMContext, shop: Shop):
+    order_id = call.data.rsplit(':', 1)[1]
+    order = await shop.order(order_id)
+    if (not order or order['provider'] != 'cactuspay' or order['status'] != 'paid'
+            or order['refund_requested_at'] or order['cactus_fee_minor'] is not None):
+        return await call.answer('Сверка зачисления недоступна для этого заказа.', show_alert=True)
+    await call.answer()
+    await state.set_data({'cactus_order_id': order_id})
+    await state.set_state(AdminState.cactus_credit)
+    await screen(call, 'Перешли одно полное уведомление CactusPay Alerts об успешной оплате этого заказа.',
+                 reply_markup=form_nav('‹ К заказу', f'adm:order:{order_id}'))
+
+
+@router.message(AdminState.cactus_credit, F.text, ~F.text.startswith('/'))
+async def cactus_credit_save(message: Message, state: FSMContext, shop: Shop, db: Database):
+    order_id = (await state.get_data())['cactus_order_id']
+    try:
+        await shop.record_cactus_credit(order_id, message.text, message.from_user.id)
+    except ShopError as exc:
+        return await message.answer(esc(str(exc)), reply_markup=form_nav('‹ К заказу', f'adm:order:{order_id}'))
+    await state.clear()
+    await order_details(message, db, await shop.order(order_id))
 
 
 @router.callback_query(F.data.regexp(r'^adm:recheck:[a-f0-9]{32}$'))

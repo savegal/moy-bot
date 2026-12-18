@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import AsyncMock
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
@@ -29,6 +30,7 @@ from aiogram.types import (
 
 import main
 from aurora_bot.access import AccessManager
+from aurora_bot.alerts import dispatch_partner_purchase_alerts
 from aurora_bot.analytics import acquisition_summary, owner_pnl_summary, partner_balance, partner_dashboard_stats
 from aurora_bot.config import Config
 from aurora_bot.db import DEFAULT_SETTINGS, Database, in_seconds, now, partner_settings, partners_visible
@@ -681,6 +683,34 @@ class TestPartnerAccountingAttributionAndPnL(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.shop.begin_external_invoice(order_id, provider))
         self.assertTrue(await self.shop.set_external(order_id, provider, ext_id, f'https://pay.example/{ext_id}'))
         self.assertTrue(await self.shop.settle(order_id, provider, external_id=ext_id))
+
+    async def test_purchase_alert_targets_credited_partner_and_retries_without_duplicate(self):
+        event = await send_channel_join(self.app.bot, self.db, PARTNER_A_CHANNEL_ID, 2002)
+        await self.app.send_text(2002, f'/start g_{event}', username='privatebuyer')
+        order = await self.shop.create_order(2002, 3, 'stars')
+        bot = AsyncMock()
+        self.assertEqual(await dispatch_partner_purchase_alerts(bot, self.db), 0)
+
+        await self.shop.settle(order['id'], 'stars', charge_id='partner-alert-charge')
+        free = await self.shop.create_order(2002, 2, 'admin')
+        await self.shop.settle(free['id'], 'admin')
+        await self.db.set_setting('purchase_alerts_enabled', '0')
+        bot.send_message.side_effect = [TimeoutError(), True]
+        self.assertEqual(await dispatch_partner_purchase_alerts(bot, self.db), 0)
+        self.assertEqual(await dispatch_partner_purchase_alerts(bot, self.db), 0)
+        self.assertEqual(bot.send_message.await_count, 1)
+
+        await self.db.execute('UPDATE orders SET partner_alert_due_at=? WHERE id=?', (now(), order['id']))
+        self.assertEqual(await dispatch_partner_purchase_alerts(bot, self.db), 1)
+        recipient, text = bot.send_message.await_args.args
+        self.assertEqual(recipient, 1001)
+        self.assertEqual(
+            text,
+            '🤝 Твоя доля с продажи · <b>≈ 400 ⭐</b>\n\nПри выводе возможна комиссия сервиса.',
+        )
+        self.assertFalse(await self.shop.settle(order['id'], 'stars', charge_id='partner-alert-charge'))
+        self.assertEqual(await dispatch_partner_purchase_alerts(bot, self.db), 0)
+        self.assertEqual(bot.send_message.await_count, 2)
 
     async def test_attribution_anti_hijack_net_hold_rate_snapshot_refunds_payouts_and_pnl(self):
         # 1. Existing owner user (2001) runs /start first, THEN joins Partner A channel -> MUST stay owner!

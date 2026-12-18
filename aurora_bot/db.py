@@ -2118,7 +2118,9 @@ class Database:
                         'greeting_events': {'invite_source': 'TEXT', 'invite_label': 'TEXT', 'is_paid_entry': 'INTEGER'},
                         'orders': {'invoice_shown_at': 'TEXT', 'invoice_failure_at': 'TEXT',
                                    'invoice_failure_kind': 'TEXT', 'invoice_rejected_at': 'TEXT',
-                                   'reconcile_failure_at': 'TEXT', 'storefront_experiment_id': 'INTEGER'},
+                                   'reconcile_failure_at': 'TEXT', 'storefront_experiment_id': 'INTEGER',
+                                   'partner_alert_due_at': 'TEXT', 'cactus_fee_minor': 'INTEGER',
+                                   'cactus_credit_usd': 'TEXT', 'cactus_reconciled_at': 'TEXT'},
                     }.items():
                         columns = {row['name'] for row in con.execute(f'PRAGMA table_info({table})')}
                         for column, definition in additions.items():
@@ -2126,6 +2128,8 @@ class Database:
                                 con.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
                     con.execute('CREATE INDEX IF NOT EXISTS orders_invoice_failure ON orders(invoice_failure_at)')
                     con.execute('CREATE INDEX IF NOT EXISTS orders_storefront_experiment ON orders(storefront_experiment_id,user_id)')
+                    con.execute("""CREATE INDEX IF NOT EXISTS orders_partner_alert_due ON orders(partner_alert_due_at)
+                        WHERE partner_alert_due_at IS NOT NULL AND status='paid' AND refund_requested_at IS NULL""")
                     self._init_paid_order_channels(con, rebuilt_orders=version < 34)
 
                     if not con.execute('SELECT 1 FROM tariffs LIMIT 1').fetchone():

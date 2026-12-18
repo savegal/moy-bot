@@ -833,6 +833,51 @@ class Shop:
                   AND status IN ('pending','expired','paid') AND refund_requested_at IS NOT NULL""",
                 (order_id, external_id)))
 
+    async def record_cactus_credit(self, order_id: str, notice: str, admin_id: int) -> bool:
+        """Apply one CactusPay Alerts receipt to an already confirmed order."""
+        rubles = r'([0-9][0-9 \u00a0\u202f]{0,14}(?:[.,][0-9]{1,2})?)\s*(?:руб\.?|₽)'
+        amounts = re.findall(r'Сумма:\s*' + rubles, notice, re.IGNORECASE)
+        fees = re.findall(r'Комиссия:\s*' + rubles, notice, re.IGNORECASE)
+        credits = re.findall(r'Зачислено:\s*([0-9]{1,12}(?:[.,][0-9]{1,8})?)\s*USD\b', notice, re.IGNORECASE)
+        references = re.findall(r'〰\ufe0f?\s*([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b', notice, re.IGNORECASE)
+        if (len(re.findall(r'Успешная\s+оплата', notice, re.IGNORECASE)) != 1
+                or any(len(values) != 1 for values in (amounts, fees, credits, references))):
+            raise ShopError('Перешли одно уведомление CactusPay Alerts об успешной оплате целиком.')
+
+        gross, fee = (Decimal(''.join(value.split()).replace(',', '.')) for value in (amounts[0], fees[0]))
+        credit = format(Decimal(credits[0].replace(',', '.')).normalize(), 'f')
+        if not 0 <= fee <= gross or gross <= 0:
+            raise ShopError('Комиссия должна быть в пределах суммы оплаты.')
+        payment_ref = references[0].lower()
+        fee_minor = int(fee * 100)
+        net_rub = gross - fee
+
+        def txn(con):
+            order = con.execute("""SELECT * FROM orders WHERE id=? AND provider='cactuspay'
+                AND status='paid' AND refund_requested_at IS NULL""", (order_id,)).fetchone()
+            if not order:
+                raise ShopError('Сверка доступна для оплаченного заказа CactusPay.')
+            if payment_ref not in (order['external_id'].lower(), str(uuid.UUID(order_id))):
+                raise ShopError('Идентификатор из уведомления не совпадает с заказом.')
+            if gross != order['amount_rub']:
+                raise ShopError('Сумма из уведомления не совпадает с суммой заказа.')
+            if order['cactus_fee_minor'] is not None:
+                if (fee_minor, credit) == (order['cactus_fee_minor'], order['cactus_credit_usd']):
+                    return False
+                raise ShopError('Для заказа уже сохранены другие данные сверки.')
+
+            share = (net_rub * Decimal(order['partner_share_pct']) / 100).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP) if order['partner_id'] else Decimal(0)
+            timestamp = now()
+            con.execute("""UPDATE orders SET cactus_fee_minor=?,cactus_credit_usd=?,cactus_reconciled_at=?,
+                fee_pct=?,net_rub=?,partner_rub=? WHERE id=?""",
+                (fee_minor, credit, timestamp, float(fee / gross * 100), float(net_rub), float(share), order_id))
+            con.execute('INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
+                        (admin_id, 'cactus_credit_recorded', order_id, timestamp))
+            return True
+
+        return bool(await self.db.atomic(txn))
+
     async def replace_purchase_links(self, purchase_id: int, value: str) -> bool:
         urls = json.dumps(telegram_links(value))
         async with self.delivery_lock:
@@ -1011,10 +1056,11 @@ class Shop:
                             partner_available_at = paid_timestamp
             try:
                 con.execute('''UPDATE orders SET status='paid',paid_at=?,charge_id=?,
-                    partner_id=?,partner_share_pct=?,fee_pct=?,net_rub=?,partner_rub=?,partner_stars=?,partner_available_at=?
+                    partner_id=?,partner_share_pct=?,fee_pct=?,net_rub=?,partner_rub=?,partner_stars=?,partner_available_at=?,
+                    partner_alert_due_at=?
                     WHERE id=?''',
                     (paid_timestamp, charge_id, eff_partner_id, partner_share_pct, fee_pct, net_rub,
-                     partner_rub, partner_stars, partner_available_at, order_id))
+                     partner_rub, partner_stars, partner_available_at, now() if eff_partner_id else None, order_id))
             except sqlite3.IntegrityError as exc:
                 raise ShopError('Дублирующийся ID платежа.') from exc
             # Previously issued invoices may contain out-of-range durations.
