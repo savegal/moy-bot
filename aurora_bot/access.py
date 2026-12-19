@@ -138,7 +138,8 @@ class AccessManager:
         def claim(con):
             row = con.execute('''SELECT g.*,p.expires_at FROM grants g JOIN purchases p ON g.purchase_id=p.id
                                 JOIN orders o ON o.id=p.order_id
-                                WHERE g.id=? AND o.refund_requested_at IS NULL''', (grant['id'],)).fetchone()
+                                WHERE g.id=? AND g.superseded_at IS NULL AND p.revoked_by_admin=0
+                                  AND o.status='paid' AND o.refund_requested_at IS NULL''', (grant['id'],)).fetchone()
             if not row or row['state'] in ('expired','revoked') or (row['state']=='joined' and not force):
                 return None
             if row['expires_at'] and parse_date(row['expires_at']) <= datetime.now(timezone.utc):
@@ -168,11 +169,11 @@ class AccessManager:
                     return con.execute(
                         '''UPDATE grants SET invite_url=?,invite_expires_at=?,state='ready',
                                              last_error='',processing_at=NULL
-                           WHERE id=? AND state='creating'
+                           WHERE id=? AND state='creating' AND superseded_at IS NULL
                              AND EXISTS (SELECT 1 FROM purchases p JOIN orders o ON o.id=p.order_id
                                          WHERE p.id=grants.purchase_id
                                            AND (p.expires_at IS NULL OR p.expires_at>?)
-                                           AND o.refund_requested_at IS NULL)''',
+                                           AND p.revoked_by_admin=0 AND o.status='paid' AND o.refund_requested_at IS NULL)''',
                         (link.invite_link, expiry.isoformat(timespec='seconds'), row['id'], current_ts),
                     ).rowcount
                 async with self.lock:
@@ -202,7 +203,8 @@ class AccessManager:
         async with self.provision_lock:
             grants = await self.db.read("""SELECT g.* FROM grants g JOIN purchases p ON g.purchase_id=p.id
                 JOIN orders o ON o.id=p.order_id
-                WHERE NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
+                WHERE g.superseded_at IS NULL AND p.revoked_by_admin=0 AND o.status='paid'
+                  AND NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
                        AND NOT EXISTS (SELECT 1 FROM corrected_access_links c WHERE c.grant_id=g.id)
                   AND (g.state='need_link' OR (g.state='ready' AND
                        (g.invite_expires_at IS NULL OR g.invite_expires_at<=?)) OR (g.state IN ('error','creating') AND
@@ -217,8 +219,8 @@ class AccessManager:
                 WHERE o.status='paid' AND o.refund_requested_at IS NULL AND o.notice_sent=0
                   AND (o.notice_retry_at IS NULL OR o.notice_retry_at<=?)
                   AND (p.expires_at IS NULL OR p.expires_at>?)
-                  AND (o.channels='[]' OR EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id))
-                  AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND
+                  AND (o.channels='[]' OR EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.superseded_at IS NULL))
+                  AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.superseded_at IS NULL AND
                     (g.state IN ('expired','revoked') OR (
                       NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
                        AND NOT EXISTS (SELECT 1 FROM corrected_access_links c WHERE c.grant_id=g.id)
@@ -251,7 +253,7 @@ class AccessManager:
                    LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
                    LEFT JOIN corrected_access_links c ON c.grant_id=g.id
                    LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
-                   WHERE p.order_id=? AND g.state NOT IN ('expired','revoked')
+                   WHERE p.order_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
                      AND (c.url IS NOT NULL OR l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
                    ORDER BY g.id""",
                 (order['id'],), many=True,
@@ -312,7 +314,7 @@ class AccessManager:
             grant = await self.db.read("""SELECT g.id FROM grants g
                 JOIN purchases p ON p.id=g.purchase_id
                 JOIN orders o ON o.id=p.order_id
-                WHERE g.chat_id=? AND g.user_id=? AND g.state NOT IN ('expired','revoked')
+                WHERE g.chat_id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
                   AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
                   AND o.status='paid' AND o.refund_requested_at IS NULL
                 ORDER BY g.id DESC LIMIT 1""", (chat_id, user_id, now()))
@@ -334,6 +336,14 @@ class AccessManager:
             await resolve_join_request(request, 'decline')
         return 'denied'
 
+    async def moved_purchase_for_request(self, request):
+        return await self.db.read("""SELECT p.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+            JOIN orders o ON o.id=p.order_id
+            WHERE g.chat_id=? AND g.user_id=? AND g.superseded_at IS NOT NULL
+              AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
+              AND o.status='paid' AND o.refund_requested_at IS NULL
+            ORDER BY g.superseded_at DESC,p.id DESC LIMIT 1""", (request.chat.id, request.from_user.id, now()))
+
     async def report_wrong_channel(self, bot: Bot, request, admins, *, approved: bool):
         chat_id, user_id = request.chat.id, request.from_user.id
         if not await self.db.paid_channel(chat_id):
@@ -345,7 +355,7 @@ class AccessManager:
             LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
             LEFT JOIN corrected_access_links c ON c.grant_id=g.id
             WHERE g.user_id=? AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-              AND p.revoked_by_admin=0 AND g.state NOT IN ('expired','revoked')
+              AND p.revoked_by_admin=0 AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
               AND (p.expires_at IS NULL OR p.expires_at>?) AND o.paid_at>=?
               AND COALESCE(c.url,l.url,g.invite_url)!=''
             ORDER BY o.paid_at DESC, g.id DESC""", (user_id, now(), in_seconds(-3600)), many=True)

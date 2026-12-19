@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -136,6 +137,41 @@ class LaunchAccessTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.shop.purchase_grants(purchase['id']))[0]['shared_url'], 'https://t.me/+Correct')
         self.assertEqual((await self.db.read('SELECT url FROM product_channel_links'))['url'], 'https://t.me/+Old')
         self.assertEqual(bot.send_message.await_args.args[0], 101)
+
+    async def test_replacement_repairs_older_purchases_after_catalog_was_changed(self):
+        old = 'https://t.me/+Old'
+        await self.db.execute("UPDATE tariffs SET channel_ids='',duration_days=0,delivery_urls=? WHERE id=1",
+                              (json.dumps([old]),))
+        order = await self.buy('legacy-link')
+        await self.db.execute("UPDATE tariffs SET channel_ids='-1002',delivery_urls='[]' WHERE id=1")
+        self.assertEqual(set(await self.shop.previous_delivery_targets(1)), {old})
+        await self.db.register(202)
+        fresh = await self.shop.create_order(202, 1, 'stars')
+        tariff = await self.shop.get_tariff(1)
+        active, pending = await self.shop.replace_tariff_delivery(
+            tariff, old, -1002, shared_url='https://t.me/+Verified', actor=99)
+        self.assertEqual((active, pending), (1, 0))
+        self.assertEqual((await self.shop.order(order['id']))['delivery_urls'], '[]')
+        self.assertEqual((await self.shop.order(fresh['id']))['channels'], '[-1002]')
+        access = (await self.shop.purchases(101))[0]
+        self.assertIsNone(access['expires_at'])
+        self.assertEqual((await self.shop.purchase_grants(access['id']))[0]['chat_id'], -1002)
+        with self.assertRaisesRegex(ShopError, 'уже заменён'):
+            await self.shop.replace_tariff_delivery(tariff, old, -1002, shared_url=None, actor=99)
+
+    async def test_ready_link_replacement_keeps_other_links_and_a_refunded_order(self):
+        old, other, new = ('https://t.me/+One', 'https://t.me/+Two', 'https://t.me/+Updated')
+        await self.db.execute("UPDATE tariffs SET channel_ids='',duration_days=0,delivery_urls=? WHERE id=1",
+                              (json.dumps([old, other]),))
+        refunded = await self.buy('old-link-refunded')
+        await self.shop.refund_stars('old-link-refunded', refunded['amount_stars'], user_id=101)
+        paid = await self.buy('old-link-active')
+        tariff = await self.shop.get_tariff(1)
+        result = await self.shop.replace_tariff_delivery(tariff, old, new, shared_url=None, actor=99)
+        self.assertEqual(result, (1, 0))
+        self.assertEqual(json.loads((await self.shop.order(paid['id']))['delivery_urls']), [new, other])
+        self.assertEqual(json.loads((await self.shop.order(refunded['id']))['delivery_urls']), [old, other])
+        self.assertEqual(json.loads((await self.shop.get_tariff(1))['delivery_urls']), [new, other])
 
     async def test_support_stores_plain_text_and_reply_reaches_owner(self):
         bot = NS(send_message=AsyncMock())

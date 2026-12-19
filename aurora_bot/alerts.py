@@ -138,7 +138,7 @@ async def _user_active_access_targets(db: Database, user_id: int) -> set[tuple[s
     active: set[tuple[str, int | str]] = set()
     for purchase in purchases:
         grants = await db.read(
-            'SELECT chat_id, state FROM grants WHERE purchase_id=?',
+            'SELECT chat_id, state FROM grants WHERE purchase_id=? AND superseded_at IS NULL',
             (purchase['purchase_id'],),
             many=True,
         )

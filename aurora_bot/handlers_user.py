@@ -184,14 +184,25 @@ async def discover_channel(event, db: Database):
 async def join_request(request, bot: Bot, db: Database, access: AccessManager, config: Config | None = None,
                        event_update: Update | None = None, welcome_delivery: WelcomeDelivery | None = None):
     update_id = event_update.update_id if event_update is not None else None
+    moved = None
 
     async def greet_product():
+        nonlocal moved
+        moved = await access.moved_purchase_for_request(request)
+        if moved:
+            try:
+                await bot.send_message(request.user_chat_id, '🔄 Канал обновился. Новый вход уже в твоих доступах.',
+                                       reply_markup=kb((cb('🔓 Открыть доступ', f"access_card:{moved['id']}"),)),
+                                       request_timeout=5)
+            except (TelegramAPIError, TimeoutError):
+                logger.info('Could not send a moved-channel notice for purchase %s', moved['id'])
+            return
         await greet_request(bot, db, request, paid_channel=True, update_id=update_id, delivery=welcome_delivery)
 
     result = await access.on_join_request(request, greet=greet_product)
     if result == 'unhandled':
         await greet_request(bot, db, request, update_id=update_id, delivery=welcome_delivery)
-    elif config:
+    elif config and not moved:
         await access.report_wrong_channel(bot, request, config.admin_ids, approved=result == 'approved')
 
 
@@ -1365,6 +1376,15 @@ async def refresh_invite(call: CallbackQuery, access: AccessManager, bot: Bot):
     try:
         changed = await access.refresh_user(bot, call.from_user.id, int(call.data.split(':')[1]))
         if not changed:
+            moved = await access.db.read("""SELECT p.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                JOIN orders o ON o.id=p.order_id WHERE g.id=? AND g.user_id=? AND g.superseded_at IS NOT NULL
+                  AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
+                  AND o.status='paid' AND o.refund_requested_at IS NULL""",
+                (int(call.data.split(':')[1]), call.from_user.id, now()))
+            if moved:
+                await call.answer()
+                return await call.message.answer('🔄 Канал обновился. Открой доступ, чтобы получить новый вход.',
+                    reply_markup=kb((cb('🔓 Открыть доступ', f"access_card:{moved['id']}"),)))
             return await call.answer('Ссылка пока недоступна. Проверь срок доступа или повтори позже.', show_alert=True)
         grant = await access.db.read('SELECT * FROM grants WHERE id=? AND user_id=?',
                                    (int(call.data.split(':')[1]), call.from_user.id))
@@ -1908,7 +1928,7 @@ async def member_left(event, db: Database, access: AccessManager):
             return
         async with access.lock:
             await db.execute("""UPDATE grants SET state='need_link'
-                WHERE chat_id=? AND user_id=? AND state='joined' AND purchase_id IN
+                WHERE chat_id=? AND user_id=? AND state='joined' AND superseded_at IS NULL AND purchase_id IN
                 (SELECT id FROM purchases WHERE expires_at IS NULL OR expires_at>?)""",
                 (event.chat.id, uid, now()))
     except Exception:

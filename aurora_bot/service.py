@@ -90,6 +90,19 @@ def matches_delivery(order, tariff, channels: list[int], urls: list[str]) -> boo
             and json.loads(order['delivery_urls']) == urls)
 
 
+_REPLACEABLE_ORDERS = """FROM orders o LEFT JOIN purchases p ON p.order_id=o.id
+    WHERE o.tariff_id=? AND o.refund_requested_at IS NULL AND (
+        o.status IN ('pending','review','expired') OR
+        (o.status='paid' AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))
+    )"""
+
+
+def _swap_delivery(channels: list[int], urls: list[str], old: int | str, new: int | str):
+    targets = [new if target == old else target for target in (*channels, *urls)]
+    return (list(dict.fromkeys(target for target in targets if isinstance(target, int))),
+            list(dict.fromkeys(target for target in targets if isinstance(target, str))))
+
+
 def bind_order_channels(con: sqlite3.Connection, order) -> list[int]:
     """Convert previously sold URLs with a known channel into managed access."""
     channels = json.loads(order['channels'])
@@ -435,6 +448,102 @@ class Shop:
 
     async def get_tariff(self, tariff_id: int):
         return await self.db.read('SELECT * FROM tariffs WHERE id=?', (tariff_id,))
+
+    async def previous_delivery_targets(self, tariff_id: int) -> list[int | str]:
+        rows = await self.db.read(f"""WITH relevant AS (
+            SELECT o.channels,o.delivery_urls {_REPLACEABLE_ORDERS}
+        )
+        SELECT DISTINCT j.value AS target FROM relevant r,json_each(r.channels) j WHERE j.type='integer'
+        UNION
+        SELECT DISTINCT j.value AS target FROM relevant r,json_each(r.delivery_urls) j WHERE j.type='text'
+        ORDER BY target""", (tariff_id, now()), many=True)
+        return [row['target'] for row in rows]
+
+    async def replace_tariff_delivery(self, tariff: dict, old: int | str, new: int | str, *,
+                                      shared_url: str | None, actor: int) -> tuple[int, int]:
+        """Replace one delivery target in the storefront and matching open/active orders."""
+        tid = tariff['id']
+        if isinstance(old, int) and not isinstance(new, int):
+            raise ShopError('Для канала по заявке укажите новый канал по ID.')
+
+        def replace(con):
+            current = con.execute('SELECT * FROM tariffs WHERE id=?', (tid,)).fetchone()
+            if not current or any(current[key] != tariff[key] for key in ('channel_ids', 'delivery_urls', 'duration_days')):
+                raise ShopError('Выдача товара уже изменилась. Откройте замену заново.')
+            channels, urls = channels_of(current['channel_ids']), json.loads(current['delivery_urls'])
+            if (channels or urls) and old not in (*channels, *urls) and new not in (*channels, *urls):
+                raise ShopError('Для старых покупок выберите канал или ссылку, которые уже стоят в товаре.')
+            next_channels, next_urls = _swap_delivery(channels, urls, old, new)
+            if not channels and not urls:
+                next_channels, next_urls = ([new], []) if isinstance(new, int) else ([], [new])
+            if next_channels and next_urls:
+                raise ShopError('В этом товаре несколько готовых ссылок. Замените выбранную готовой ссылкой.')
+            if next_urls and current['duration_days']:
+                raise ShopError('Для доступа на срок нужен канал по ID.')
+            if isinstance(new, str) and con.execute(
+                    'SELECT 1 FROM product_channel_links WHERE url=?', (new,)).fetchone():
+                raise ShopError('Это вход по заявке. Перешлите пост из нужного канала, чтобы перенести доступы.')
+
+            timestamp = now()
+            orders = con.execute(f"""SELECT o.id,o.channels,o.delivery_urls,p.id AS purchase_id,p.user_id
+                {_REPLACEABLE_ORDERS}""", (tid, timestamp)).fetchall()
+            affected = []
+            for order in orders:
+                order_channels, order_urls = json.loads(order['channels']), json.loads(order['delivery_urls'])
+                if old in (*order_channels, *order_urls):
+                    affected.append((order, *_swap_delivery(order_channels, order_urls, old, new)))
+            if old not in (*channels, *urls) and not affected:
+                raise ShopError('Старый вход уже заменён во всех подходящих заказах.')
+
+            con.execute('UPDATE tariffs SET channel_ids=?,delivery_urls=?,allow_no_channel=0 WHERE id=?',
+                        (','.join(map(str, next_channels)), json.dumps(next_urls), tid))
+            if shared_url:
+                if con.execute('SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?',
+                               (shared_url, new)).fetchone():
+                    raise ShopError('Telegram вернул ссылку, уже закреплённую за другим каналом.')
+                con.execute("""INSERT INTO product_channel_links(chat_id,url) VALUES(?,?)
+                    ON CONFLICT(chat_id) DO UPDATE SET url=excluded.url""", (new, shared_url))
+                # A personal override may be the bad link that made the old card unusable.
+                con.execute("""DELETE FROM corrected_access_links WHERE grant_id IN
+                    (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                     WHERE g.chat_id=? AND p.tariff_id=?)""", (new, tid))
+
+            active = 0
+            for order, order_channels, order_urls in affected:
+                con.execute('UPDATE orders SET channels=?,delivery_urls=? WHERE id=?',
+                            (json.dumps(order_channels), json.dumps(order_urls), order['id']))
+                pid = order['purchase_id']
+                if pid is None:
+                    continue
+                active += 1
+                if isinstance(old, int) and old != new:
+                    con.execute('UPDATE grants SET superseded_at=? WHERE purchase_id=? AND chat_id=?',
+                                (timestamp, pid, old))
+                if isinstance(new, int):
+                    con.execute("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+                        ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
+                            invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+                            revoke_retry_at=NULL,last_error=''
+                        WHERE grants.superseded_at IS NOT NULL""", (pid, order['user_id'], new))
+
+            if old != new:
+                offers = con.execute('SELECT user_id,terms FROM micro_offers WHERE tariff_id=? AND expires_at>?',
+                                     (tid, timestamp)).fetchall()
+                for offer in offers:
+                    terms = json.loads(offer['terms'])
+                    offer_channels, offer_urls = channels_of(terms['channel_ids']), json.loads(terms['delivery_urls'])
+                    if old not in (*offer_channels, *offer_urls):
+                        continue
+                    offer_channels, offer_urls = _swap_delivery(offer_channels, offer_urls, old, new)
+                    terms.update(channel_ids=','.join(map(str, offer_channels)), delivery_urls=json.dumps(offer_urls))
+                    con.execute('UPDATE micro_offers SET terms=? WHERE user_id=?',
+                                (json.dumps(terms, ensure_ascii=False), offer['user_id']))
+            con.execute('INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
+                        (actor, 'tariff_delivery_replaced', f'{tid}:active={active}:open={len(affected)-active}', timestamp))
+            return active, len(affected) - active
+
+        async with self.delivery_lock, self.entitlement_lock:
+            return await self.db.atomic(replace)
 
     async def ultra_separate_price(self, tariff: dict) -> int | None:
         ids = BUNDLE_COMPONENT_TARIFF_IDS
@@ -1112,7 +1221,7 @@ class Shop:
             LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
             LEFT JOIN corrected_access_links c ON c.grant_id=g.id
             LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
-            WHERE g.purchase_id=? ORDER BY g.chat_id''', (purchase_id,), many=True)
+            WHERE g.purchase_id=? AND g.superseded_at IS NULL ORDER BY g.chat_id''', (purchase_id,), many=True)
 
     async def statistics(self):
         """Internal ground-truth counters for administration and tests."""
@@ -1132,7 +1241,7 @@ class Shop:
                     SELECT (SELECT COUNT(*) FROM grants g JOIN active a ON a.id=g.purchase_id
                             LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
                             LEFT JOIN corrected_access_links c ON c.grant_id=g.id
-                            WHERE g.state NOT IN ('expired','revoked')
+                            WHERE g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
                               AND (g.state='joined' OR l.url IS NOT NULL OR c.url IS NOT NULL
                                    OR (g.state='ready' AND g.invite_url!='' AND g.invite_expires_at>?)))
                          + (SELECT COALESCE(SUM(json_array_length(delivery_urls)),0) FROM active)""",

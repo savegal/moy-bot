@@ -22,6 +22,7 @@ PROVIDERS = {'stars': 'Telegram Stars', 'manual': 'Ручной перевод',
 GRANT_STATUS = {
     'need_link': 'В очереди', 'creating': 'Создаётся', 'ready': 'Ссылка готова',
     'joined': 'Пользователь вошёл', 'error': 'Ошибка', 'expired': 'Истёк', 'revoked': 'Отозван',
+    'replaced': 'Заменён',
 }
 
 

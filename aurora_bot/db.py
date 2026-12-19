@@ -2118,6 +2118,7 @@ class Database:
                     con.execute('CREATE INDEX IF NOT EXISTS orders_status_paid ON orders(status, paid_at)')
                     for table, additions in {
                         'greeting_events': {'invite_source': 'TEXT', 'invite_label': 'TEXT', 'is_paid_entry': 'INTEGER'},
+                        'grants': {'superseded_at': 'TEXT'},
                         'orders': {'invoice_shown_at': 'TEXT', 'invoice_failure_at': 'TEXT',
                                    'invoice_failure_kind': 'TEXT', 'invoice_rejected_at': 'TEXT',
                                    'reconcile_failure_at': 'TEXT', 'storefront_experiment_id': 'INTEGER',
