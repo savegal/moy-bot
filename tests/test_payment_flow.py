@@ -409,6 +409,47 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertEqual((balance['hold_rub'], balance['available_rub']), (0.0, 633.6))
         self.assertEqual((pnl['partners_net_rub'], pnl['all_hold_rub'], pnl['all_due_rub']), (792.0, 0.0, 633.6))
 
+    async def test_merchant001_expired_checkout_stays_visible_during_api_timeout(self):
+        self.config = replace(self.config, merchant001_token='merchant-test')
+        self.payments = Payments(self.config, self.shop)
+        self.start_dispatcher()
+        await self.db.register(202)
+        order = await self.shop.create_order(202, 1, 'merchant001')
+        order_id = order['id']
+        external_id = str(uuid4())
+        self.assertTrue(await self.shop.set_external(order_id, 'merchant001', external_id,
+                                                     'https://merchant.example/checkout'))
+        adapter = self.payments.bank_adapters['merchant001']
+        with patch.object(adapter, 'api', new_callable=AsyncMock) as api:
+            api.side_effect = TimeoutError()
+            await self.click(202, f'check:{order_id}')
+            self.assertIn('Касса сейчас не отвечает', self.session.for_method('sendMessage')[-1].text)
+
+            expires_at = in_seconds(-5)
+            transaction = {
+                'id': external_id, 'invoiceId': order_id, 'status': 'PENDING',
+                'pricing': {'local': {'amount': order['amount_rub'], 'currency': 'RUB'}},
+                'expiresAt': None, 'expiredAt': expires_at,
+            }
+            api.side_effect = None
+            api.return_value = {'status': 'PENDING', 'transaction': transaction}
+            await self.click(202, f'check:{order_id}')
+            self.assertEqual((await self.shop.order(order_id))['expires_at'], expires_at)
+
+            api.side_effect = TimeoutError()
+            await self.click(202, f'check:{order_id}')
+            card = self.session.for_method('sendMessage')[-1]
+            self.assertIn('Срок счёта истёк', card.text)
+            self.assertFalse(any(button.url for row in card.reply_markup.inline_keyboard for button in row))
+
+            transaction.update(status='EXPIRED', expiredAt=None)
+            api.side_effect = None
+            api.return_value = {'status': 'EXPIRED', 'transaction': transaction}
+            await self.click(202, f'check:{order_id}')
+            self.assertIn('Срок счёта истёк', self.session.for_method('sendMessage')[-1].text)
+            self.assertEqual((await self.shop.order(order_id))['status'], 'expired')
+            self.assertFalse(await self.shop.purchases(202))
+
     async def test_merchant001_worker_recovers_by_invoice_id_without_retrying_creation(self):
         self.config = replace(self.config, cactuspay_token='cactus-test', merchant001_token='merchant-test')
         self.payments = Payments(self.config, self.shop)

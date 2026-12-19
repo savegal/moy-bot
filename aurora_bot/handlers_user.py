@@ -1088,47 +1088,48 @@ async def check_payment(call: CallbackQuery, bot: Bot, shop: Shop, payments: Pay
         )
     await call.answer()
     markup = None
+    reconciliation_error = None
     try:
         await payments.reconcile(order)
-        current = await shop.order(order['id'])
     except ShopError as exc:
-        text = str(exc)
+        reconciliation_error = str(exc)
     except Exception:
         logger.exception('Payment reconciliation failed')
-        text = 'Касса сейчас не отвечает. Проверка повторится автоматически.'
-    else:
-        if current['status'] == 'failed':
-            text = 'Этот счёт уже закрыт или оплачен другим платежом.'
-        elif current['status'] == 'refunded':
-            text = 'Возврат подтверждён.'
-        elif current['refund_requested_at']:
-            text = 'Возврат проверяется.'
-        elif current['status'] == 'paid':
-            if await _finalize_paid_tariff(bot, shop, config, access, current['id']):
-                return
-            perks = await paying_perk_rows(shop, shop.db, call.from_user.id)
-            if current['channels'] == '[]' and current['delivery_urls'] == '[]':
-                text = '✅ <b>Покупка подтверждена!</b> Товар добавлен в «🧾 Мои покупки».'
-                markup = kb((cb('🧾 Мои покупки', 'my_orders', style='success'),), *perks)
-            else:
-                text = ('✅ <b>Оплата подтверждена</b>\n\n'
-                        'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».')
-                markup = kb((cb('🔓 Мои доступы', 'accesses', style='success'),), *perks)
+        reconciliation_error = 'Касса сейчас не отвечает. Проверка повторится автоматически.'
+
+    current = await shop.order(order['id']) or order
+    if current['status'] == 'failed':
+        text = 'Этот счёт уже закрыт или оплачен другим платежом.'
+    elif current['status'] == 'refunded':
+        text = 'Возврат подтверждён.'
+    elif current['refund_requested_at']:
+        text = 'Возврат проверяется.'
+    elif current['status'] == 'paid':
+        if await _finalize_paid_tariff(bot, shop, config, access, current['id']):
+            return
+        perks = await paying_perk_rows(shop, shop.db, call.from_user.id)
+        if current['channels'] == '[]' and current['delivery_urls'] == '[]':
+            text = '✅ <b>Покупка подтверждена!</b> Товар добавлен в «🧾 Мои покупки».'
+            markup = kb((cb('🧾 Мои покупки', 'my_orders', style='success'),), *perks)
         else:
-            pending_rows = [(cb('🔄 Проверить ещё раз', f"check:{current['id']}", style='primary'),)]
-            closed_merchant = current['provider'] == 'merchant001' and (
-                current['status'] == 'expired' or current['expires_at'] <= now())
-            if closed_merchant:
-                text = ('⌛ <b>Срок счёта истёк</b>\n\nЕсли ты уже перевёл деньги, подожди подтверждения. '
-                        'Бот продолжит проверку автоматически.')
-            else:
-                text = ('⏳ <b>Проверяем оплату</b>\n\n'
-                        'Когда платёж подтвердится, бот сообщит об этом автоматически.')
-                if is_https_url(current.get('payment_url') or ''):
-                    is_bank = current['provider'] == '2328' or current['provider'] in getattr(payments, 'bank_adapters', {})
-                    invoice_style = 'primary' if is_bank else None
-                    pending_rows.append((link('🔥 Открыть счёт для оплаты', current['payment_url'], style=invoice_style),))
-            markup = kb(*pending_rows)
+            text = ('✅ <b>Оплата подтверждена</b>\n\n'
+                    'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».')
+            markup = kb((cb('🔓 Мои доступы', 'accesses', style='success'),), *perks)
+    elif current['provider'] == 'merchant001' and (current['status'] == 'expired' or current['expires_at'] <= now()):
+        text = ('⌛ <b>Срок счёта истёк</b>\n\nЕсли ты уже перевёл деньги, подожди подтверждения. '
+                'Бот продолжит проверку автоматически.')
+        markup = kb((cb('🔄 Проверить ещё раз', f"check:{current['id']}", style='primary'),))
+    elif reconciliation_error is not None:
+        text = reconciliation_error
+    else:
+        text = ('⏳ <b>Проверяем оплату</b>\n\n'
+                'Когда платёж подтвердится, бот сообщит об этом автоматически.')
+        pending_rows = [(cb('🔄 Проверить ещё раз', f"check:{current['id']}", style='primary'),)]
+        if is_https_url(current.get('payment_url') or ''):
+            is_bank = current['provider'] == '2328' or current['provider'] in getattr(payments, 'bank_adapters', {})
+            invoice_style = 'primary' if is_bank else None
+            pending_rows.append((link('🔥 Открыть счёт для оплаты', current['payment_url'], style=invoice_style),))
+        markup = kb(*pending_rows)
     if markup and isinstance(call.message, Message) and call.message.rich_message:
         rich_markup = kb(*markup.inline_keyboard, (cb('‹ Назад', 'home'),))
         await send_section(call.message, {

@@ -597,7 +597,8 @@ class Merchant001Adapter:
         return BankInvoice(
             order_id=order['id'], external_id=external_id, amount_minor=_minor_rub(local.get('amount')),
             currency=local.get('currency'), status=_MERCHANT001_STATUSES[state], payment_url=payment_url,
-            expires_at=_parse_provider_expiry(transaction.get('expiresAt')),
+            expires_at=(_parse_provider_expiry(transaction.get('expiresAt'))
+                        or _parse_provider_expiry(transaction.get('expiredAt'))),
         )
 
     async def create_invoice(self, order: dict) -> BankInvoice:
