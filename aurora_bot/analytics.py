@@ -10,7 +10,7 @@ from time import time
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import InlineKeyboardMarkup
 
-from .db import Database, in_seconds, now
+from .db import DEFAULT_SETTINGS, Database, in_seconds, now
 from .experiments import exposure_con
 from .storefront import LAYOUT_LABELS, POST_LAYOUT, storefront_experiment_for, storefront_layout_for
 
@@ -448,7 +448,7 @@ async def acquisition_summary(db: Database, days: int | None, chat_id: int | Non
 def _partner_rate_settings_sql() -> str:
     return (
         "SELECT key,value FROM settings WHERE key IN ("
-        "'partner_sbp_fee_pct','partner_crypto_fee_pct','partner_star_usd','partner_usd_rub')"
+        "'partner_sbp_fee_pct','partner_merchant001_fee_pct','partner_crypto_fee_pct','partner_star_usd','partner_usd_rub')"
     )
 
 
@@ -461,17 +461,16 @@ def _float_cfg(values: dict[str, str], key: str, default: float) -> float:
 
 def partner_balance_con(con, partner_id: int, timestamp: str) -> dict:
     accrued = con.execute("""SELECT
-        COALESCE(SUM(CASE WHEN status='paid' AND refund_requested_at IS NULL AND provider!='admin'
-                          THEN partner_rub ELSE 0 END), 0) AS earned_rub,
-        COALESCE(SUM(CASE WHEN status='paid' AND refund_requested_at IS NULL AND provider!='admin'
-                          THEN partner_stars ELSE 0 END), 0) AS earned_stars,
-        COALESCE(SUM(CASE WHEN status='paid' AND refund_requested_at IS NULL AND provider!='admin'
-                           AND COALESCE(partner_available_at, paid_at) <= ?
-                          THEN partner_stars ELSE 0 END), 0) AS unlocked_stars,
-        COALESCE(SUM(CASE WHEN status='paid' AND refund_requested_at IS NULL AND provider!='admin'
-                           AND COALESCE(partner_available_at, paid_at) > ?
-                          THEN partner_stars ELSE 0 END), 0) AS hold_stars
-        FROM orders WHERE partner_id=?""", (timestamp, timestamp, partner_id)).fetchone()
+        COALESCE(SUM(partner_rub), 0) AS earned_rub,
+        COALESCE(SUM(partner_stars), 0) AS earned_stars,
+        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at, '') <= :now
+                          THEN partner_rub END), 0) AS unlocked_rub,
+        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at) <= :now
+                          THEN partner_stars END), 0) AS unlocked_stars,
+        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at) > :now
+                          THEN partner_stars END), 0) AS hold_stars
+        FROM orders WHERE partner_id=:partner AND status='paid' AND refund_requested_at IS NULL
+          AND provider!='admin'""", {'now': timestamp, 'partner': partner_id}).fetchone()
     paid = con.execute("""SELECT COALESCE(SUM(amount_rub), 0) AS paid_rub,
         COALESCE(SUM(amount_stars), 0) AS paid_stars
         FROM partner_payouts WHERE partner_id=?""", (partner_id,)).fetchone()
@@ -480,17 +479,19 @@ def partner_balance_con(con, partner_id: int, timestamp: str) -> dict:
         (partner_id,),
     ).fetchone()
     earned_rub = round(float(accrued['earned_rub'] or 0), 2)
+    unlocked_rub = round(float(accrued['unlocked_rub'] or 0), 2)
     paid_rub = round(float(paid['paid_rub'] or 0), 2)
     unlocked_stars = int(accrued['unlocked_stars'] or 0)
     paid_stars = int(paid['paid_stars'] or 0)
     return {
         'earned_rub': earned_rub,
+        'hold_rub': round(earned_rub - unlocked_rub, 2),
         'earned_stars': int(accrued['earned_stars'] or 0),
         'unlocked_stars': unlocked_stars,
         'hold_stars': int(accrued['hold_stars'] or 0),
         'paid_rub': paid_rub,
         'paid_stars': paid_stars,
-        'available_rub': round(earned_rub - paid_rub, 2),
+        'available_rub': round(unlocked_rub - paid_rub, 2),
         'available_stars': unlocked_stars - paid_stars,
         'open_request': dict(open_req) if open_req else None,
     }
@@ -571,6 +572,7 @@ async def revenue_rates(db: Database) -> dict[str, float]:
     cfg = {row['key']: row['value'] for row in await db.read(_partner_rate_settings_sql(), many=True)}
     return {
         'sbp_fee': _float_cfg(cfg, 'partner_sbp_fee_pct', 14.0),
+        'merchant001_fee': _float_cfg(cfg, 'partner_merchant001_fee_pct', float(DEFAULT_SETTINGS['partner_merchant001_fee_pct'])),
         'crypto_fee': _float_cfg(cfg, 'partner_crypto_fee_pct', 3.0),
         'star_usd': _float_cfg(cfg, 'partner_star_usd', 0.013),
         'usd_rub': _float_cfg(cfg, 'partner_usd_rub', 90.0),
@@ -583,6 +585,7 @@ def net_revenue_sql(alias: str = '') -> str:
         f"CASE WHEN {p}provider IN ('stars','admin') THEN 0 "
         f"WHEN {p}net_rub>0 OR {p}cactus_fee_minor IS NOT NULL THEN {p}net_rub "
         f"WHEN {p}provider='cryptopay' THEN ROUND({p}amount_rub*(100.0-:crypto_fee)/100.0, 2) "
+        f"WHEN {p}provider='merchant001' THEN ROUND({p}amount_rub*(100.0-:merchant001_fee)/100.0, 2) "
         f"ELSE ROUND({p}amount_rub*(100.0-:sbp_fee)/100.0, 2) END"
     )
 
@@ -605,7 +608,8 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
         {'cutoff': report_cutoff(days), **rates})
     timestamp = now()
     liabilities = await db.read("""WITH earnings AS (
-        SELECT partner_id,SUM(partner_rub) AS rub,
+        SELECT partner_id,SUM(CASE WHEN COALESCE(partner_available_at,paid_at,'')<=:now THEN partner_rub ELSE 0 END) AS rub,
+            SUM(CASE WHEN COALESCE(partner_available_at,paid_at)>:now THEN partner_rub ELSE 0 END) AS hold_rub,
             SUM(CASE WHEN COALESCE(partner_available_at,paid_at)<=:now THEN partner_stars ELSE 0 END) AS stars,
             SUM(CASE WHEN COALESCE(partner_available_at,paid_at)>:now THEN partner_stars ELSE 0 END) AS hold
         FROM orders WHERE partner_id IS NOT NULL AND status='paid' AND refund_requested_at IS NULL
@@ -615,7 +619,9 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
     )
     SELECT COALESCE(SUM(MAX(0,ROUND(COALESCE(e.rub,0)-COALESCE(p.rub,0),2))),0) AS due_rub,
         COALESCE(SUM(MAX(0,COALESCE(e.stars,0)-COALESCE(p.stars,0))),0) AS due_stars,
-        COALESCE(SUM(e.hold),0) AS hold_stars,
+        COALESCE(SUM(MAX(0,ROUND(COALESCE(e.rub,0)+COALESCE(e.hold_rub,0)-COALESCE(p.rub,0),2))),0) AS debt_rub,
+        COALESCE(SUM(MAX(0,COALESCE(e.stars,0)+COALESCE(e.hold,0)-COALESCE(p.stars,0))),0) AS debt_stars,
+        COALESCE(SUM(e.hold),0) AS hold_stars, COALESCE(SUM(e.hold_rub),0) AS hold_rub,
         COALESCE(SUM(p.rub),0) AS paid_rub,COALESCE(SUM(p.stars),0) AS paid_stars
     FROM partners pr LEFT JOIN earnings e ON e.partner_id=pr.user_id
     LEFT JOIN payouts p ON p.partner_id=pr.user_id""", {'now': timestamp})
@@ -645,6 +651,9 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
         'own_cactus_pending': row['own_cactus_pending'],
         'partner_cactus_pending': row['partner_cactus_pending'],
         'all_due_rub': round(float(liabilities['due_rub']), 2),
+        'all_debt_rub': round(float(liabilities['debt_rub']), 2),
+        'all_debt_stars': int(liabilities['debt_stars']),
+        'all_hold_rub': round(float(liabilities['hold_rub']), 2),
         'all_due_stars': int(liabilities['due_stars']),
         'all_hold_stars': int(liabilities['hold_stars'] or 0),
         'all_paid_rub': round(float(liabilities['paid_rub'] or 0), 2),
@@ -674,8 +683,12 @@ async def partners_report(db: Database, days: int | None):
                   WHERE o.partner_id=p.user_id AND o.status='paid' AND o.provider!='admin'
                     AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff), 0) AS gross_stars,
         COALESCE((SELECT SUM(o.partner_rub) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
-                  AND o.provider!='admin' AND o.refund_requested_at IS NULL), 0)
+                  AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                  AND COALESCE(o.partner_available_at, o.paid_at, '')<=:now), 0)
          - COALESCE((SELECT SUM(pp.amount_rub) FROM partner_payouts pp WHERE pp.partner_id=p.user_id), 0) AS due_rub,
+        COALESCE((SELECT SUM(o.partner_rub) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
+                  AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                  AND COALESCE(o.partner_available_at, o.paid_at)>:now), 0) AS hold_rub,
         COALESCE((SELECT SUM(o.partner_stars) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL
                   AND COALESCE(o.partner_available_at, o.paid_at)<=:now), 0)

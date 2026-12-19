@@ -21,7 +21,7 @@ from .analytics import (
 )
 from .db import DEFAULT_SETTINGS, Database, now, partner_settings, partners_visible
 from .handlers_partner import _period_days, _stars_usd_text, _usd_from_str, partner_approve_rows
-from .ui import cb, esc, fmt_money, fmt_rub, kb, link, rich_paragraphs, rich_table
+from .ui import cb, esc, fmt_money, fmt_rub, kb, link, rich_table
 
 log = logging.getLogger(__name__)
 partner_admin_router = Router(name='admin_partners')
@@ -30,7 +30,9 @@ _PERIOD_TITLES = {'1': '24 часа', '7': '7 дней', '30': '30 дней', 'a
 _PERIOD_LABELS = {'1': '24ч', '7': '7д', '30': '30д', 'all': 'Всё'}
 
 PRT_SETTING_META = {
-    'partner_sbp_fee_pct': ('💳 Комиссия СБП / карт (%)', 0.0, 50.0, True),
+    'partner_sbp_fee_pct': ('💳 Комиссия CactusPay и 2328 (%)', 0.0, 50.0, True),
+    'partner_merchant001_fee_pct': ('💳 Комиссия Merchant001 (%)', 0.0, 50.0, True),
+    'partner_merchant001_hold_days': ('⏳ Холд Merchant001 (дн.)', 0.0, 90.0, False),
     'partner_crypto_fee_pct': ('🪙 Комиссия CryptoBot (%)', 0.0, 50.0, True),
     'partner_stars_hold_days': ('⏳ Холд Telegram Stars (дн.)', 0.0, 90.0, False),
     'partner_min_payout_rub': ('💰 Мин. сумма запроса выплаты (₽)', 0.0, 1_000_000.0, False),
@@ -295,6 +297,8 @@ async def _render_partner_card(target: Message | CallbackQuery, db: Database, pa
         ('Stars в холде', f"{fmt_rub(bal['hold_stars'])} ⭐"),
         ('Выплачено всего', f"{fmt_money(bal['paid_rub'])} ₽ · {fmt_rub(bal['paid_stars'])} ⭐"),
     ]
+    if bal['hold_rub']:
+        facts.insert(-2, ('Рубли в холде Merchant001', f"{fmt_money(bal['hold_rub'])} ₽"))
     ch_lines = [
         (ch['title'][:36] or str(ch['chat_id']),
          f"ID {ch['chat_id']} · заявок {fmt_rub(ch['applicants'])} · покупок {fmt_rub(ch['paid_orders'])}")
@@ -711,6 +715,7 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
     tot_own_stars = sum(int(r['gross_stars'] or 0) - int(r['partner_stars'] or 0) for r in rows_data)
     tot_due_rub = round(sum(max(0, float(r['due_rub'] or 0)) for r in rows_data), 2)
     tot_due_stars = sum(max(0, int(r['due_stars'] or 0)) for r in rows_data)
+    tot_hold_rub = round(sum(float(r['hold_rub'] or 0) for r in rows_data), 2)
 
     plain_blocks = []
     rich_blocks = []
@@ -728,6 +733,8 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
         if due_rub or due_stars:
             due_row_label = 'Переплата (долг за ним)' if (due_rub < 0 or due_stars < 0) else 'Долг к выплате'
             p_rows.append((due_row_label, f"{fmt_money(due_rub)} ₽ · {fmt_rub(due_stars)} ⭐"))
+        if item['hold_rub']:
+            p_rows.append(('Рубли в холде Merchant001', f"{fmt_money(item['hold_rub'])} ₽"))
         p_title = esc(item['project_name'][:32])
         plain_blocks.append(
             f"<b>{status_icon} {p_title}</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in p_rows)
@@ -753,10 +760,12 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
         ('Ваша доля за период', f'{fmt_money(tot_own_rub)} ₽ · {fmt_rub(tot_own_stars)} ⭐'),
         ('Доступный долг (всего)', f'{fmt_money(tot_due_rub)} ₽ · {fmt_rub(tot_due_stars)} ⭐'),
     ]
+    if tot_hold_rub:
+        summary_rows.append(('Рубли в холде Merchant001', f'{fmt_money(tot_hold_rub)} ₽'))
     subtitle = f"Партнёров: {len(rows_data)} · Страница {page + 1} из {total_pages}" if total_pages > 1 else ''
     if rows_data:
         totals_line = '<b>Итого по всем партнёрам</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in summary_rows) + '\n\n'
-        note = 'До сверки начисления по CactusPay рассчитаны по комиссии из настроек.'
+        note = 'Для Merchant001 и несверенных платежей CactusPay используется расчётная ставка из настроек.'
         text = (f"<b>{heading}</b>" + (f"\n{subtitle}" if subtitle else '') + f"\n\n{totals_line}"
                 + "\n\n".join(plain_blocks) + f"\n\n<i>{note}</i>")
         rich = (
@@ -784,7 +793,9 @@ async def partner_settings_screen(call: CallbackQuery, db: Database):
     visible = cfg['partners_visible'] == '1'
     facts = [
         ('Кнопка «Сотрудничество»', 'Видна в Профиле и Помощи' if visible else 'Скрыта'),
-        ('Расчётная комиссия СБП / карт', f"{cfg['partner_sbp_fee_pct']}%"),
+        ('Расчётная комиссия CactusPay и 2328', f"{cfg['partner_sbp_fee_pct']}%"),
+        ('Расчётная комиссия Merchant001', f"{cfg['partner_merchant001_fee_pct']}%"),
+        ('Холд Merchant001 с момента подтверждения', f"{cfg['partner_merchant001_hold_days']} дн."),
         ('Комиссия CryptoBot', f"{cfg['partner_crypto_fee_pct']}%"),
         ('Холд Telegram Stars', f"{cfg['partner_stars_hold_days']} дн."),
         ('Мин. запрос выплаты', f"{cfg['partner_min_payout_rub']} ₽"),

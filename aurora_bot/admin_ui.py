@@ -18,7 +18,7 @@ ORDER_STATUS = {
 }
 PROVIDERS = {'stars': 'Telegram Stars', 'manual': 'Ручной перевод', 'admin': 'Ручная выдача',
              'cryptopay': 'Crypto Pay', '2328': 'Карта РФ (2328/1Fin)',
-             'cactuspay': 'Карта РФ / СБП (CactusPay)'}
+             'cactuspay': 'Карта РФ / СБП (CactusPay)', 'merchant001': 'Карта РФ / СБП (Merchant001)'}
 GRANT_STATUS = {
     'need_link': 'В очереди', 'creating': 'Создаётся', 'ready': 'Ссылка готова',
     'joined': 'Пользователь вошёл', 'error': 'Ошибка', 'expired': 'Истёк', 'revoked': 'Отозван',

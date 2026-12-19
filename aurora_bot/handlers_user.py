@@ -15,6 +15,7 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery, Update, InputRichMessage, PreCheckoutQuery, LabeledPrice
+from aiohttp import ClientError
 
 from .alerts import dispatch_whale_alerts, paying_perk_rows
 from .pushes import render_push_template, safe_send_media
@@ -594,8 +595,10 @@ async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, 
     has_crypto = bool(payments and payments.crypto_enabled and rub)
     is_micro = order.get('order_kind') == 'micro_offer'
     min_bank_rub = getattr(payments, 'bank_min_rub', 1) if payments else 1
+    max_bank_rub = getattr(payments, 'bank_max_rub', None)
     bank_provider = (payments.bank_checkout_provider
-                     if payments and rub >= min_bank_rub and not is_micro else None)
+                     if payments and not is_micro and rub >= min_bank_rub
+                     and (max_bank_rub is None or rub <= max_bank_rub) else None)
     price = f'{fmt_rub(stars)} Stars'
     if bank_provider or has_crypto:
         price += f' или {fmt_rub(rub)} ₽'
@@ -767,15 +770,21 @@ async def _issue_external_order(payments: Payments, order: dict, *, notify_creat
     return await payments.shop.order(order['id']) or order, pay_url
 
 
-def _ensure_bank_min_amount(payments: Payments, provider: str, rub: int) -> None:
+def _ensure_bank_amount(payments: Payments, provider: str, rub: int) -> None:
+    if provider != payments.bank_checkout_provider:
+        return
     min_rub = getattr(payments, 'bank_min_rub', 1)
-    if provider == payments.bank_checkout_provider and rub < min_rub:
+    max_rub = getattr(payments, 'bank_max_rub', None)
+    if rub < min_rub:
         raise ShopError(f'Минимальная сумма оплаты картой / СБП — {min_rub} ₽. Выбери другой способ.')
+    if max_rub is not None and rub > max_rub:
+        raise ShopError(f'Максимальная сумма оплаты картой / СБП — {max_rub} ₽. Выбери другой способ.')
 
 
 async def _send_external_invoice_card(call: CallbackQuery, db: Database, payments: Payments, *,
                                       provider: str, back_cb: str, resolve_order):
     is_bank = provider == payments.bank_checkout_provider
+    is_merchant = provider == 'merchant001'
     if not is_bank and (provider != 'cryptopay' or not payments.crypto_enabled):
         return await call.answer('Этот способ оплаты недоступен. Открой товар заново.', show_alert=True)
 
@@ -799,7 +808,7 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
                 pass
         if isinstance(call.message, Message):
             try:
-                wait_msg = await call.message.answer('⏳ Подождите ~5 секунд, формируем счёт…', request_timeout=3)
+                wait_msg = await call.message.answer('⏳ Подождите, формируем счёт…', request_timeout=3)
             except (TelegramAPIError, TimeoutError):
                 wait_msg = None
 
@@ -817,7 +826,7 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
         if not answered:
             return await call.answer(message[:195], show_alert=True)
         if isinstance(call.message, Message):
-            retry_markup = kb((cb('◀️ Другой способ оплаты', back_cb, style='primary'),)) if back_cb else None
+            retry_markup = kb((cb('◀️ К способам оплаты', back_cb, style='primary'),)) if back_cb else None
             await call.message.answer(message, reply_markup=retry_markup)
 
     try:
@@ -829,6 +838,8 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
         return await reply_error(str(exc))
     except Exception as exc:
         logger.warning('External invoice creation failed (%s): %s', provider, type(exc).__name__)
+        if is_merchant and isinstance(exc, (GatewayUnavailable, ClientError, TimeoutError)):
+            return await reply_error('Счёт ещё формируется. Попробуй снова выбрать оплату картой / СБП чуть позже.')
         return await reply_error('Не удалось создать счёт. Выбери другой способ оплаты или напиши в поддержку.')
 
     if not answered:
@@ -839,13 +850,18 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
     if order['promo_code']:
         facts.append(('Промокод', order['promo_code']))
     remaining = remaining_time_label(order['expires_at'])
-    if remaining:
+    if is_merchant:
+        facts.append(('Срок оплаты', 'На странице оплаты'))
+    elif remaining:
         facts.append(('Счёт действует', remaining))
     note = 'После перевода бот проверит оплату автоматически. Статус можно обновить вручную.'
+    if is_merchant:
+        note = 'Оплати указанную сумму одним переводом. Бот проверит оплату автоматически.'
     title = 'Счёт для оплаты' if is_bank else 'Счёт CryptoBot'
     text, intro, table = _checkout_body(title, order['title'], facts, note)
+    pay_button = '💳 Открыть счёт' if is_bank else '💎 Открыть счёт в CryptoBot'
     markup = kb(
-        (link('💳 Открыть счёт' if is_bank else '💎 Открыть счёт в CryptoBot', pay_url, style='success'),),
+        (link(pay_button, pay_url, style='success'),),
         (cb('🔄 Проверить оплату', f"check:{order['id']}"),),
         (cb('‹ К способам оплаты', back_cb),),
     )
@@ -913,7 +929,7 @@ async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Da
         if channels:
             await validate_sale_channels(bot, channels)
         rub, _, promo_code = await shop.user_price(call.from_user.id, tariff)
-        _ensure_bank_min_amount(payments, provider, rub)
+        _ensure_bank_amount(payments, provider, rub)
         reused = await _reusable_external_invoice(
             db, call.from_user.id, provider=provider, rub=rub, channels=channels, urls=urls,
             tariff_id=tariff_id, duration_days=tariff['duration_days'], promo_code=promo_code, order_kind='tariff',
@@ -943,7 +959,7 @@ async def upgrade_external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop
         channels, urls = tariff_delivery(tariff)
         if channels:
             await validate_sale_channels(bot, channels)
-        _ensure_bank_min_amount(payments, provider, offer['rub'])
+        _ensure_bank_amount(payments, provider, offer['rub'])
         reused = await _reusable_external_invoice(
             db, call.from_user.id, provider=provider, rub=offer['rub'], channels=channels, urls=urls,
             tariff_id=tariff_id, duration_days=0, promo_code='', order_kind='upgrade',
@@ -1099,15 +1115,19 @@ async def check_payment(call: CallbackQuery, bot: Bot, shop: Shop, payments: Pay
                         'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».')
                 markup = kb((cb('🔓 Мои доступы', 'accesses', style='success'),), *perks)
         else:
-            text = (
-                '⏳ <b>Проверяем оплату</b>\n\n'
-                'Когда платёж подтвердится, бот сообщит об этом автоматически.'
-            )
             pending_rows = [(cb('🔄 Проверить ещё раз', f"check:{current['id']}", style='primary'),)]
-            if is_https_url(current.get('payment_url') or ''):
-                invoice_style = ('primary' if current['provider'] in ('2328', getattr(payments, 'bank_provider', None))
-                                 else None)
-                pending_rows.append((link('🔥 Открыть счёт для оплаты', current['payment_url'], style=invoice_style),))
+            closed_merchant = current['provider'] == 'merchant001' and (
+                current['status'] == 'expired' or current['expires_at'] <= now())
+            if closed_merchant:
+                text = ('⌛ <b>Срок счёта истёк</b>\n\nЕсли ты уже перевёл деньги, подожди подтверждения. '
+                        'Бот продолжит проверку автоматически.')
+            else:
+                text = ('⏳ <b>Проверяем оплату</b>\n\n'
+                        'Когда платёж подтвердится, бот сообщит об этом автоматически.')
+                if is_https_url(current.get('payment_url') or ''):
+                    is_bank = current['provider'] == '2328' or current['provider'] in getattr(payments, 'bank_adapters', {})
+                    invoice_style = 'primary' if is_bank else None
+                    pending_rows.append((link('🔥 Открыть счёт для оплаты', current['payment_url'], style=invoice_style),))
             markup = kb(*pending_rows)
     if markup and isinstance(call.message, Message) and call.message.rich_message:
         rich_markup = kb(*markup.inline_keyboard, (cb('‹ Назад', 'home'),))

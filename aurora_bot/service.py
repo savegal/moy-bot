@@ -1028,17 +1028,25 @@ class Shop:
             partner_available_at = None
             if provider != 'admin':
                 cfg_rows = con.execute(
-                    "SELECT key,value FROM settings WHERE key IN ('partner_sbp_fee_pct','partner_crypto_fee_pct','partner_stars_hold_days')"
+                    "SELECT key,value FROM settings WHERE key IN ("
+                    "'partner_sbp_fee_pct','partner_merchant001_fee_pct','partner_merchant001_hold_days',"
+                    "'partner_crypto_fee_pct','partner_stars_hold_days')"
                 ).fetchall()
                 cfg = {item['key']: item['value'] for item in cfg_rows}
                 if provider == 'stars':
                     hold_days = int(float(cfg.get('partner_stars_hold_days') or DEFAULT_SETTINGS['partner_stars_hold_days']))
                 else:
-                    fee_key = 'partner_crypto_fee_pct' if provider == 'cryptopay' else 'partner_sbp_fee_pct'
-                    fee_pct = max(0.0, min(95.0, float(cfg.get(fee_key) or DEFAULT_SETTINGS[fee_key])))
-                    net_rub = float((Decimal(row['amount_rub']) * (Decimal('100') - Decimal(str(fee_pct))) / Decimal('100')).quantize(
-                        Decimal('0.01'), rounding=ROUND_HALF_UP))
+                    fee_key = {'cryptopay': 'partner_crypto_fee_pct',
+                               'merchant001': 'partner_merchant001_fee_pct'}.get(provider, 'partner_sbp_fee_pct')
+                    commission = Decimal(cfg.get(fee_key) or DEFAULT_SETTINGS[fee_key])
+                    commission = max(Decimal(0), min(Decimal(95), commission))
+                    fee_pct = float(commission)
+                    net_rub = (Decimal(row['amount_rub']) * (100 - commission) / 100).quantize(
+                        Decimal('0.01'), rounding=ROUND_HALF_UP)
                     hold_days = 0
+                    if provider == 'merchant001':
+                        hold_key = 'partner_merchant001_hold_days'
+                        hold_days = int(cfg.get(hold_key) or DEFAULT_SETTINGS[hold_key])
                 if row['partner_id']:
                     partner = con.execute("SELECT share_pct,status FROM partners WHERE user_id=?",
                                           (row['partner_id'],)).fetchone()
@@ -1048,18 +1056,17 @@ class Shop:
                         if provider == 'stars':
                             partner_stars = int((Decimal(row['amount_stars']) * Decimal(partner_share_pct) / Decimal('100')).quantize(
                                 Decimal('1'), rounding=ROUND_HALF_UP))
-                            base_dt = (payment_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
-                            partner_available_at = (base_dt + timedelta(days=max(0, hold_days))).isoformat(timespec='seconds')
                         else:
-                            partner_rub = float((Decimal(str(net_rub)) * Decimal(partner_share_pct) / Decimal('100')).quantize(
+                            partner_rub = float((net_rub * partner_share_pct / 100).quantize(
                                 Decimal('0.01'), rounding=ROUND_HALF_UP))
-                            partner_available_at = paid_timestamp
+                        partner_available_at = (parse_date(paid_timestamp) + timedelta(days=max(0, hold_days))).isoformat(
+                            timespec='seconds')
             try:
                 con.execute('''UPDATE orders SET status='paid',paid_at=?,charge_id=?,
                     partner_id=?,partner_share_pct=?,fee_pct=?,net_rub=?,partner_rub=?,partner_stars=?,partner_available_at=?,
                     partner_alert_due_at=?
                     WHERE id=?''',
-                    (paid_timestamp, charge_id, eff_partner_id, partner_share_pct, fee_pct, net_rub,
+                    (paid_timestamp, charge_id, eff_partner_id, partner_share_pct, fee_pct, float(net_rub),
                      partner_rub, partner_stars, partner_available_at, now() if eff_partner_id else None, order_id))
             except sqlite3.IntegrityError as exc:
                 raise ShopError('Дублирующийся ID платежа.') from exc

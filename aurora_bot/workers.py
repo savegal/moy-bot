@@ -201,11 +201,11 @@ async def recover_crypto_invoices(db: Database, payments: Payments, crypto: Cryp
 async def reconcile_external(config: Config, db: Database, payments: Payments):
     # Disabling checkout must not interrupt reconciliation of already issued invoices.
     crypto = payments.crypto if payments.crypto.token else None
-    bank = getattr(payments, 'bank_provider', None)
+    banks = tuple(payments.bank_adapters) or (None,)
+    bank_slots = ','.join('?' for _ in banks)
     enabled = [name for name, active in (('cryptopay', crypto is not None), ('2328', config.gateway_configured))
                if active]
-    if bank:
-        enabled.append(bank)
+    enabled.extend(payments.bank_adapters)
     if not enabled:
         return
     placeholders = ','.join('?' for _ in enabled)
@@ -214,23 +214,27 @@ async def reconcile_external(config: Config, db: Database, payments: Payments):
         AND status IN ('pending','expired')
         AND (created_at>? OR (provider='2328' AND refund_requested_at IS NOT NULL))
         AND NOT (provider='cryptopay' AND refund_requested_at IS NOT NULL)
-        AND (external_id!='' OR provider='2328' OR (provider=? AND invoice_sending_at IS NOT NULL))
+        AND (external_id!='' OR provider='2328' OR (provider IN ({bank_slots}) AND invoice_sending_at IS NOT NULL))
         AND (reconcile_at IS NULL OR reconcile_at<=?)
         ORDER BY COALESCE(reconcile_at, created_at), id LIMIT 10""",
-        (*enabled, recent, bank, now()), many=True)
+        (*enabled, recent, *banks, now()), many=True)
     # A payment made before a long outage must still be recoverable. Keep a
     # separate, small archive batch so unpaid old invoices cannot starve new ones.
     rows += await db.read(f"""SELECT * FROM orders WHERE provider IN ({placeholders})
         AND status IN ('pending','expired') AND created_at<=? AND refund_requested_at IS NULL
         AND (external_id!='' OR (provider='2328' AND (payment_url!='' OR invoice_sending_at IS NOT NULL))
-             OR (provider=? AND invoice_sending_at IS NOT NULL))
+             OR (provider IN ({bank_slots}) AND invoice_sending_at IS NOT NULL))
         AND (reconcile_at IS NULL OR reconcile_at<=?)
-        ORDER BY COALESCE(reconcile_at,created_at),id LIMIT 2""", (*enabled, recent, bank, now()), many=True)
-    if config.gateway_configured or bank:
-        rows += await db.read("""SELECT * FROM orders WHERE provider IN (?,?) AND status='paid' AND external_id!=''
+        ORDER BY COALESCE(reconcile_at,created_at),id LIMIT 2""", (*enabled, recent, *banks, now()), many=True)
+    refund_providers = ['2328'] if config.gateway_configured else []
+    refund_providers.extend(name for name, adapter in payments.bank_adapters.items()
+                            if getattr(adapter, 'supports_refunds', True))
+    if refund_providers:
+        refund_slots = ','.join('?' for _ in refund_providers)
+        rows += await db.read(f"""SELECT * FROM orders WHERE provider IN ({refund_slots}) AND status='paid' AND external_id!=''
             AND (reconcile_at IS NULL OR reconcile_at<=?)
             ORDER BY refund_requested_at IS NULL, COALESCE(reconcile_at,paid_at),id LIMIT 5""",
-            ('2328' if config.gateway_configured else None, bank, now()), many=True)
+            (*refund_providers, now()), many=True)
 
     async def check(order):
         paid = order['status'] == 'paid'

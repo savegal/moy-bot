@@ -32,7 +32,7 @@ from .analytics import (
     storefront_conversion_summary, tariff_views_report, users_origin_summary, via_greeting_sql,
 )
 from .config import Config
-from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, reviews_visible
+from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, partner_settings, reviews_visible
 from .experiments import EXPERIMENT_DAYS, VARIANTS, change_experiment
 from .media_export import SCREEN_TITLES, export_project_media
 from .micro_offers import MICRO_FIELDS, micro_offer_text, micro_settings
@@ -43,7 +43,7 @@ from .owner_reports import (
 from .payments import GatewayError, Payments
 from .service import (
     MAX_DURATION_DAYS, Shop, ShopError, bind_order_channels, channels_of, parse_date, promo_discount_label, promo_has_discount,
-    tariff_delivery, tariff_tier_kind, telegram_links, upgrade_config, upgrade_settings,
+    tariff_delivery, tariff_tier_kind, telegram_links, upgrade_config,
 )
 from .access import AccessManager, validate_sale_channels
 from .greetings import inspect_channel
@@ -552,7 +552,7 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
                 ('💰 Твой итог до вывода', f"{fmt_money(pnl['owner_total_rub'])} ₽ · {fmt_rub(pnl['owner_total_stars'])} ⭐"),
                 ('≈ Эквивалент с учётом ⭐', f"~{fmt_rub(round(owner_eq))} ₽"),
                 ('🏦 Вся касса Net', f"{fmt_money(pnl['cash_net_rub'])} ₽ · {fmt_rub(pnl['cash_stars'])} ⭐"),
-                ('🧾 Долг партнёрам (всего)', f"{fmt_money(pnl['all_due_rub'])} ₽ · {fmt_rub(pnl['all_due_stars'])} ⭐"),
+                ('🧾 Долг партнёрам (всего)', f"{fmt_money(pnl['all_debt_rub'])} ₽ · {fmt_rub(pnl['all_debt_stars'])} ⭐"),
             ]
         else:
             pnl_heading = 'Партнёрский расчёт (Net / P&L)'
@@ -564,6 +564,8 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
             ]
         if pnl['all_hold_stars']:
             pnl_rows.append(('⏳ Stars в холде (всего)', f"{fmt_rub(pnl['all_hold_stars'])} ⭐"))
+        if pnl['all_hold_rub']:
+            pnl_rows.append(('⏳ Рубли в холде Merchant001', f"{fmt_money(pnl['all_hold_rub'])} ₽"))
         if cactus_pending:
             pnl_rows.append(('CactusPay по расчётной комиссии', f'{fmt_rub(cactus_pending)} оплат ждут сверки'))
         pnl_note = 'Доход показан до расходов на вывод.'
@@ -1754,26 +1756,42 @@ async def payment_settings_screen(target: Message | CallbackQuery, db: Database,
         if crypto.token else
         '⚪ выключен (требуется API-токен, кнопка скрыта)'
     )
-    bank = payments.bank_adapter
-    if bank is None:
-        bank_block = '<b>Карта РФ / СБП (CactusPay)</b> · ⚪ не настроена (укажите CACTUSPAY_TOKEN и PUBLIC_BASE_URL в .env)'
-    else:
-        if payments.bank_checkout_provider:
-            bank_status = '🟢 оплата включена (кнопка Карта РФ / СБП видна)'
+    bank_labels = {'cactuspay': 'CactusPay', 'merchant001': 'Merchant001'}
+    bank_lines = []
+    bank_tables = []
+    bank_buttons = []
+    settings = await partner_settings(db)
+    for provider, label in bank_labels.items():
+        adapter = payments.bank_adapters.get(provider)
+        if adapter is None:
+            status = f'⚪ нужен {provider.upper()}_TOKEN в .env'
         elif not payments.config.public_https_configured:
-            bank_status = '⚪ приём скрыт (нужен HTTPS PUBLIC_BASE_URL в .env)'
-        elif not payments.config.allow_external_methods:
-            bank_status = '⚪ приём выключен (ENABLE_EXTERNAL_PAYMENTS=0)'
+            status = '⚪ нужен HTTPS PUBLIC_BASE_URL в .env'
+        elif not adapter.checkout_enabled:
+            status = '⚪ приём выключен (ENABLE_EXTERNAL_PAYMENTS=0)'
+        elif payments.bank_checkout_provider == provider:
+            status = '🟢 оплата включена для новых счетов'
         else:
-            bank_status = '⚪ приём выключен в адаптере'
-        bank_block = (
-            f"<b>Карта РФ / СБП ({esc(bank.provider)})</b> · {bank_status}\n"
-            f"<code>/webhooks/payments/{esc(bank.provider)}</code> · путь для HTTPS-вебхука"
-        )
+            status = '⚪ в резерве'
+            bank_buttons.append(cb(f'Выбрать {label}', f'adm:bank:select:{provider}', style='primary'))
+        webhook_path = f'/webhooks/payments/{provider}'
+        bank_details = []
+        if adapter is not None and provider == 'merchant001':
+            config = payments.config
+            limits = f'{fmt_rub(config.merchant001_min_rub)}–{fmt_rub(config.merchant001_max_rub)} ₽'
+            commission = f"{settings['partner_merchant001_fee_pct']}%"
+            hold = f"{settings['partner_merchant001_hold_days']} дн. после подтверждения"
+            bank_details.extend((('Сумма счёта', limits), ('Комиссия в учёте', commission), ('Холд партнёра', hold)))
+        elif adapter is not None:
+            bank_details.append(('Комиссия в учёте', f"{settings['partner_sbp_fee_pct']}%"))
+        bank_lines.append(f'<b>{label}</b> · {status}\n' + ''.join(f'{key} · {esc(value)}\n' for key, value in bank_details)
+                          + f'<code>{webhook_path}</code>')
+        bank_tables.append(f'<h3>{label}</h3>' + rich_table([('Состояние', status), *bank_details, ('Вебхук', webhook_path)]))
+    bank_block = '\n\n'.join(bank_lines)
     text = (
         '<b>💰 Платежи</b>\n\n'
         '<b>Telegram Stars</b> · оплата цифрового доступа\n\n'
-        f"{bank_block}\n\n"
+        f"<b>Карта РФ / СБП</b>\n{bank_block}\n\n"
         f"<b>CryptoBot (Crypto Pay)</b> · {crypto_status}\n"
         f"Сеть · {'тестовая' if crypto.testnet else 'рабочая'}\n"
         '<code>/webhooks/cryptopay</code> · путь для HTTPS-вебхука'
@@ -1786,6 +1804,9 @@ async def payment_settings_screen(target: Message | CallbackQuery, db: Database,
         (cb('🔑 Рабочий токен Crypto Pay', 'adm:crypto:token:0'),),
         (cb('🧪 Тестовый токен Crypto Pay', 'adm:crypto:token:1'),),
     ]
+    if bank_buttons:
+        rows.insert(0, tuple(bank_buttons))
+    rows.insert(1, (cb('⚙️ Комиссии и холды', 'adm:prt:settings'),))
     if crypto.token:
         rows.append((
             cb('🧪 Проверить Crypto Pay', 'adm:crypto:check'),
@@ -1793,13 +1814,34 @@ async def payment_settings_screen(target: Message | CallbackQuery, db: Database,
             if payments.crypto_enabled else
             cb('🟢 Включить CryptoBot', 'adm:crypto:enable:1', style='success'),
         ))
-    await screen(target, text, reply_markup=kb(*rows),
-                 rich_markup=kb(*rows, (cb('‹ Назад', 'adm:home'),)))
+    rich = (
+        '<h2>💰 Платежи</h2><p>Карта РФ / СБП</p>' + ''.join(bank_tables)
+        + '<h3>Другие способы</h3>'
+        + rich_table([('Telegram Stars', 'Оплата цифрового доступа'), ('CryptoBot', crypto_status),
+                      ('Сеть CryptoBot', 'Тестовая' if crypto.testnet else 'Рабочая'),
+                      ('Вебхук CryptoBot', '/webhooks/cryptopay')])
+    )
+    if notice:
+        rich += rich_paragraphs(notice)
+    rows.append((cb('‹ Назад', 'adm:home'),))
+    await screen(target, text, reply_markup=kb(*rows), rich_html=rich)
 
 
 @router.callback_query(F.data == 'adm:payments')
 async def payment_settings(call: CallbackQuery, db: Database, payments: Payments):
     await call.answer()
+    await payment_settings_screen(call, db, payments)
+
+
+@router.callback_query(F.data.regexp(r'^adm:bank:select:(cactuspay|merchant001)$'))
+async def select_bank_checkout(call: CallbackQuery, db: Database, payments: Payments):
+    provider = call.data.rsplit(':', 1)[1]
+    try:
+        await payments.configure_bank(provider)
+    except GatewayError as exc:
+        return await call.answer(str(exc), show_alert=True)
+    await call.answer('Касса для новых счетов изменена.')
+    await db.audit(call.from_user.id, 'bank_checkout_selected', provider)
     await payment_settings_screen(call, db, payments)
 
 
@@ -3358,6 +3400,9 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
                      f"<b>≈ {fmt_money(order['net_rub'])} ₽</b>\n")
             if order['status'] == 'paid' and not order['refund_requested_at']:
                 rows.append((cb('💱 Сверить зачисление', f'adm:cactuscredit:{order_id}', style='primary'),))
+    elif order['provider'] == 'merchant001' and order['paid_at']:
+        text += (f"Расчётная комиссия Merchant001 · <b>{order['fee_pct']:g}%</b>\n"
+                 f"После комиссии · <b>≈ {fmt_money(order['net_rub'])} ₽</b>\n")
     if order['promo_code']:
         text += f"Промокод <code>{esc(order['promo_code'])}</code>\n"
     if order['greeting_event_id']:
@@ -3371,6 +3416,8 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
         share_str = (f"{order['partner_stars']} ⭐" if order['provider'] == 'stars'
                      else f"{fmt_money(order.get('partner_rub') or 0)} ₽ (Net {fmt_money(order.get('net_rub') or 0)} ₽)")
         text += f"Партнёр · <b>{pname}</b> ({order.get('partner_share_pct') or 0}% → {share_str})\n"
+        if order['provider'] == 'merchant001' and (order['partner_available_at'] or '') > now():
+            text += f"Доля доступна с {short_date(order['partner_available_at'])}\n"
     links = [cb('👤 Покупатель', f"adm:user:{order['user_id']}")]
     if order.get('partner_id'):
         links.append(cb('🤝 Партнёр', f"adm:prt:card:{order['partner_id']}:7"))

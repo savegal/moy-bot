@@ -466,6 +466,8 @@ DEFAULT_SETTINGS = {
     ),
     'partners_visible': '1',
     'partner_sbp_fee_pct': '14',
+    'partner_merchant001_fee_pct': '12',
+    'partner_merchant001_hold_days': '1',
     'partner_crypto_fee_pct': '3',
     'partner_stars_hold_days': '21',
     'partner_min_payout_rub': '5000',
@@ -2237,17 +2239,12 @@ async def partners_visible(db: Database) -> bool:
 
 
 async def partner_settings(db: Database) -> dict[str, str]:
-    rows = await db.read(
-        "SELECT key,value FROM settings WHERE key IN ("
-        "'partners_visible','partner_sbp_fee_pct','partner_crypto_fee_pct',"
-        "'partner_stars_hold_days','partner_min_payout_rub','partner_star_usd','partner_usd_rub')",
-        many=True,
+    keys = (
+        'partners_visible', 'partner_sbp_fee_pct', 'partner_merchant001_fee_pct',
+        'partner_merchant001_hold_days', 'partner_crypto_fee_pct', 'partner_stars_hold_days',
+        'partner_min_payout_rub', 'partner_star_usd', 'partner_usd_rub',
     )
+    slots = ','.join('?' for _ in keys)
+    rows = await db.read(f'SELECT key,value FROM settings WHERE key IN ({slots})', keys, many=True)
     values = {row['key']: row['value'] for row in rows}
-    return {
-        key: values.get(key) or DEFAULT_SETTINGS[key]
-        for key in (
-            'partners_visible', 'partner_sbp_fee_pct', 'partner_crypto_fee_pct',
-            'partner_stars_hold_days', 'partner_min_payout_rub', 'partner_star_usd', 'partner_usd_rub',
-        )
-    }
+    return {key: values.get(key) or DEFAULT_SETTINGS[key] for key in keys}

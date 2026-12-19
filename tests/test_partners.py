@@ -16,7 +16,6 @@ from aiogram.methods.base import TelegramMethod
 from aiogram.types import (
     CallbackQuery,
     Chat,
-    ChatInviteLink,
     ChatJoinRequest,
     ChatMemberAdministrator,
     ChatMemberMember,
@@ -33,7 +32,7 @@ from aurora_bot.access import AccessManager
 from aurora_bot.alerts import dispatch_partner_purchase_alerts
 from aurora_bot.analytics import acquisition_summary, owner_pnl_summary, partner_balance, partner_dashboard_stats
 from aurora_bot.config import Config
-from aurora_bot.db import DEFAULT_SETTINGS, Database, in_seconds, now, partner_settings, partners_visible
+from aurora_bot.db import Database, in_seconds, now, partner_settings, partners_visible
 from aurora_bot.greetings import greet_request, observe_channel
 from aurora_bot.service import Shop
 
@@ -796,7 +795,7 @@ class TestPartnerAccountingAttributionAndPnL(unittest.IsolatedAsyncioTestCase):
 
         # Check admin stats Rich output & source tabs!
         await self.app.click(ADMIN_ID, 'adm:stats:30:all')
-        self.assertIn('ТВОЙ ЧИСТЫЙ ИТОГ', self.app.latest_message(ADMIN_ID).text)
+        self.assertIn('<td>💰 Твой итог до вывода</td>', self.app.latest_message(ADMIN_ID).text)
         await self.app.click(ADMIN_ID, 'adm:stats:30:owner')
         self.assertIn('Мой трафик', self.app.latest_message(ADMIN_ID).text)
         await self.app.click(ADMIN_ID, 'adm:prt:report:30')

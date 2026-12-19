@@ -23,7 +23,7 @@ from .analytics import (
     product_sales,
 )
 from .config import Config
-from .db import DEFAULT_PROJECT_NAME, PAID_CHANNEL_SQL, Database, now, partner_settings, partners_visible
+from .db import PAID_CHANNEL_SQL, Database, now, partner_settings, partners_visible
 from .greetings import WELCOME_CHAT_TYPES
 from .ui import cb, esc, fmt_money, fmt_rub, is_menu_navigation_text, kb, link, rich_paragraphs, rich_table, send_section
 
@@ -635,9 +635,11 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
     bal_rows = [
         ('Доступно ₽', f"{fmt_money(bal['available_rub'])} ₽"),
         ('Доступно ⭐', f"{fmt_rub(bal['available_stars'])} ⭐ ({_stars_usd_text(bal['available_stars'], star_usd)})"),
-        (f'В холде ({hold_days} д.)', f"{fmt_rub(bal['hold_stars'])} ⭐ ({_stars_usd_text(bal['hold_stars'], star_usd)})"),
+        (f'Stars в холде ({hold_days} д.)', f"{fmt_rub(bal['hold_stars'])} ⭐ ({_stars_usd_text(bal['hold_stars'], star_usd)})"),
         ('Выплачено всего', f"{fmt_money(bal['paid_rub'])} ₽ · {fmt_rub(bal['paid_stars'])} ⭐"),
     ]
+    if bal['hold_rub']:
+        bal_rows.insert(1, ('Рубли в холде', f"{fmt_money(bal['hold_rub'])} ₽"))
     if bal['open_request']:
         bal_rows.append(('Статус запроса', '⏳ Открыт запрос на выплату'))
 
@@ -646,9 +648,9 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
     text = (
         f"📊 <b>Кабинет партнёра · {title}</b>\n"
         f"Ставка: <b>{share}%</b> · Каналов: <b>{len(channels)}</b> · Период: <b>{p_title}</b>\n\n"
-        f"<b>Воронка по вашим каналам</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in funnel_rows) + "\n\n"
-        f"<b>Финансы за период (Net)</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in fin_rows) + "\n\n"
-        f"<b>Баланс к выплате (всё время)</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in bal_rows) + "\n\n"
+        "<b>Воронка по вашим каналам</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in funnel_rows) + "\n\n"
+        "<b>Финансы за период (Net)</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in fin_rows) + "\n\n"
+        "<b>Баланс к выплате (всё время)</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in bal_rows) + "\n\n"
         "<i>Данные обновляются онлайн. Возвраты исключены автоматически.</i>"
     )
     rich = (
@@ -997,8 +999,11 @@ def _payout_request_error(bal: dict, cfg: dict) -> str:
     min_rub = float(cfg['partner_min_payout_rub'] or 0)
     avail_eq_rub = bal['available_rub'] + bal['available_stars'] * star_usd * usd_rub
     if avail_eq_rub <= 0 or avail_eq_rub + 1e-6 < min_rub:
-        return (f"Доступно к выплате: {fmt_money(bal['available_rub'])} ₽ и {fmt_rub(bal['available_stars'])} ⭐. "
+        note = (f"Доступно к выплате: {fmt_money(bal['available_rub'])} ₽ и {fmt_rub(bal['available_stars'])} ⭐. "
                 f"Минимальный порог запроса: {fmt_rub(min_rub)} ₽.")
+        if bal.get('hold_rub'):
+            note += f" В холде · {fmt_money(bal['hold_rub'])} ₽."
+        return note
     return ''
 
 

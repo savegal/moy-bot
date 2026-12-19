@@ -58,6 +58,9 @@ class Config:
     gateway_2328_url: str = ''
     cactuspay_token: str = ''
     cactuspay_url: str = ''
+    merchant001_token: str = ''
+    merchant001_min_rub: int = 100
+    merchant001_max_rub: int = 10_000
 
     @property
     def crypto_enabled(self) -> bool:
@@ -82,6 +85,10 @@ class Config:
     @property
     def cactuspay_enabled(self) -> bool:
         return self.allow_external_methods and self.cactuspay_configured and self.public_https_configured
+
+    @property
+    def merchant001_enabled(self) -> bool:
+        return self.allow_external_methods and bool(self.merchant001_token) and self.public_https_configured
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -119,6 +126,13 @@ class Config:
         cactuspay_url = os.getenv('CACTUSPAY_URL', '').strip().rstrip('/')
         if cactuspay_url and not _https_base_url(cactuspay_url):
             raise ValueError('CACTUSPAY_URL должен быть корректным HTTPS URL')
+        try:
+            merchant_min = int(os.getenv('MERCHANT001_MIN_RUB', '100'))
+            merchant_max = int(os.getenv('MERCHANT001_MAX_RUB', '10000'))
+        except ValueError:
+            raise ValueError('Лимиты Merchant001 должны быть целыми числами в рублях') from None
+        if not 0 < merchant_min <= merchant_max:
+            raise ValueError('Укажи положительные лимиты Merchant001: минимум не больше максимума')
         return cls(
             token=token, admin_ids=ids,
             db_path=str(db_path.resolve()),
@@ -134,4 +148,7 @@ class Config:
             gateway_2328_url=gateway_url,
             cactuspay_token=os.getenv('CACTUSPAY_TOKEN', '').strip(),
             cactuspay_url=cactuspay_url,
+            merchant001_token=os.getenv('MERCHANT001_TOKEN', '').strip(),
+            merchant001_min_rub=merchant_min,
+            merchant001_max_rub=merchant_max,
         )

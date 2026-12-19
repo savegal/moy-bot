@@ -20,8 +20,8 @@ def make_app(config: Config, shop: Shop, payments: Payments):
 
     @routes.post(r'/webhooks/payments/{provider:[a-z][a-z0-9_]*}')
     async def bank_webhook(request):
-        adapter = payments.bank_adapter
-        if adapter is None or adapter.provider != request.match_info['provider']:
+        adapter = payments.bank_adapters.get(request.match_info['provider'])
+        if adapter is None:
             raise web.HTTPNotFound()
         try:
             notice = adapter.authenticate_webhook(await request.read(), request.headers)
@@ -30,7 +30,11 @@ def make_app(config: Config, shop: Shop, payments: Payments):
         except (ValueError, UnicodeError):
             raise web.HTTPBadRequest() from None
         if notice is not None:
-            order = await shop.order(notice.order_id)
+            if notice.order_id is not None:
+                order = await shop.order(notice.order_id)
+            else:
+                order = await shop.db.read('SELECT * FROM orders WHERE provider=? AND external_id=?',
+                                           (adapter.provider, notice.external_id))
             if order and order['provider'] == adapter.provider:
                 if not notice.external_id or order['external_id'] not in ('', notice.external_id):
                     raise web.HTTPBadRequest()

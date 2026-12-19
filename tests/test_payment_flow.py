@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -9,7 +10,9 @@ from time import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -20,8 +23,9 @@ from aiogram.types import BufferedInputFile, CopyTextButton, InlineKeyboardButto
 from aurora_bot.access import AccessManager
 from aurora_bot.alerts import dispatch_cold_start_nudges
 from aurora_bot.analytics import (
-    acquisition_summary, campaign_delivered, campaign_summary, funnel_summary, payment_breakdown,
-    prepare_campaign, product_sales, record_engagement, record_invoice_failure, storefront_conversion_summary,
+    acquisition_summary, campaign_delivered, campaign_summary, funnel_summary, owner_pnl_summary, partner_balance,
+    partners_report, payment_breakdown, prepare_campaign, product_sales, record_engagement, record_invoice_failure,
+    storefront_conversion_summary,
 )
 from aurora_bot.config import Config
 from aurora_bot.db import Database, in_seconds, now
@@ -276,6 +280,169 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.shop.order(order['id']))['status'], 'refunded')
         expired = await self.db.read('SELECT expires_at FROM purchases WHERE id=?', (purchase['id'],))
         self.assertLessEqual(expired['expires_at'], now())
+
+    async def test_merchant001_checkout_and_webhook_after_switching_back_to_cactuspay(self):
+        self.config = replace(self.config, cactuspay_token='cactus-test', merchant001_token='merchant-test')
+        self.payments = Payments(self.config, self.shop)
+        self.addAsyncCleanup(self.payments.close)
+        self.start_dispatcher()
+        await self.db.execute('UPDATE tariffs SET rub=900 WHERE id=1')
+        await self.db.set_setting('partner_sbp_fee_pct', '20')
+        partner_id = 505
+        await self.db.register(partner_id)
+        await self.db.execute('INSERT INTO partners(user_id,project_name,share_pct,created_at) VALUES(?,?,?,?)',
+                              (partner_id, 'Тестовый партнёр', 80, now()))
+        external_id = str(uuid4())
+        checkout_url = 'https://merchant.example/checkout'
+        transaction = {
+            'id': external_id, 'status': 'CREATED', 'paymentUrl': checkout_url,
+            'pricing': {'local': {'amount': '900.00', 'currency': 'RUB'}},
+        }
+        requests = []
+
+        async def create(request):
+            self.assertEqual(request.headers['Authorization'], 'Bearer merchant-test')
+            payload = await request.json()
+            requests.append(payload)
+            self.assertEqual(payload['pricing']['local'], {'amount': 900, 'currency': 'RUB'})
+            self.assertEqual(payload['selectedProvider'], {'method': 'ALL'})
+            self.assertRegex(payload['clientId'], r'^[a-f0-9]{64}$')
+            self.assertEqual(payload['callbackUrl'], 'https://shop.example/webhooks/payments/merchant001')
+            transaction['invoiceId'] = payload['invoiceId']
+            return web.json_response(transaction, status=201)
+
+        async def get_status(request):
+            self.assertEqual(request.headers['Authorization'], 'Bearer merchant-test')
+            return web.json_response({'transaction': transaction})
+
+        api = web.Application()
+        api.router.add_post('/v1/transaction/merchant', create)
+        api.router.add_get(f'/v1/transaction/merchant/{external_id}', get_status)
+        adapter = self.payments.bank_adapters['merchant001']
+
+        await self.click(202, 'adm:bank:select:merchant001')
+        self.assertEqual(self.payments.bank_checkout_provider, 'cactuspay')
+        await self.click(99, 'adm:bank:select:merchant001')
+        self.assertEqual(self.payments.bank_checkout_provider, 'merchant001')
+        panel = self.session.for_method('sendMessage')[-1]
+        self.assertIn('Комиссия в учёте · 12%', panel.text)
+        self.assertIn('Комиссия в учёте · 20%', panel.text)
+        self.assertIn('Холд партнёра · 1 дн.', panel.text)
+        self.session.rich_supported = True
+        await self.click(99, 'adm:payments', native=True)
+        rich_panel = self.session.for_method('sendRichMessage')[-1].rich_message.html
+        self.assertIn('<h3>Merchant001</h3>', rich_panel)
+        self.assertIn('<td>Комиссия в учёте</td><td><b>12%</b></td>', rich_panel)
+        self.session.rich_supported = False
+        restarted = Payments(self.config, Shop(self.db))
+        await restarted.load_bank_selection()
+        self.assertEqual(restarted.bank_checkout_provider, 'merchant001')
+        await self.click(202, 'pay_options:1')
+        self.assertEqual(self.session.for_method('sendMessage')[-1].reply_markup.inline_keyboard[0][0].callback_data,
+                         'ext_pay:merchant001:1')
+
+        async with TestServer(api) as merchant_api:
+            adapter.URL = str(merchant_api.make_url('/')).rstrip('/')
+            for _ in range(2):
+                await self.click(202, 'ext_pay:merchant001:1')
+                last_card = self.session.for_method('sendMessage')[-1]
+                self.assertEqual(last_card.reply_markup.inline_keyboard[0][0].url, checkout_url)
+                self.assertEqual(last_card.reply_markup.inline_keyboard[0][0].text, '💳 Открыть счёт')
+                self.assertIn('Способ оплаты · <b>Карта РФ / СБП</b>', last_card.text)
+                self.assertIn('Сумма к оплате · <b>900 ₽</b>', last_card.text)
+                self.assertIn('На странице оплаты', last_card.text)
+                self.assertNotIn('Merchant001', last_card.text)
+            self.session.rich_supported = True
+            await self.click(202, 'ext_pay:merchant001:1')
+            rich_invoice = self.session.for_method('sendRichMessage')[-1]
+            self.assertIn('<td>Способ оплаты</td><td><b>Карта РФ / СБП</b></td>', rich_invoice.rich_message.html)
+            self.assertNotIn('Merchant001', rich_invoice.rich_message.html)
+            self.assertEqual(rich_invoice.reply_markup.inline_keyboard[0][0].text, '💳 Открыть счёт')
+            self.session.rich_supported = False
+            self.assertEqual(len(requests), 1)
+            order_id = requests[0]['invoiceId']
+            await self.db.execute('UPDATE orders SET partner_id=? WHERE id=?', (partner_id, order_id))
+
+            await self.click(99, 'adm:bank:select:cactuspay')
+            self.assertEqual(self.payments.bank_checkout_provider, 'cactuspay')
+            expires_at = in_seconds(-5)
+            transaction.update(status='PENDING', expiresAt=expires_at)
+            await self.click(202, f'check:{order_id}')
+            expired_card = self.session.for_method('sendMessage')[-1]
+            self.assertIn('Срок счёта истёк', expired_card.text)
+            self.assertFalse(any(button.url for row in expired_card.reply_markup.inline_keyboard for button in row))
+            self.assertEqual((await self.shop.order(order_id))['expires_at'], expires_at)
+
+            event = {'status': 'CONFIRMED', 'transaction': {'id': external_id, 'status': 'CONFIRMED'}}
+            signature = hashlib.sha256(f'{external_id}merchant-test'.encode()).hexdigest()
+            async with TestClient(TestServer(make_app(self.config, self.shop, self.payments))) as client:
+                route = '/webhooks/payments/merchant001'
+                self.assertEqual((await client.post(route, json=event)).status, 401)
+                transaction['status'] = 'PAID'
+                headers = {'X-Signature': signature}
+                self.assertEqual((await client.post(route, json=event, headers=headers)).status, 503)
+                transaction['status'] = 'CONFIRMED'
+                transaction['pricing']['local']['amount'] = '899.00'
+                self.assertEqual((await client.post(route, json=event, headers=headers)).status, 503)
+                self.assertEqual((await self.shop.order(order_id))['status'], 'pending')
+                transaction['pricing']['local']['amount'] = '900.00'
+                for _ in range(2):
+                    self.assertEqual((await client.post(route, json=event, headers=headers)).status, 200)
+
+        order = await self.shop.order(order_id)
+        self.assertEqual((order['status'], order['fee_pct'], order['net_rub'], order['partner_rub']),
+                         ('paid', 12.0, 792.0, 633.6))
+        self.assertEqual(datetime.fromisoformat(order['partner_available_at']) - datetime.fromisoformat(order['paid_at']),
+                         timedelta(days=1))
+        self.assertEqual(len(await self.shop.purchases(202)), 1)
+        balance = await partner_balance(self.db, partner_id)
+        self.assertEqual((balance['earned_rub'], balance['hold_rub'], balance['available_rub']), (633.6, 633.6, 0.0))
+        pnl = await owner_pnl_summary(self.db, None)
+        self.assertEqual((pnl['partners_net_rub'], pnl['owner_from_partners_rub'], pnl['all_hold_rub'],
+                          pnl['all_due_rub'], pnl['all_debt_rub']), (792.0, 158.4, 633.6, 0.0, 633.6))
+        [report] = await partners_report(self.db, None)
+        self.assertEqual((report['hold_rub'], report['due_rub']), (633.6, 0.0))
+        await self.db.set_setting('partner_merchant001_fee_pct', '10')
+        with patch('aurora_bot.analytics.now', return_value=order['partner_available_at']):
+            balance = await partner_balance(self.db, partner_id)
+            pnl = await owner_pnl_summary(self.db, None)
+        self.assertEqual((balance['hold_rub'], balance['available_rub']), (0.0, 633.6))
+        self.assertEqual((pnl['partners_net_rub'], pnl['all_hold_rub'], pnl['all_due_rub']), (792.0, 0.0, 633.6))
+
+    async def test_merchant001_worker_recovers_by_invoice_id_without_retrying_creation(self):
+        self.config = replace(self.config, cactuspay_token='cactus-test', merchant001_token='merchant-test')
+        self.payments = Payments(self.config, self.shop)
+        await self.payments.configure_bank('merchant001')
+        await self.db.register(202)
+        order = await self.shop.create_order(202, 1, 'merchant001')
+        adapter = self.payments.bank_adapters['merchant001']
+        with patch.object(adapter, 'api', new_callable=AsyncMock) as api:
+            api.side_effect = GatewayUnavailable()
+            with self.assertRaises(GatewayUnavailable):
+                await self.payments.create_external(order)
+            self.assertTrue((await self.shop.order(order['id']))['invoice_sending_at'])
+
+            provider_id = str(uuid4())
+            api.reset_mock(side_effect=True)
+            api.return_value = {
+                'id': provider_id, 'invoiceId': order['id'], 'status': 'CREATED',
+                'pricing': {'local': {'amount': order['amount_rub'], 'currency': 'RUB'}},
+            }
+            with self.assertRaises(GatewayUnavailable):
+                await self.payments.create_external(order)
+            api.assert_awaited_once_with('GET', f'/v1/transaction/merchant/invoiceid/{order["id"]}')
+            self.assertEqual((await self.shop.order(order['id']))['status'], 'pending')
+
+            await self.payments.configure_bank('cactuspay')
+            api.reset_mock(side_effect=True)
+            api.return_value = {
+                'id': provider_id, 'invoiceId': order['id'], 'status': 'CONFIRMED',
+                'pricing': {'local': {'amount': order['amount_rub'], 'currency': 'RUB'}},
+            }
+            await reconcile_external(self.config, self.db, self.payments)
+            api.assert_awaited_once_with('GET', f'/v1/transaction/merchant/invoiceid/{order["id"]}')
+        self.assertEqual((await self.shop.order(order['id']))['status'], 'paid')
+        self.assertEqual(len(await self.shop.purchases(202)), 1)
 
     async def test_forwarded_channel_binding_and_join_with_shared_link(self):
         self.start_dispatcher()

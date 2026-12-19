@@ -83,6 +83,7 @@ async def main():
     await db.init()
     shop=Shop(db)
     payments=Payments(config,shop)
+    await payments.load_bank_selection()
     access=AccessManager(db,shop)
     bot = build_bot(config)
     welcome_delivery = WelcomeDelivery()
