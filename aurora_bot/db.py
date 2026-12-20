@@ -24,6 +24,7 @@ def _paid_channel_exists_sql(chat_ref: str, pattern_ref: str) -> str:
     return (
         f'SELECT 1 FROM grants WHERE chat_id={chat_ref}'
         f' UNION ALL SELECT 1 FROM product_channel_links WHERE chat_id={chat_ref}'
+        f' UNION ALL SELECT 1 FROM tariff_channel_links WHERE chat_id={chat_ref}'
         ' UNION ALL SELECT 1 FROM tariffs'
         f" WHERE ',' || replace(replace(channel_ids, ' ', ''), char(10), ',') || ',' LIKE {pattern_ref}"
         f' UNION ALL SELECT 1 FROM paid_order_channels WHERE chat_id={chat_ref} LIMIT 1'
@@ -127,6 +128,13 @@ CREATE TABLE IF NOT EXISTS welcome_channels(
 CREATE TABLE IF NOT EXISTS product_channel_links(
  chat_id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS tariff_channel_links(
+ tariff_id INTEGER NOT NULL REFERENCES tariffs(id) ON DELETE CASCADE,
+ chat_id INTEGER NOT NULL, url TEXT, retired_at TEXT,
+ PRIMARY KEY(tariff_id,chat_id)
+);
+CREATE INDEX IF NOT EXISTS tariff_channel_links_chat ON tariff_channel_links(chat_id);
+CREATE INDEX IF NOT EXISTS tariff_channel_links_url ON tariff_channel_links(url);
 CREATE TABLE IF NOT EXISTS campaign_touches(
  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
  campaign TEXT NOT NULL, prepared_at TEXT NOT NULL, sent_at TEXT, clicked_at TEXT
@@ -222,6 +230,12 @@ CREATE INDEX IF NOT EXISTS grants_chat ON grants(chat_id);
 CREATE TABLE IF NOT EXISTS corrected_access_links(
  grant_id INTEGER PRIMARY KEY REFERENCES grants(id), url TEXT NOT NULL
 );
+CREATE VIEW IF NOT EXISTS grant_delivery_links AS
+ SELECT g.id AS grant_id, COALESCE(c.url,t.url,l.url) AS url
+ FROM grants g JOIN purchases p ON p.id=g.purchase_id
+ LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+ LEFT JOIN tariff_channel_links t ON t.tariff_id=p.tariff_id AND t.chat_id=g.chat_id
+ LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id;
 CREATE TABLE IF NOT EXISTS access_link_reports(
  id INTEGER PRIMARY KEY, grant_id INTEGER NOT NULL REFERENCES grants(id),
  observed_chat_id INTEGER NOT NULL, created_at TEXT NOT NULL, corrected_at TEXT,
@@ -2166,7 +2180,7 @@ class Database:
         return (await self.setting('project_name') or {}).get('value') or DEFAULT_PROJECT_NAME
 
     async def paid_channel(self, chat_id: int) -> bool:
-        return bool(await self.read(PAID_CHANNEL_SQL, (chat_id, chat_id, f'%,{chat_id},%', chat_id)))
+        return bool(await self.read(PAID_CHANNEL_SQL, (chat_id, chat_id, chat_id, f'%,{chat_id},%', chat_id)))
 
     async def owner_acquisition_requests(self, requested_since: int) -> int:
         result = await self.read(f"""SELECT COUNT(DISTINCT e.user_id) AS requests FROM greeting_events e

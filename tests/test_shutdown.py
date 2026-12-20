@@ -5,7 +5,7 @@ from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -13,6 +13,8 @@ from aiogram.methods import CopyMessages, SendMessage, SendPhoto, SendRichMessag
 from aiogram.types import InputRichMessage, User
 
 from aurora_bot.config import Config
+from aurora_bot.db import Database
+from aurora_bot.deployment import automatic_deployment_revision, notify_admins_of_deployment
 from main import build_bot, main, poll_until_stopped
 
 
@@ -35,6 +37,28 @@ class OfflineSession(AiohttpSession):
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deployment_notice_requires_an_active_updater_and_is_sent_once_per_admin(self):
+        revision = 'a' * 40
+        with patch.dict('os.environ', {'INVOCATION_ID': 'fixture'}), \
+                patch('aurora_bot.deployment.subprocess.check_output', return_value='inactive\n') as command:
+            self.assertIsNone(automatic_deployment_revision())
+            command.assert_called_once()
+            command.side_effect = ['activating\n', f'{revision}\n{"b" * 40}\n']
+            self.assertIsNone(automatic_deployment_revision())
+            command.side_effect = ['activating\n', f'{revision}\n{revision}\n']
+            self.assertEqual(automatic_deployment_revision(), revision)
+
+        with TemporaryDirectory() as temp:
+            db = Database(str(Path(temp) / 'bot.sqlite3'))
+            await db.init()
+            bot = AsyncMock()
+            admins = frozenset({98, 99})
+            await notify_admins_of_deployment(bot, db, admins, revision)
+            await notify_admins_of_deployment(bot, db, admins, revision)
+            self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [98, 99])
+            self.assertIn('автоматически перезапустился', bot.send_message.await_args.args[1])
+            self.assertIn(revision, bot.send_message.await_args.args[1])
+
     async def test_occupied_http_port_has_a_clear_startup_error(self):
         with TemporaryDirectory() as temp, socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))

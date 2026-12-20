@@ -14,6 +14,7 @@ from aiogram.types import Update
 
 from aurora_bot.config import Config
 from aurora_bot.db import Database
+from aurora_bot.deployment import automatic_deployment_revision, notify_admins_of_deployment
 from aurora_bot.service import Shop
 from aurora_bot.payments import Payments
 from aurora_bot.access import AccessManager
@@ -79,6 +80,7 @@ async def poll_until_stopped(dp: Dispatcher, bot: Bot):
 async def main():
     logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s %(message)s',level=logging.INFO)
     config=Config.from_env()
+    deployed_revision = await asyncio.to_thread(automatic_deployment_revision)
     db=Database(config.db_path)
     await db.init()
     shop=Shop(db)
@@ -115,6 +117,9 @@ async def main():
         ]
         workers = [asyncio.create_task(run_periodically(*job), name=job[0]) for job in jobs]
         workers.append(asyncio.create_task(welcome_delivery.run(bot, db), name='welcome_deliveries'))
+        if deployed_revision:
+            workers.append(asyncio.create_task(
+                notify_admins_of_deployment(bot, db, config.admin_ids, deployed_revision), name='deployment_notice'))
         await poll_until_stopped(dp, bot)
     finally:
         for worker in workers:

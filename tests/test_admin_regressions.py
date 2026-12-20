@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import SendMediaGroup, SendPhoto
-from aiogram.types import Update
+from aiogram.types import Chat, MessageOriginChannel, Update
 
 from aurora_bot import handlers_admin as admin
 from aurora_bot import handlers_user as public
@@ -57,6 +58,13 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     def call(self, data):
         return NS(data=data, from_user=NS(id=99), message=self.message(), answer=AsyncMock())
+
+    def channel_post(self, chat_id: int):
+        message = self.message()
+        message.forward_origin = MessageOriginChannel(
+            date=datetime.now(timezone.utc), chat=Chat(id=chat_id, type='channel', title='Новый канал'), message_id=7,
+        )
+        return message
 
     async def paid(self):
         order = await self.shop.create_order(101, 1, 'stars')
@@ -354,32 +362,45 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         order, purchase = await self.paid()
         await self.db.register(202)
         pending = await self.shop.create_order(202, 1, 'stars')
+        await self.db.execute("INSERT INTO product_channel_links VALUES(-100222,'https://t.me/+OtherProduct')")
+        new_url = 'https://t.me/+NewChannel'
         bot = NS(
             id=123, get_chat=AsyncMock(return_value=NS(type='channel', username=None, active_usernames=[])),
             get_chat_member=AsyncMock(return_value=NS(status='administrator', can_invite_users=True,
                                                      can_restrict_members=True)),
-            create_chat_invite_link=AsyncMock(return_value=NS(invite_link='https://t.me/+NewChannel')),
-            send_message=AsyncMock(),
+            create_chat_invite_link=AsyncMock(), send_message=AsyncMock(), ban_chat_member=AsyncMock(),
         )
         with patch.object(admin, 'screen', new_callable=AsyncMock) as screen:
             await admin.delivery_replace_start(self.call('adm:dreplace:1'), self.state, self.shop, self.db)
             source = screen.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
-            await admin.delivery_replace_pick(self.call(source), self.state, bot)
-            message = self.message('-100222')
-            message.forward_origin = None
-            await admin.delivery_replace_input(message, self.state, bot)
-            apply = screen.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
+            await admin.delivery_replace_pick(self.call(source), self.state)
+            self.assertIn('шаг 1 из 2', screen.await_args.args[1])
+            message = self.message(new_url)
+            await admin.delivery_replace_input(message, self.state, bot, self.shop)
+            self.assertIn('шаг 2 из 2', message.answer.await_args.args[0])
             self.assertEqual((await self.shop.get_tariff(1))['channel_ids'], '-100111,-100333')
-            await admin.delivery_replace_apply(self.call(apply), self.state, bot, self.shop)
-            await admin.delivery_replace_apply(self.call(apply), self.state, bot, self.shop)
-        bot.create_chat_invite_link.assert_awaited_once()
-        self.assertTrue(bot.create_chat_invite_link.await_args.kwargs['creates_join_request'])
+            bot.get_chat_member.return_value.can_restrict_members = False
+            post = self.channel_post(-100222)
+            await admin.delivery_replace_input(post, self.state, bot, self.shop)
+            self.assertIn('права', post.answer.await_args.args[0])
+            self.assertEqual((await self.shop.get_tariff(1))['channel_ids'], '-100111,-100333')
+            bot.get_chat_member.return_value.can_restrict_members = True
+            await admin.delivery_replace_input(post, self.state, bot, self.shop)
+            self.assertIn('Ссылка сохранена', screen.await_args.args[1])
+            await admin.tariff_delivery_preview(self.call('adm:dpreview:1'), self.shop, self.db)
+            self.assertIn('Оплата подтверждена', screen.await_args.args[1])
+            rows = screen.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertIn(new_url, [button.url for row in rows for button in row])
+            self.assertTrue(any(button.callback_data == 'adm:deliverypreviewinfo' for row in rows for button in row))
+        bot.create_chat_invite_link.assert_not_awaited()
         self.assertEqual((await self.shop.get_tariff(1))['channel_ids'], '-100222,-100333')
         self.assertEqual((await self.shop.purchases(101))[0]['expires_at'], purchase['expires_at'])
         self.assertEqual((await self.shop.order(order['id']))['amount_stars'], order['amount_stars'])
         grants = await self.shop.purchase_grants(purchase['id'])
         self.assertEqual({g['chat_id'] for g in grants}, {-100222, -100333})
-        self.assertEqual(next(g['shared_url'] for g in grants if g['chat_id'] == -100222), 'https://t.me/+NewChannel')
+        self.assertEqual(next(g['shared_url'] for g in grants if g['chat_id'] == -100222), new_url)
+        self.assertEqual((await self.db.read('SELECT url FROM product_channel_links WHERE chat_id=-100222'))['url'],
+                         'https://t.me/+OtherProduct')
         self.assertEqual(json.loads((await self.shop.order(pending['id']))['channels']), [-100222, -100333])
         self.assertTrue(await self.shop.authorize_stars(pending['id'], 202, pending['amount_stars'], 'after-swap'))
 
@@ -388,9 +409,36 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         await public.join_request(request, bot, self.db, self.access)
         request.decline.assert_awaited_once()
         self.assertIn('Канал обновился', bot.send_message.await_args.args[1])
+        event = NS(chat=request.chat, date=datetime.now(timezone.utc), old_chat_member=NS(status='left'),
+                   new_chat_member=NS(status='member', user=NS(id=101, is_bot=False)))
+        await public.member_left(event, self.db, self.access, bot)
+        bot.ban_chat_member.assert_awaited_once()
         request.chat.id = -100222
         self.assertEqual(await self.access.on_join_request(request), 'approved')
         request.approve.assert_awaited_once()
+
+        user = NS(id=101, username='alice', full_name='Alice')
+        call = self.call('accesses')
+        call.from_user = user
+        with patch.object(public, 'send_section', new_callable=AsyncMock) as section, \
+                patch.object(public, 'refresh_project_menu', new_callable=AsyncMock):
+            await public._send_profile(call.message, user, self.shop, self.db, Config('123:mock', frozenset({99})))
+            self.assertEqual(section.await_args.kwargs['markup'].inline_keyboard[0][0].callback_data, 'accesses')
+            await public.my_accesses(call, self.shop)
+            call.data = section.await_args.kwargs['markup'].inline_keyboard[0][0].callback_data
+            self.assertEqual(call.data, f"access_card:{purchase['id']}")
+            await public.access_card(call, self.shop)
+            links = [button.url for row in section.await_args.kwargs['markup'].inline_keyboard for button in row
+                     if button.url]
+            self.assertEqual(links, [new_url])
+
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111',active=1 WHERE id=2")
+        separate = await self.shop.create_order(101, 2, 'stars')
+        await self.shop.settle_stars(separate['id'], 101, separate['amount_stars'], separate['id'])
+        request.chat.id = -100111
+        self.assertEqual(await self.access.on_join_request(request), 'approved')
+        await public.member_left(event, self.db, self.access, bot)
+        bot.ban_chat_member.assert_awaited_once()
 
     async def test_single_channel_wizard_rotates_its_link_without_changing_grants(self):
         _, purchase = await self.paid()
@@ -401,15 +449,12 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
             id=123, get_chat=AsyncMock(return_value=NS(type='channel', username=None, active_usernames=[])),
             get_chat_member=AsyncMock(return_value=NS(status='administrator', can_invite_users=True,
                                                      can_restrict_members=True)),
-            create_chat_invite_link=AsyncMock(return_value=NS(invite_link='https://t.me/+Rotated')),
         )
         with patch.object(admin, 'screen', new_callable=AsyncMock) as screen:
             await admin.delivery_replace_start(self.call('adm:dreplace:1'), self.state, self.shop, self.db)
-            rotate = screen.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
-            self.assertTrue(rotate.endswith(':same'))
-            await admin.delivery_replace_pick(self.call(rotate), self.state, bot)
-            apply = screen.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
-            await admin.delivery_replace_apply(self.call(apply), self.state, bot, self.shop)
+            self.assertIn('шаг 1 из 2', screen.await_args.args[1])
+            await admin.delivery_replace_input(self.message('https://t.me/+Rotated'), self.state, bot, self.shop)
+            await admin.delivery_replace_input(self.channel_post(-100111), self.state, bot, self.shop)
         refreshed, = await self.shop.purchase_grants(purchase['id'])
         self.assertEqual(refreshed['id'], grant['id'])
         self.assertEqual(refreshed['shared_url'], 'https://t.me/+Rotated')

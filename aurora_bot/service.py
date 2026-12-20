@@ -65,7 +65,7 @@ def telegram_links(value: str) -> list[str]:
 def tariff_delivery(tariff: dict) -> tuple[list[int], list[str]]:
     channels = channels_of(tariff['channel_ids'])
     urls = json.loads(tariff['delivery_urls'])
-    if (channels and urls) or not (channels or urls or tariff.get('allow_no_channel')):
+    if not (channels or urls or tariff.get('allow_no_channel')):
         raise ShopError('Укажите ссылки, ID каналов или выберите продажу без канала.')
     if urls:
         if tariff['duration_days']:
@@ -91,8 +91,8 @@ def matches_delivery(order, tariff, channels: list[int], urls: list[str]) -> boo
 
 
 _REPLACEABLE_ORDERS = """FROM orders o LEFT JOIN purchases p ON p.order_id=o.id
-    WHERE o.tariff_id=? AND o.refund_requested_at IS NULL AND (
-        o.status IN ('pending','review','expired') OR
+    WHERE o.tariff_id=? AND (
+        (o.status IN ('pending','review','expired') AND o.refund_requested_at IS NULL) OR
         (o.status='paid' AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))
     )"""
 
@@ -101,6 +101,12 @@ def _swap_delivery(channels: list[int], urls: list[str], old: int | str, new: in
     targets = [new if target == old else target for target in (*channels, *urls)]
     return (list(dict.fromkeys(target for target in targets if isinstance(target, int))),
             list(dict.fromkeys(target for target in targets if isinstance(target, str))))
+
+
+def channel_link_conflicts(con: sqlite3.Connection, chat_id: int, url: str) -> bool:
+    return bool(con.execute("""SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?
+        UNION ALL SELECT 1 FROM tariff_channel_links WHERE url=? AND chat_id!=? LIMIT 1""",
+        (url, chat_id, url, chat_id)).fetchone())
 
 
 def bind_order_channels(con: sqlite3.Connection, order) -> list[int]:
@@ -460,7 +466,7 @@ class Shop:
         return [row['target'] for row in rows]
 
     async def replace_tariff_delivery(self, tariff: dict, old: int | str, new: int | str, *,
-                                      shared_url: str | None, actor: int) -> tuple[int, int]:
+                                      shared_url: str | None, actor: int, channel_title: str = '') -> tuple[int, int]:
         """Replace one delivery target in the storefront and matching open/active orders."""
         tid = tariff['id']
         if isinstance(old, int) and not isinstance(new, int):
@@ -476,8 +482,6 @@ class Shop:
             next_channels, next_urls = _swap_delivery(channels, urls, old, new)
             if not channels and not urls:
                 next_channels, next_urls = ([new], []) if isinstance(new, int) else ([], [new])
-            if next_channels and next_urls:
-                raise ShopError('В этом товаре несколько готовых ссылок. Замените выбранную готовой ссылкой.')
             if next_urls and current['duration_days']:
                 raise ShopError('Для доступа на срок нужен канал по ID.')
             if isinstance(new, str) and con.execute(
@@ -495,14 +499,21 @@ class Shop:
             if old not in (*channels, *urls) and not affected:
                 raise ShopError('Старый вход уже заменён во всех подходящих заказах.')
 
+            if shared_url and channel_link_conflicts(con, new, shared_url):
+                raise ShopError('Эта ссылка уже закреплена за другим каналом. Пришлите ссылку из нужного канала.')
             con.execute('UPDATE tariffs SET channel_ids=?,delivery_urls=?,allow_no_channel=0 WHERE id=?',
                         (','.join(map(str, next_channels)), json.dumps(next_urls), tid))
+            if isinstance(old, int) and old != new:
+                # Keep this chat under paid-channel authorization even with no existing grants.
+                con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(?,?,?)
+                    ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,retired_at=excluded.retired_at""",
+                    (tid, old, timestamp))
             if shared_url:
-                if con.execute('SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?',
-                               (shared_url, new)).fetchone():
-                    raise ShopError('Telegram вернул ссылку, уже закреплённую за другим каналом.')
-                con.execute("""INSERT INTO product_channel_links(chat_id,url) VALUES(?,?)
-                    ON CONFLICT(chat_id) DO UPDATE SET url=excluded.url""", (new, shared_url))
+                con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(?,?,?)
+                    ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""", (tid, new, shared_url))
+                if channel_title:
+                    con.execute("""INSERT INTO welcome_channels(chat_id,title) VALUES(?,?)
+                        ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title""", (new, channel_title))
                 # A personal override may be the bad link that made the old card unusable.
                 con.execute("""DELETE FROM corrected_access_links WHERE grant_id IN
                     (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
@@ -1216,10 +1227,9 @@ class Shop:
             (user_id, purchase_id))
 
     async def purchase_grants(self, purchase_id: int):
-        return await self.db.read('''SELECT g.*, COALESCE(c.url, l.url) AS shared_url,
+        return await self.db.read('''SELECT g.*, l.url AS shared_url,
             COALESCE(wc.title, '') AS channel_title FROM grants g
-            LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
-            LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+            LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
             LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
             WHERE g.purchase_id=? AND g.superseded_at IS NULL ORDER BY g.chat_id''', (purchase_id,), many=True)
 
@@ -1239,10 +1249,9 @@ class Shop:
                           AND (p.expires_at IS NULL OR p.expires_at>?)
                     )
                     SELECT (SELECT COUNT(*) FROM grants g JOIN active a ON a.id=g.purchase_id
-                            LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
-                            LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+                            LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
                             WHERE g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
-                              AND (g.state='joined' OR l.url IS NOT NULL OR c.url IS NOT NULL
+                              AND (g.state='joined' OR l.url IS NOT NULL
                                    OR (g.state='ready' AND g.invite_url!='' AND g.invite_expires_at>?)))
                          + (SELECT COALESCE(SUM(json_array_length(delivery_urls)),0) FROM active)""",
                         (timestamp, timestamp)).fetchone()[0],

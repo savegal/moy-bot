@@ -29,6 +29,36 @@ def invite_expiry(purchase_expiry: str | None) -> datetime:
     return min(hard_limit, end) if end else hard_limit
 
 
+def delivery_card(order: dict, channels: list[dict], *, preview: bool = False):
+    urls = json.loads(order['delivery_urls'])
+    has_delivery = bool(urls or json.loads(order['channels']))
+    is_admin = order['provider'] == 'admin'
+    heading = 'Доступ открыт' if is_admin else 'Оплата подтверждена' if has_delivery else 'Покупка подтверждена'
+    expiry = order['access_expires_at']
+    term = f'Действует до · <b>{display_date(expiry)}</b>' if expiry else 'Срок доступа · <b>Навсегда</b>'
+    text = f"✅ <b>{heading}</b>\n\n<b>{html.escape(order['title'])}</b>\n{term}"
+    rows = [(link(f'🔗 Открыть канал {index}', url, style='success'),)
+            for index, url in enumerate(urls, 1)]
+    for index, channel in enumerate(channels, len(rows) + 1):
+        label = channel_entry_label(channel['channel_title'], fallback=f'🔗 Войти в канал {index}')
+        if channel['invite_url'] and is_https_url(channel['invite_url']):
+            rows.append((link(label, channel['invite_url'], style='success'),))
+        elif preview:
+            rows.append((cb(label, 'adm:deliverypreviewinfo', style='success'),))
+    if has_delivery or not is_admin:
+        route, label = ('accesses', '🔓 Мои доступы') if has_delivery else ('my_orders', '🧾 Мои покупки')
+        rows.append((cb(label, 'adm:deliverypreviewinfo' if preview else route,
+                        style='primary' if not rows else None),))
+    return text, rows
+
+
+_CURRENT_CHANNEL_GRANT = """SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+    JOIN orders o ON o.id=p.order_id
+    WHERE g.chat_id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+      AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
+      AND o.status='paid' AND o.refund_requested_at IS NULL"""
+
+
 _CHANNEL_VALIDATION_CACHE: dict[int, tuple[weak_ref, dict[int, float]]] = {}
 _CHANNEL_VALIDATION_TTL = 60.0
 
@@ -204,8 +234,7 @@ class AccessManager:
             grants = await self.db.read("""SELECT g.* FROM grants g JOIN purchases p ON g.purchase_id=p.id
                 JOIN orders o ON o.id=p.order_id
                 WHERE g.superseded_at IS NULL AND p.revoked_by_admin=0 AND o.status='paid'
-                  AND NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
-                       AND NOT EXISTS (SELECT 1 FROM corrected_access_links c WHERE c.grant_id=g.id)
+                  AND NOT EXISTS (SELECT 1 FROM grant_delivery_links l WHERE l.grant_id=g.id AND l.url IS NOT NULL)
                   AND (g.state='need_link' OR (g.state='ready' AND
                        (g.invite_expires_at IS NULL OR g.invite_expires_at<=?)) OR (g.state IN ('error','creating') AND
                        (g.processing_at IS NULL OR g.processing_at<?)))
@@ -222,8 +251,7 @@ class AccessManager:
                   AND (o.channels='[]' OR EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.superseded_at IS NULL))
                   AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.superseded_at IS NULL AND
                     (g.state IN ('expired','revoked') OR (
-                      NOT EXISTS (SELECT 1 FROM product_channel_links l WHERE l.chat_id=g.chat_id)
-                       AND NOT EXISTS (SELECT 1 FROM corrected_access_links c WHERE c.grant_id=g.id)
+                      NOT EXISTS (SELECT 1 FROM grant_delivery_links l WHERE l.grant_id=g.id AND l.url IS NOT NULL)
                       AND (g.state NOT IN ('ready','joined') OR (g.state='ready' AND
                            (g.invite_expires_at IS NULL OR g.invite_expires_at<=?))))))"""
             candidates = await self.db.read(f"""SELECT o.id {eligible}
@@ -237,38 +265,20 @@ class AccessManager:
                         await self.send_notice(bot, order)
 
     async def send_notice(self, bot: Bot, order: dict):
-        term_line = (f"Действует до · <b>{display_date(order['access_expires_at'])}</b>"
-                     if order['access_expires_at'] else 'Срок доступа · <b>Навсегда</b>')
-        heading = 'Оплата подтверждена' if order['provider'] != 'admin' else 'Доступ открыт'
         try:
-            urls = json.loads(order['delivery_urls'])
-            text = f"✅ <b>{heading}</b>\n\n<b>{html.escape(order['title'])}</b>\n{term_line}"
-            rows = [(link(f'🔗 Открыть канал {index}', url, style='success'),)
-                    for index, url in enumerate(urls, 1)]
             grant_rows = await self.db.read(
-                """SELECT COALESCE(c.url, l.url, g.invite_url) AS invite_url,
+                """SELECT COALESCE(l.url, g.invite_url) AS invite_url,
                           COALESCE(wc.title, '') AS channel_title
                    FROM grants g
                    JOIN purchases p ON p.id=g.purchase_id
-                   LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
-                   LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+                   LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
                    LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
                    WHERE p.order_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
-                     AND (c.url IS NOT NULL OR l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
+                     AND (l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
                    ORDER BY g.id""",
                 (order['id'],), many=True,
             )
-            rows.extend(
-                (link(channel_entry_label(row['channel_title'], fallback=f'🔗 Войти в канал {index}'),
-                      row['invite_url'], style='success'),)
-                for index, row in enumerate(grant_rows, len(rows) + 1) if is_https_url(row['invite_url'])
-            )
-            if not urls and order['channels'] == '[]':
-                if order['provider'] != 'admin':
-                    text = text.replace('Оплата подтверждена', 'Покупка подтверждена', 1)
-                    rows.append((cb('🧾 Мои покупки', 'my_orders', style='primary'),))
-            else:
-                rows.append((cb('🔓 Мои доступы', 'accesses', style='primary' if not rows else None),))
+            text, rows = delivery_card(order, grant_rows)
             if order['provider'] != 'admin':
                 rows.extend(await paying_perk_rows(self.shop, self.db, order['user_id']))
             if rows:
@@ -303,6 +313,15 @@ class AccessManager:
             return False
         return await self.create_invite(bot, grant, force=True)
 
+    async def current_shared_invite(self, user_id: int, grant_id: int) -> str | None:
+        row = await self.db.read("""SELECT l.url FROM grant_delivery_links l
+            JOIN grants g ON g.id=l.grant_id JOIN purchases p ON p.id=g.purchase_id
+            JOIN orders o ON o.id=p.order_id
+            WHERE g.id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+              AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
+              AND o.status='paid' AND o.refund_requested_at IS NULL""", (grant_id, user_id, now()))
+        return row['url'] if row else None
+
     async def on_join_request(self, request, *, greet=None) -> str:
         """Authorize a join by active access to the requested chat."""
         chat_id, user_id = request.chat.id, request.from_user.id
@@ -311,13 +330,7 @@ class AccessManager:
         if not await self.db.paid_channel(chat_id):
             return 'unhandled'
         async with self.lock:
-            grant = await self.db.read("""SELECT g.id FROM grants g
-                JOIN purchases p ON p.id=g.purchase_id
-                JOIN orders o ON o.id=p.order_id
-                WHERE g.chat_id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
-                  AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
-                  AND o.status='paid' AND o.refund_requested_at IS NULL
-                ORDER BY g.id DESC LIMIT 1""", (chat_id, user_id, now()))
+            grant = await self.db.read(_CURRENT_CHANNEL_GRANT + ' ORDER BY g.id DESC LIMIT 1', (chat_id, user_id, now()))
             if grant:
                 # Keep approval serialized with refunds and access revocation.
                 await resolve_join_request(request, 'approve')
@@ -344,20 +357,32 @@ class AccessManager:
               AND o.status='paid' AND o.refund_requested_at IS NULL
             ORDER BY g.superseded_at DESC,p.id DESC LIMIT 1""", (request.chat.id, request.from_user.id, now()))
 
+    async def block_replaced_channel_entry(self, bot: Bot, chat_id: int, user_id: int, joined_at: datetime):
+        timestamp = joined_at.astimezone(timezone.utc).isoformat(timespec='seconds')
+        if not await self.db.read("""SELECT 1 FROM tariff_channel_links WHERE chat_id=? AND retired_at<=?
+            UNION ALL SELECT 1 FROM grants WHERE chat_id=? AND user_id=? AND superseded_at<=? LIMIT 1""",
+            (chat_id, timestamp, chat_id, user_id, timestamp)):
+            return
+        async with self.lock:
+            if await self.db.read(_CURRENT_CHANNEL_GRANT + ' LIMIT 1', (chat_id, user_id, now())):
+                return
+            # A link without join requests can only be enforced once Telegram reports the entry.
+            await bot.ban_chat_member(chat_id, user_id, until_date=datetime.now(timezone.utc) + timedelta(minutes=2),
+                                      request_timeout=5)
+
     async def report_wrong_channel(self, bot: Bot, request, admins, *, approved: bool):
         chat_id, user_id = request.chat.id, request.from_user.id
         if not await self.db.paid_channel(chat_id):
             return
         requested_link = getattr(getattr(request, 'invite_link', None), 'invite_link', None)
         candidates = await self.db.read("""SELECT g.id, g.chat_id, p.title,
-            COALESCE(c.url, l.url, g.invite_url) AS sent_url
+            COALESCE(l.url, g.invite_url) AS sent_url
             FROM grants g JOIN purchases p ON p.id=g.purchase_id JOIN orders o ON o.id=p.order_id
-            LEFT JOIN product_channel_links l ON l.chat_id=g.chat_id
-            LEFT JOIN corrected_access_links c ON c.grant_id=g.id
+            LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
             WHERE g.user_id=? AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
               AND p.revoked_by_admin=0 AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
               AND (p.expires_at IS NULL OR p.expires_at>?) AND o.paid_at>=?
-              AND COALESCE(c.url,l.url,g.invite_url)!=''
+              AND COALESCE(l.url,g.invite_url)!=''
             ORDER BY o.paid_at DESC, g.id DESC""", (user_id, now(), in_seconds(-3600)), many=True)
         if requested_link and any(r['chat_id'] == chat_id and r['sent_url'] == requested_link for r in candidates):
             return

@@ -1374,20 +1374,26 @@ async def access_card(call: CallbackQuery, shop: Shop):
 @router.callback_query(F.data.regexp(r'^refresh:[0-9]{1,16}$'))
 async def refresh_invite(call: CallbackQuery, access: AccessManager, bot: Bot):
     try:
-        changed = await access.refresh_user(bot, call.from_user.id, int(call.data.split(':')[1]))
+        grant_id = int(call.data.split(':')[1])
+        shared_url = await access.current_shared_invite(call.from_user.id, grant_id)
+        if shared_url:
+            await call.answer()
+            return await call.message.answer('🔗 Актуальная ссылка для входа:',
+                                             reply_markup=kb((link('Войти в канал', shared_url, style='success'),)))
+        changed = await access.refresh_user(bot, call.from_user.id, grant_id)
         if not changed:
             moved = await access.db.read("""SELECT p.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
                 JOIN orders o ON o.id=p.order_id WHERE g.id=? AND g.user_id=? AND g.superseded_at IS NOT NULL
                   AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
                   AND o.status='paid' AND o.refund_requested_at IS NULL""",
-                (int(call.data.split(':')[1]), call.from_user.id, now()))
+                (grant_id, call.from_user.id, now()))
             if moved:
                 await call.answer()
                 return await call.message.answer('🔄 Канал обновился. Открой доступ, чтобы получить новый вход.',
                     reply_markup=kb((cb('🔓 Открыть доступ', f"access_card:{moved['id']}"),)))
             return await call.answer('Ссылка пока недоступна. Проверь срок доступа или повтори позже.', show_alert=True)
         grant = await access.db.read('SELECT * FROM grants WHERE id=? AND user_id=?',
-                                   (int(call.data.split(':')[1]), call.from_user.id))
+                                   (grant_id, call.from_user.id))
         await call.message.answer(
             '✅ <b>Новая персональная ссылка готова!</b>\n\n'
             'Жми кнопку ниже, чтобы перейти в закрытый канал:',
@@ -1919,11 +1925,16 @@ async def promo_finish(message: Message, state: FSMContext, shop: Shop, db: Data
 
 
 @router.chat_member()
-async def member_left(event, db: Database, access: AccessManager):
+async def member_left(event, db: Database, access: AccessManager, bot: Bot | None = None):
     try:
         old_status = event.old_chat_member.status
         new_status = event.new_chat_member.status
         uid = event.new_chat_member.user.id
+        previously_outside = old_status in ('left', 'kicked') or (
+            old_status == 'restricted' and not event.old_chat_member.is_member)
+        joined = new_status == 'member' or (new_status == 'restricted' and event.new_chat_member.is_member)
+        if bot is not None and previously_outside and joined and not event.new_chat_member.user.is_bot:
+            await access.block_replaced_channel_entry(bot, event.chat.id, uid, event.date)
         if new_status not in ('left', 'kicked') or old_status in ('left', 'kicked'):
             return
         async with access.lock:
