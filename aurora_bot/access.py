@@ -39,12 +39,16 @@ def delivery_card(order: dict, channels: list[dict], *, preview: bool = False):
     text = f"✅ <b>{heading}</b>\n\n<b>{html.escape(order['title'])}</b>\n{term}"
     rows = [(link(f'🔗 Открыть канал {index}', url, style='success'),)
             for index, url in enumerate(urls, 1)]
+    personal_channels = []
     for index, channel in enumerate(channels, len(rows) + 1):
         label = channel_entry_label(channel['channel_title'], fallback=f'🔗 Войти в канал {index}')
         if channel['invite_url'] and is_https_url(channel['invite_url']):
             rows.append((link(label, channel['invite_url'], style='success'),))
         elif preview:
-            rows.append((cb(label, 'adm:deliverypreviewinfo', style='success'),))
+            personal_channels.append(html.escape(channel['channel_title'][:60] or f'Канал {index}'))
+    if personal_channels:
+        text += '\n\nℹ️ Персональные приглашения появятся после оплаты:\n' + '\n'.join(
+            f'• {name}' for name in personal_channels)
     if has_delivery or not is_admin:
         route, label = ('accesses', '🔓 Мои доступы') if has_delivery else ('my_orders', '🧾 Мои покупки')
         rows.append((cb(label, 'adm:deliverypreviewinfo' if preview else route,
@@ -350,12 +354,16 @@ class AccessManager:
         return 'denied'
 
     async def moved_purchase_for_request(self, request):
-        return await self.db.read("""SELECT p.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
-            JOIN orders o ON o.id=p.order_id
-            WHERE g.chat_id=? AND g.user_id=? AND g.superseded_at IS NOT NULL
+        chat_id = request.chat.id
+        return await self.db.read("""SELECT p.id FROM purchases p JOIN orders o ON o.id=p.order_id
+            WHERE p.user_id=?
               AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
               AND o.status='paid' AND o.refund_requested_at IS NULL
-            ORDER BY g.superseded_at DESC,p.id DESC LIMIT 1""", (request.chat.id, request.from_user.id, now()))
+              AND (EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.chat_id=?
+                           AND g.superseded_at IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM tariff_channel_links t WHERE t.tariff_id=p.tariff_id AND t.chat_id=?
+                           AND t.retired_at IS NOT NULL))
+            ORDER BY p.id DESC LIMIT 1""", (request.from_user.id, now(), chat_id, chat_id))
 
     async def block_replaced_channel_entry(self, bot: Bot, chat_id: int, user_id: int, joined_at: datetime):
         timestamp = joined_at.astimezone(timezone.utc).isoformat(timespec='seconds')

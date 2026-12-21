@@ -185,24 +185,29 @@ async def join_request(request, bot: Bot, db: Database, access: AccessManager, c
                        event_update: Update | None = None, welcome_delivery: WelcomeDelivery | None = None):
     update_id = event_update.update_id if event_update is not None else None
     moved = None
+    admin_request = bool(config and request.from_user.id in config.admin_ids)
 
     async def greet_product():
         nonlocal moved
         moved = await access.moved_purchase_for_request(request)
-        if moved:
+        if moved or admin_request:
+            if moved:
+                text = '🔄 Канал обновился. Новый вход уже в твоих доступах.'
+                button = cb('🔓 Открыть доступ', f"access_card:{moved['id']}")
+            else:
+                text = '👁 Для проверки автоматического входа используй аккаунт с действующим доступом к этому товару.'
+                button = cb('📦 Товары', 'adm:tariffs')
             try:
-                await bot.send_message(request.user_chat_id, '🔄 Канал обновился. Новый вход уже в твоих доступах.',
-                                       reply_markup=kb((cb('🔓 Открыть доступ', f"access_card:{moved['id']}"),)),
-                                       request_timeout=5)
+                await bot.send_message(request.user_chat_id, text, reply_markup=kb((button,)), request_timeout=5)
             except (TelegramAPIError, TimeoutError):
-                logger.info('Could not send a moved-channel notice for purchase %s', moved['id'])
+                logger.info('Could not send join guidance for channel %s', request.chat.id)
             return
         await greet_request(bot, db, request, paid_channel=True, update_id=update_id, delivery=welcome_delivery)
 
     result = await access.on_join_request(request, greet=greet_product)
     if result == 'unhandled':
         await greet_request(bot, db, request, update_id=update_id, delivery=welcome_delivery)
-    elif config and not moved:
+    elif config and not moved and (result == 'approved' or not admin_request):
         await access.report_wrong_channel(bot, request, config.admin_ids, approved=result == 'approved')
 
 

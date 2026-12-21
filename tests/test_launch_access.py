@@ -143,23 +143,24 @@ class LaunchAccessTests(IsolatedAsyncioTestCase):
         await self.db.execute("UPDATE tariffs SET channel_ids='',duration_days=0,delivery_urls=? WHERE id=1",
                               (json.dumps([old]),))
         order = await self.buy('legacy-link')
-        await self.db.execute("UPDATE tariffs SET channel_ids='-1002',delivery_urls='[]' WHERE id=1")
-        self.assertEqual(set(await self.shop.previous_delivery_targets(1)), {old})
+        await self.db.execute("UPDATE tariffs SET channel_ids='-1001,-1002',delivery_urls='[]' WHERE id=1")
         await self.db.register(202)
         fresh = await self.shop.create_order(202, 1, 'stars')
         tariff = await self.shop.get_tariff(1)
         active, pending = await self.shop.replace_tariff_delivery(
-            tariff, old, -1002, shared_url='https://t.me/+Verified', actor=99)
-        self.assertEqual((active, pending), (1, 0))
+            tariff, -1002, shared_url='https://t.me/+Verified', actor=99)
+        self.assertEqual((active, pending), (1, 1))
         self.assertEqual((await self.shop.order(order['id']))['delivery_urls'], '[]')
         self.assertEqual((await self.shop.order(fresh['id']))['channels'], '[-1002]')
         access = (await self.shop.purchases(101))[0]
         self.assertIsNone(access['expires_at'])
         self.assertEqual((await self.shop.purchase_grants(access['id']))[0]['chat_id'], -1002)
-        with self.assertRaisesRegex(ShopError, 'уже заменён'):
-            await self.shop.replace_tariff_delivery(tariff, old, -1002, shared_url=None, actor=99)
+        moved = await self.access.moved_purchase_for_request(NS(chat=NS(id=-1001), from_user=NS(id=101)))
+        self.assertEqual(moved['id'], access['id'])
+        with self.assertRaisesRegex(ShopError, 'уже изменилась'):
+            await self.shop.replace_tariff_delivery(tariff, -1002, shared_url='https://t.me/+Other', actor=99)
 
-    async def test_ready_link_replacement_keeps_other_links_and_a_refunded_order(self):
+    async def test_replacement_clears_all_old_links_and_preserves_a_refunded_order(self):
         old, other, new = ('https://t.me/+One', 'https://t.me/+Two', 'https://t.me/+Updated')
         await self.db.execute("UPDATE tariffs SET channel_ids='',duration_days=0,delivery_urls=? WHERE id=1",
                               (json.dumps([old, other]),))
@@ -167,11 +168,11 @@ class LaunchAccessTests(IsolatedAsyncioTestCase):
         await self.shop.refund_stars('old-link-refunded', refunded['amount_stars'], user_id=101)
         paid = await self.buy('old-link-active')
         tariff = await self.shop.get_tariff(1)
-        result = await self.shop.replace_tariff_delivery(tariff, old, new, shared_url=None, actor=99)
+        result = await self.shop.replace_tariff_delivery(tariff, -1002, shared_url=new, actor=99)
         self.assertEqual(result, (1, 0))
-        self.assertEqual(json.loads((await self.shop.order(paid['id']))['delivery_urls']), [new, other])
+        self.assertEqual((await self.shop.order(paid['id']))['delivery_urls'], '[]')
         self.assertEqual(json.loads((await self.shop.order(refunded['id']))['delivery_urls']), [old, other])
-        self.assertEqual(json.loads((await self.shop.get_tariff(1))['delivery_urls']), [new, other])
+        self.assertEqual((await self.shop.get_tariff(1))['channel_ids'], '-1002')
 
     async def test_support_stores_plain_text_and_reply_reaches_owner(self):
         bot = NS(send_message=AsyncMock())

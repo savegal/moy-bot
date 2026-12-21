@@ -97,12 +97,6 @@ _REPLACEABLE_ORDERS = """FROM orders o LEFT JOIN purchases p ON p.order_id=o.id
     )"""
 
 
-def _swap_delivery(channels: list[int], urls: list[str], old: int | str, new: int | str):
-    targets = [new if target == old else target for target in (*channels, *urls)]
-    return (list(dict.fromkeys(target for target in targets if isinstance(target, int))),
-            list(dict.fromkeys(target for target in targets if isinstance(target, str))))
-
-
 def channel_link_conflicts(con: sqlite3.Connection, chat_id: int, url: str) -> bool:
     return bool(con.execute("""SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?
         UNION ALL SELECT 1 FROM tariff_channel_links WHERE url=? AND chat_id!=? LIMIT 1""",
@@ -455,103 +449,67 @@ class Shop:
     async def get_tariff(self, tariff_id: int):
         return await self.db.read('SELECT * FROM tariffs WHERE id=?', (tariff_id,))
 
-    async def previous_delivery_targets(self, tariff_id: int) -> list[int | str]:
-        rows = await self.db.read(f"""WITH relevant AS (
-            SELECT o.channels,o.delivery_urls {_REPLACEABLE_ORDERS}
-        )
-        SELECT DISTINCT j.value AS target FROM relevant r,json_each(r.channels) j WHERE j.type='integer'
-        UNION
-        SELECT DISTINCT j.value AS target FROM relevant r,json_each(r.delivery_urls) j WHERE j.type='text'
-        ORDER BY target""", (tariff_id, now()), many=True)
-        return [row['target'] for row in rows]
-
-    async def replace_tariff_delivery(self, tariff: dict, old: int | str, new: int | str, *,
-                                      shared_url: str | None, actor: int, channel_title: str = '') -> tuple[int, int]:
-        """Replace one delivery target in the storefront and matching open/active orders."""
+    async def replace_tariff_delivery(self, tariff: dict, chat_id: int, *,
+                                      shared_url: str, actor: int, channel_title: str = '') -> tuple[int, int]:
+        """Use one new channel for this product, its active purchases, and outstanding orders."""
         tid = tariff['id']
-        if isinstance(old, int) and not isinstance(new, int):
-            raise ShopError('Для канала по заявке укажите новый канал по ID.')
 
         def replace(con):
             current = con.execute('SELECT * FROM tariffs WHERE id=?', (tid,)).fetchone()
-            if not current or any(current[key] != tariff[key] for key in ('channel_ids', 'delivery_urls', 'duration_days')):
+            if not current or any(current[key] != tariff[key] for key in ('channel_ids', 'delivery_urls', 'duration_days',
+                                                                         'allow_no_channel')):
                 raise ShopError('Выдача товара уже изменилась. Откройте замену заново.')
-            channels, urls = channels_of(current['channel_ids']), json.loads(current['delivery_urls'])
-            if (channels or urls) and old not in (*channels, *urls) and new not in (*channels, *urls):
-                raise ShopError('Для старых покупок выберите канал или ссылку, которые уже стоят в товаре.')
-            next_channels, next_urls = _swap_delivery(channels, urls, old, new)
-            if not channels and not urls:
-                next_channels, next_urls = ([new], []) if isinstance(new, int) else ([], [new])
-            if next_urls and current['duration_days']:
-                raise ShopError('Для доступа на срок нужен канал по ID.')
-            if isinstance(new, str) and con.execute(
-                    'SELECT 1 FROM product_channel_links WHERE url=?', (new,)).fetchone():
-                raise ShopError('Это вход по заявке. Перешлите пост из нужного канала, чтобы перенести доступы.')
+            if channel_link_conflicts(con, chat_id, shared_url):
+                raise ShopError('Эта ссылка закреплена за другим каналом. Пришлите новую ссылку из нужного канала.')
 
             timestamp = now()
-            orders = con.execute(f"""SELECT o.id,o.channels,o.delivery_urls,p.id AS purchase_id,p.user_id
+            previous_channels = set(channels_of(current['channel_ids']))
+            orders = con.execute(f"""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
                 {_REPLACEABLE_ORDERS}""", (tid, timestamp)).fetchall()
-            affected = []
-            for order in orders:
-                order_channels, order_urls = json.loads(order['channels']), json.loads(order['delivery_urls'])
-                if old in (*order_channels, *order_urls):
-                    affected.append((order, *_swap_delivery(order_channels, order_urls, old, new)))
-            if old not in (*channels, *urls) and not affected:
-                raise ShopError('Старый вход уже заменён во всех подходящих заказах.')
-
-            if shared_url and channel_link_conflicts(con, new, shared_url):
-                raise ShopError('Эта ссылка уже закреплена за другим каналом. Пришлите ссылку из нужного канала.')
-            con.execute('UPDATE tariffs SET channel_ids=?,delivery_urls=?,allow_no_channel=0 WHERE id=?',
-                        (','.join(map(str, next_channels)), json.dumps(next_urls), tid))
-            if isinstance(old, int) and old != new:
-                # Keep this chat under paid-channel authorization even with no existing grants.
-                con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(?,?,?)
-                    ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,retired_at=excluded.retired_at""",
-                    (tid, old, timestamp))
-            if shared_url:
-                con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(?,?,?)
-                    ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""", (tid, new, shared_url))
-                if channel_title:
-                    con.execute("""INSERT INTO welcome_channels(chat_id,title) VALUES(?,?)
-                        ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title""", (new, channel_title))
-                # A personal override may be the bad link that made the old card unusable.
-                con.execute("""DELETE FROM corrected_access_links WHERE grant_id IN
-                    (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
-                     WHERE g.chat_id=? AND p.tariff_id=?)""", (new, tid))
+            con.execute("UPDATE tariffs SET channel_ids=?,delivery_urls='[]',allow_no_channel=0 WHERE id=?",
+                        (str(chat_id), tid))
+            con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(?,?,?)
+                ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
+                (tid, chat_id, shared_url))
+            if channel_title:
+                con.execute("""INSERT INTO welcome_channels(chat_id,title) VALUES(?,?)
+                    ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title""", (chat_id, channel_title))
+            # Discard stale individual overrides for this product's new entry.
+            con.execute("""DELETE FROM corrected_access_links WHERE grant_id IN
+                (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                 WHERE g.chat_id=? AND p.tariff_id=?)""", (chat_id, tid))
 
             active = 0
-            for order, order_channels, order_urls in affected:
-                con.execute('UPDATE orders SET channels=?,delivery_urls=? WHERE id=?',
-                            (json.dumps(order_channels), json.dumps(order_urls), order['id']))
+            order_channels = json.dumps([chat_id])
+            for order in orders:
+                previous_channels.update(cid for cid in json.loads(order['channels']) if type(cid) is int and cid < 0)
+                con.execute("UPDATE orders SET channels=?,delivery_urls='[]' WHERE id=?", (order_channels, order['id']))
                 pid = order['purchase_id']
                 if pid is None:
                     continue
                 active += 1
-                if isinstance(old, int) and old != new:
-                    con.execute('UPDATE grants SET superseded_at=? WHERE purchase_id=? AND chat_id=?',
-                                (timestamp, pid, old))
-                if isinstance(new, int):
-                    con.execute("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
-                        ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
-                            invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
-                            revoke_retry_at=NULL,last_error=''
-                        WHERE grants.superseded_at IS NOT NULL""", (pid, order['user_id'], new))
+                retired = con.execute("""UPDATE grants SET superseded_at=? WHERE purchase_id=?
+                    AND chat_id!=? AND superseded_at IS NULL RETURNING chat_id""", (timestamp, pid, chat_id))
+                previous_channels.update(row['chat_id'] for row in retired)
+                con.execute("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+                    ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
+                        invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+                        revoke_retry_at=NULL,last_error=''
+                    WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
+                    (pid, order['user_id'], chat_id))
 
-            if old != new:
-                offers = con.execute('SELECT user_id,terms FROM micro_offers WHERE tariff_id=? AND expires_at>?',
-                                     (tid, timestamp)).fetchall()
-                for offer in offers:
-                    terms = json.loads(offer['terms'])
-                    offer_channels, offer_urls = channels_of(terms['channel_ids']), json.loads(terms['delivery_urls'])
-                    if old not in (*offer_channels, *offer_urls):
-                        continue
-                    offer_channels, offer_urls = _swap_delivery(offer_channels, offer_urls, old, new)
-                    terms.update(channel_ids=','.join(map(str, offer_channels)), delivery_urls=json.dumps(offer_urls))
-                    con.execute('UPDATE micro_offers SET terms=? WHERE user_id=?',
-                                (json.dumps(terms, ensure_ascii=False), offer['user_id']))
+            # Retired chats still have to use the paid-channel join check, even without existing grants.
+            previous_channels.discard(chat_id)
+            con.executemany("""INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(?,?,?)
+                ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,
+                    retired_at=COALESCE(tariff_channel_links.retired_at,excluded.retired_at)""",
+                [(tid, previous, timestamp) for previous in sorted(previous_channels)])
+
+            con.execute("""UPDATE micro_offers SET terms=json_set(terms,'$.channel_ids',?,'$.delivery_urls','[]')
+                WHERE tariff_id=? AND expires_at>?""", (str(chat_id), tid, timestamp))
             con.execute('INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
-                        (actor, 'tariff_delivery_replaced', f'{tid}:active={active}:open={len(affected)-active}', timestamp))
-            return active, len(affected) - active
+                        (actor, 'tariff_delivery_replaced', f'{tid}:active={active}:open={len(orders)-active}', timestamp))
+            return active, len(orders) - active
 
         async with self.delivery_lock, self.entitlement_lock:
             return await self.db.atomic(replace)

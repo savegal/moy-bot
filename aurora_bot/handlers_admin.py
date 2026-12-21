@@ -7,7 +7,6 @@ from functools import partial, wraps
 import json
 import logging
 import re
-from secrets import token_hex
 import sqlite3
 from time import monotonic
 from types import SimpleNamespace
@@ -95,7 +94,7 @@ async def clear_admin_form(handler, event, data):
         if isinstance(event, CallbackQuery):
             cb_data = event.data or ''
             if (cb_data not in ('adm:sendbroadcast', 'adm:rpush:done')
-                    and not cb_data.startswith(('adm:newt:back:', 'adm:prt:paybtn:', 'adm:dsel:'))):
+                    and not cb_data.startswith(('adm:newt:back:', 'adm:prt:paybtn:'))):
                 if cb_data.startswith('adm:') or in_admin_state:
                     should_clear = True
         elif isinstance(event, Message):
@@ -2168,11 +2167,10 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
         (cb('✏️ Название', f'adm:tf:{tid}:title'), cb('📝 Описание', f'adm:tf:{tid}:description')),
         (cb('⭐ Цена в Stars', f'adm:tf:{tid}:stars'), cb('₽ Цена в рублях', f'adm:tf:{tid}:rub')),
         (cb('🕓 Срок', f'adm:tf:{tid}:duration_days'),),
-        (cb('🔄 Замена канала', f'adm:dreplace:{tid}', style='primary'),
-         cb('👁 Предпросмотр выдачи', f'adm:dpreview:{tid}')),
-        (cb('🔗 Своя ссылка', f'adm:tf:{tid}:buyer_link'), cb('🔑 Настроить выдачу', f'adm:tf:{tid}:delivery')),
+        (cb('🔄 Привязать новый канал', f'adm:dreplace:{tid}', style='primary'),),
+        (cb('👁 Что получит покупатель', f'adm:dpreview:{tid}'), cb('🔑 Настроить выдачу', f'adm:tf:{tid}:delivery')),
         (cb('🖼 Медиа карточки', f'adm:tm:{tid}'), cb('👀 Что внутри?', f'adm:tinside:{tid}')),
-        (cb('🎬 Медиа «Что внутри?»', f'adm:tpm:{tid}'), cb('👁 Предпросмотр', f'adm:tpreview:{tid}')),
+        (cb('🎬 Медиа «Что внутри?»', f'adm:tpm:{tid}'), cb('🛍 Как выглядит на витрине', f'adm:tpreview:{tid}')),
         (cb(f'👑 Класс: {tier_short}', f'adm:ttier:{tid}'),) if not is_micro else (),
         (cb('Скрыть с витрины' if tariff['active'] else '🚀 Опубликовать',
             f"adm:tset:{tid}:{int(not tariff['active'])}",
@@ -2218,7 +2216,7 @@ async def tariff_delivery_preview(call: CallbackQuery, shop: Shop, db: Database)
 
 @router.callback_query(F.data == 'adm:deliverypreviewinfo')
 async def tariff_delivery_preview_info(call: CallbackQuery):
-    await call.answer('После оплаты здесь будет персональная ссылка или переход в кабинет покупателя.', show_alert=True)
+    await call.answer('У покупателя эта кнопка открывает раздел его личного кабинета.', show_alert=True)
 
 
 async def tariff_inside_screen(target: Message | CallbackQuery, tariff: dict, *, notice: str = ''):
@@ -2450,7 +2448,7 @@ async def edit_field_start(call: CallbackQuery, state: FSMContext, shop: Shop):
             prompt += '\n\nСсылка действует для всех товаров с этим каналом.'
         else:
             prompt = DELIVERY_HINT + '\n\nПересланный пост добавит канал к уже привязанным.'
-            prompt += ' Чтобы перенести действующие доступы, откройте «Заменить канал / ссылку» в карточке товара.'
+            prompt += ' Чтобы заменить выдачу и перенести действующие доступы, откройте «Привязать новый канал».'
         if ids:
             current = await shop.db.read(
                 """SELECT j.value AS chat_id, COALESCE(t.url,l.url) AS url FROM json_each(?) j
@@ -2553,85 +2551,33 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
     await render(message, await shop.get_tariff(tid), notice='Изменения сохранены.')
 
 
-def _delivery_target_label(target: int | str, titles: dict[int, str]) -> str:
-    if isinstance(target, int):
-        return titles.get(target) or f'Канал {target}'
-    return target
-
-
-async def _delivery_choices(target, state: FSMContext, *, page: int = 0):
-    data = await state.get_data()
-    tid, nonce, choices = data['tid'], data['nonce'], data['choices']
-    start = page * 7
-    rows = [(cb(label[:55], f'adm:dsel:{nonce}:{index}'),)
-            for index, (_, label) in enumerate(choices[start:start + 7], start)]
-    rows.append(pager(f'adm:dsel:{nonce}:p', page, len(choices) > start + 7))
-    rows.append((cb('‹ К товару', f'adm:t:{tid}'),))
-    await screen(target, '<b>🔄 Что заменить?</b>\n\n'
-                 'Выберите канал или ссылку. Пункты «В старых заказах» позволяют обновить ранее купленные доступы.',
-                 reply_markup=kb(*rows))
-
-
-async def _ask_delivery_target(call: CallbackQuery, state: FSMContext, data: dict, index: int):
-    old, label = data['choices'][index]
-    await state.update_data(old=old, buyer_link=None, nonce=token_hex(4))
-    text = (f'<b>Замена канала · шаг 1 из 2</b>\n\n{esc(label)}\n\n'
-            'Пришлите ссылку, которую должен получить покупатель. '
-            'При создании ссылки в Telegram включите «Заявки на вступление».')
-    rows = []
-    if len(data['choices']) > 1:
-        rows.append((cb('‹ Выбрать другой вход', f"adm:dreplace:{data['tid']}"),))
-    rows.append((cb('‹ К товару', f"adm:t:{data['tid']}"),))
-    await screen(call, text, reply_markup=kb(*rows))
-
-
 @router.callback_query(F.data.regexp(r'^adm:dreplace:[0-9]{1,16}$'))
-async def delivery_replace_start(call: CallbackQuery, state: FSMContext, shop: Shop, db: Database):
+async def delivery_replace_start(call: CallbackQuery, state: FSMContext, shop: Shop):
     tid = int(call.data.rsplit(':', 1)[1])
     tariff = await shop.get_tariff(tid)
     if not tariff:
         return await call.answer('Товар не найден.', show_alert=True)
-    current = [*channels_of(tariff['channel_ids']), *json.loads(tariff['delivery_urls'])]
-    previous = [item for item in await shop.previous_delivery_targets(tid) if item not in current]
-    if not current and not previous:
-        return await call.answer('У товара пока нет входа. Откройте «Настроить выдачу».', show_alert=True)
-    titles = {row['chat_id']: row['title'] for row in await db.read("""SELECT chat_id,title FROM welcome_channels
-        WHERE chat_id IN (SELECT value FROM json_each(?))""",
-        (json.dumps([item for item in (*current, *previous) if isinstance(item, int)]),), many=True)}
-    choices = [(item, _delivery_target_label(item, titles)) for item in current]
-    choices.extend((item, f'В старых заказах · {_delivery_target_label(item, titles)}') for item in previous)
     await call.answer()
     await state.set_state(AdminState.delivery_replace)
-    data = {'tid': tid, 'tariff': tariff, 'choices': choices, 'nonce': token_hex(4)}
-    await state.set_data(data)
-    if len(choices) == 1:
-        await _ask_delivery_target(call, state, data, 0)
-    else:
-        await _delivery_choices(call, state)
+    await state.set_data({'tid': tid, 'tariff': tariff})
+    await screen(call, f"<b>Привязка канала · шаг 1 из 2</b>\n{esc(tariff['title'][:120])}\n\n"
+                 'Пришлите новую закрытую ссылку с включёнными «Заявками на вступление».\n\n'
+                 'После привязки у этого товара будет один канал. Покупатели с действующим доступом '
+                 'получат новую ссылку в «Моих доступах».',
+                 reply_markup=form_nav('‹ К товару', f'adm:t:{tid}'))
 
 
-@router.callback_query(F.data.regexp(r'^adm:dsel:[a-f0-9]{8}:(?:[0-9]+|p:[0-9]+)$'))
-async def delivery_replace_pick(call: CallbackQuery, state: FSMContext):
-    _, _, nonce, choice = call.data.split(':', 3)
-    data = await state.get_data()
-    if data.get('nonce') != nonce or await state.get_state() != AdminState.delivery_replace.state:
-        return await call.answer('Откройте замену заново.', show_alert=True)
-    if choice.startswith('p:'):
-        await call.answer()
-        return await _delivery_choices(call, state, page=int(choice[2:]))
-    index = int(choice)
-    if index >= len(data['choices']):
-        return await call.answer('Вход не найден.', show_alert=True)
-    await call.answer()
-    await _ask_delivery_target(call, state, data, index)
+@router.callback_query(F.data.startswith('adm:dsel:'))
+async def obsolete_delivery_picker(call: CallbackQuery):
+    await call.answer('Вернитесь в карточку товара и нажмите «Привязать новый канал».', show_alert=True)
 
 
 @router.message(AdminState.delivery_replace, F.forward_origin)
 @router.message(AdminState.delivery_replace, F.text, ~F.text.startswith('/'))
 async def delivery_replace_input(message: Message, state: FSMContext, bot: Bot, shop: Shop):
     data = await state.get_data()
-    if 'old' not in data:
-        return await message.answer('Сначала выберите вход, который хотите заменить.')
+    if 'tariff' not in data:
+        return await message.answer('Откройте карточку товара и нажмите «Привязать новый канал».')
     buyer_link = data.get('buyer_link')
     origin = getattr(message, 'forward_origin', None)
     try:
@@ -2641,7 +2587,7 @@ async def delivery_replace_input(message: Message, state: FSMContext, bot: Bot, 
                 raise ShopError('Перешлите исходный пост из канала этой ссылки.')
             await state.update_data(buyer_link=private_join_link(text))
             return await message.answer(
-                '<b>Замена канала · шаг 2 из 2</b>\n\n'
+                '<b>Привязка канала · шаг 2 из 2</b>\n\n'
                 'Перешлите пост из канала этой ссылки. Бот проверит свои права и сразу сохранит замену.',
                 reply_markup=form_nav('Отменить', f"adm:t:{data['tid']}"))
         if not buyer_link:
@@ -2651,7 +2597,7 @@ async def delivery_replace_input(message: Message, state: FSMContext, bot: Bot, 
         new = origin.chat.id
         await validate_sale_channels(bot, [new], force=True)
         active, opened = await shop.replace_tariff_delivery(
-            data['tariff'], data['old'], new, shared_url=buyer_link, actor=message.from_user.id,
+            data['tariff'], new, shared_url=buyer_link, actor=message.from_user.id,
             channel_title=origin.chat.title or '',
         )
     except ShopError as exc:
@@ -2661,7 +2607,8 @@ async def delivery_replace_input(message: Message, state: FSMContext, bot: Bot, 
         return await message.answer('Не удалось сохранить замену. Перешлите пост ещё раз.')
     await state.clear()
     await tariff_screen(message, await shop.get_tariff(data['tid']),
-                        notice=f'✅ Ссылка сохранена. Обновлено покупок: {active}, заказов: {opened}.')
+                        notice=f'✅ Привязан канал «{origin.chat.title or new}». '
+                               f'Обновлено покупок: {active}, открытых заказов: {opened}.')
 
 
 PRODUCT_STEPS = (
