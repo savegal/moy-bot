@@ -28,7 +28,7 @@ from .pushes import (
 )
 from .analytics import (
     CAMPAIGNS, CAMPAIGN_WINDOW_DAYS, TOUCH_WINDOW_DAYS, acquisition_summary, audience_health_summary,
-    behavior_insights_report, campaign_summary, checkout_summary, hot_abandoners_sql, is_blocked_sql,
+    behavior_insights_report, campaign_summary, checkout_summary, cohort_behavior_summary, hot_abandoners_sql, is_blocked_sql,
     is_permanent_delivery_error, mark_permanent_delivery_block, net_revenue_sql, owner_pnl_summary,
     payment_breakdown, payment_methods_funnel, product_sales, report_cutoff, request_cutoff, revenue_rates,
     screen_views_summary, storefront_conversion_summary, tariff_deep_dive, tariff_preview_views_report,
@@ -718,6 +718,8 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         (cb('📦 Товары', products_cb), cb('⭐ Кассы Stars', 'adm:stars')),
         (cb('👁 Просмотры', f'adm:views:{period}:{source}:0'), cb('📣 Кампании', f'adm:campaigns:{period}')),
         (cb('🩺 База и блокировки', f'adm:audience:{period}:{source}'),
+         cb('🧭 Поведение когорт', f'adm:behavior:{period}:{source}')),
+        (cb('💳 Воронка оплат', f'adm:views:pay:{period}:{source}'),
          cb('🚫 Заблокировали', 'adm:users:blocked:0')),
     )
     await screen(
@@ -774,7 +776,7 @@ async def audience_health_screen(call: CallbackQuery, db: Database):
             '(с учётом курса ⭐ и комиссий платёжек).')
 
     def _blk(title: str, rows_data: list[tuple[str, str]]) -> str:
-        return f'<b>{title}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in rows_data)
+        return f'<b>{esc(title)}</b>\n' + '\n'.join(f'{esc(k)} · <b>{esc(v)}</b>' for k, v in rows_data)
 
     text = (
         f'<b>{heading}</b>\n'
@@ -797,9 +799,154 @@ async def audience_health_screen(call: CallbackQuery, db: Database):
         _views_source_tabs('audience', period, source),
         report_period_buttons('audience', period, f':{source}'),
         (cb('🔥 Бросили оплату', 'adm:users:abandoners:0'), cb('🚫 Заблокировали', 'adm:users:blocked:0')),
-        (cb('🟢 Доступны', 'adm:users:alive:0'), cb('‹ Аналитика', _stats_back_cb(period, source))),
+        (cb('🧭 Поведение когорт', f'adm:behavior:{period}:{source}'), cb('🟢 Доступны', 'adm:users:alive:0')),
+        (cb('‹ Аналитика', _stats_back_cb(period, source)),),
     )
     await screen(call, text, reply_markup=kb(*rows), rich_html=rich)
+
+
+_SCREEN_KEY_LABELS = {
+    'catalog': 'Каталог',
+    'tariff': 'Карточка товара',
+    'preview': '«Что внутри?»',
+    'checkout': 'Экран оплаты',
+    'reviews': 'Отзывы',
+    'info': 'О проекте / правила',
+    'help': 'Помощь',
+    'stats': 'Статистика',
+    'none': 'Сразу после /start',
+}
+_BUCKET_LABELS = {
+    '<1m': 'до 1 мин.',
+    '1-5m': '1–5 мин.',
+    '5-30m': '5–30 мин.',
+    '30m-24h': '30 мин.–24 ч.',
+    '>24h': 'более 24 ч.',
+}
+
+
+@router.callback_query(F.data.regexp(r'^adm:behavior:(1|7|30|all):(all|owner|partner)$'))
+async def cohort_behavior_screen(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, period, source = call.data.split(':')
+    data = await cohort_behavior_summary(db, period_days(period), source=source)
+    source_tag = {'all': '', 'owner': ' · Мой трафик', 'partner': ' · Партнёры'}[source]
+    heading = f'🧭 Поведение когорт{source_tag} · {REPORT_PERIODS[period]}'
+    total = data['total']
+    q = data['traffic_quality']
+
+    quality_rows = [
+        ('Оценка трафика', q['label']),
+        ('Прямой вход (без приветок)', f"{fmt_rub(q['direct_users'])} ({conversion(q['direct_users'], total)})"),
+        ('Telegram Premium', f"{fmt_rub(q['prem_users'])} ({conversion(q['prem_users'], total)})"),
+        ('Дошли до оплаты', f"{fmt_rub(q['checkout_users'])} ({conversion(q['checkout_users'], total)})"),
+        ('Купили (CR)', f"{fmt_rub(q['buyers'])} ({conversion(q['buyers'], total)})"),
+    ]
+
+    seg_meta = (
+        ('buyer', '💰 Покупатели'),
+        ('abandoner_alive', '🔥 Бросили оплату'),
+        ('stayer_alive', '💤 Остались без покупки'),
+        ('blocked', '🚫 Заблокировали'),
+    )
+    seg_rows = []
+    click_rows = []
+    for key, label in seg_meta:
+        s = data['segments'][key]
+        u = s['users']
+        seg_rows.append((
+            label,
+            f"{fmt_rub(u)} ({conversion(u, total)}) · клик. {s['avg_clicks']:.1f} · тов. {s['avg_tariffs']:.1f} · ⭐ {conversion(s['prem'], u)}",
+        ))
+        if u:
+            click_rows.append((
+                label,
+                f"превью {conversion(s['saw_preview'], u)} · отзывы {conversion(s['saw_reviews'], u)} · оплата {conversion(s['saw_checkout'], u)}",
+            ))
+
+    def _top_last(seg_key: str) -> list[tuple[str, str]]:
+        seg_total = data['segments'][seg_key]['users']
+        items = data['last_screen'].get(seg_key, [])[:5]
+        return [
+            (_SCREEN_KEY_LABELS.get(sk, sk), f"{fmt_rub(cnt)} ({conversion(cnt, seg_total)})")
+            for sk, cnt in items
+        ]
+
+    blocked_last = _top_last('blocked')
+    stayer_last = _top_last('stayer_alive')
+
+    def _fmt_buckets(bucket_map: dict[str, int], denom: int) -> list[tuple[str, str]]:
+        return [
+            (_BUCKET_LABELS[k], f"{fmt_rub(bucket_map[k])} ({conversion(bucket_map[k], denom)})")
+            for k in ('<1m', '1-5m', '5-30m', '30m-24h', '>24h')
+        ]
+
+    buyer_total = sum(data['buyer_time'].values())
+    blocked_total = data['segments']['blocked']['users']
+    stayer_total = data['segments']['stayer_alive']['users']
+    timing_rows = [
+        (
+            _BUCKET_LABELS[k],
+            f"куп. {data['buyer_time'][k]} ({conversion(data['buyer_time'][k], buyer_total)}) · "
+            f"блок {data['blocked_active'][k]} ({conversion(data['blocked_active'][k], blocked_total)}) · "
+            f"ост. {data['stayer_active'][k]} ({conversion(data['stayer_active'][k], stayer_total)})",
+        )
+        for k in ('<1m', '1-5m', '5-30m', '30m-24h', '>24h')
+    ]
+    exact_rows = _fmt_buckets(data['blocked_exact'], data['blocked_exact_total']) if data['blocked_exact_total'] else []
+
+    sw = data['provider_switching']
+    sw_rows = [
+        ('Пробовали 1 способ оплаты', f"{fmt_rub(sw['single_buyers'])}/{fmt_rub(sw['single_users'])} ({conversion(sw['single_buyers'], sw['single_users'])})"),
+        ('Переключались (2+ способа)', f"{fmt_rub(sw['multi_buyers'])}/{fmt_rub(sw['multi_users'])} ({conversion(sw['multi_buyers'], sw['multi_users'])})"),
+    ]
+
+    note = (
+        'Когорта — по дате первого /start. «Последняя активность» у заблокировавших показывает, когда они перестали кликать; '
+        'точный момент блокировки фиксируется по событию Telegram (my_chat_member). '
+        'Используй оценку качества для отбора рекламы и скорости дожимов, а не для прыгающей цены витрины.'
+    )
+
+    def _blk(title: str, rows_data: list[tuple[str, str]]) -> str:
+        return f'<b>{esc(title)}</b>\n' + '\n'.join(f'{esc(k)} · <b>{esc(v)}</b>' for k, v in rows_data)
+
+    text_parts = [
+        f'<b>{heading}</b>\n━━━━━━━━━━━━━━━━━━',
+        _blk('Качество трафика (сигнал)', quality_rows),
+        _blk('Сегменты (чел. · доля · ср. кликов · товаров · Premium)', seg_rows),
+    ]
+    rich_parts = [
+        f'<h2>{heading}</h2>',
+        '<h3>Качество трафика</h3>' + rich_table(quality_rows),
+        '<h3>Сегменты когорты</h3>' + rich_table(seg_rows),
+    ]
+    if click_rows:
+        text_parts.append(_blk('Что открывали сегменты', click_rows))
+        rich_parts.append('<h3>Что открывали сегменты</h3>' + rich_table(click_rows))
+    if blocked_last:
+        text_parts.append(_blk('Последний экран перед блокировкой', blocked_last))
+        rich_parts.append('<h3>Последний экран · заблокировали</h3>' + rich_table(blocked_last))
+    if stayer_last:
+        text_parts.append(_blk('Последний экран · остались без покупки', stayer_last))
+        rich_parts.append('<h3>Последний экран · остались (живы)</h3>' + rich_table(stayer_last))
+    text_parts.append(_blk('Через сколько покупают / уходят', timing_rows))
+    rich_parts.append('<h3>Тайминги активности (куп. / блок / ост.)</h3>' + rich_table(timing_rows))
+    if exact_rows:
+        text_parts.append(_blk(f"Точный момент блокировки (Telegram, {data['blocked_exact_total']} чел.)", exact_rows))
+        rich_parts.append('<h3>Точный момент блокировки</h3>' + rich_table(exact_rows))
+    text_parts.append(_blk('Смена способа оплаты (купили / всего)', sw_rows))
+    rich_parts.append('<h3>Смена способа оплаты</h3>' + rich_table(sw_rows))
+    text_parts.append(f'<i>{note}</i>')
+    rich_parts.append(f'<footer>{note}</footer>')
+
+    rows = (
+        _views_source_tabs('behavior', period, source),
+        report_period_buttons('behavior', period, f':{source}'),
+        (cb('💳 Воронка оплат', f'adm:views:pay:{period}:{source}'), cb('🩺 База и блокировки', f'adm:audience:{period}:{source}')),
+        (cb('🔥 Бросили оплату', 'adm:users:abandoners:0'), cb('🚫 Заблокировали', 'adm:users:blocked:0')),
+        (cb('‹ Аналитика', _stats_back_cb(period, source)),),
+    )
+    await screen(call, '\n\n'.join(text_parts), reply_markup=kb(*rows), rich_html=''.join(rich_parts))
 
 
 async def _render_stats_finance(call: CallbackQuery, db: Database, period: str, source: str, *, notice: str = ''):

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from aurora_bot.analytics import (
     audience_health_summary,
+    cohort_behavior_summary,
     mark_permanent_delivery_block,
     owner_pnl_summary,
     partner_balance,
@@ -21,7 +22,9 @@ from aurora_bot.analytics import (
     payment_methods_funnel,
 )
 from aurora_bot.db import Database, in_seconds, now
-from aurora_bot.handlers_admin import audience_health_screen, campaign_report, stats, user_card, user_list, views_payments_report
+from aurora_bot.handlers_admin import (
+    audience_health_screen, campaign_report, cohort_behavior_screen, stats, user_card, user_list, views_payments_report,
+)
 from aurora_bot.handlers_admin_partners import _render_partner_card, partner_pnl_report_cb
 from aurora_bot.handlers_partner import _payout_request_error, render_partner_home
 from aurora_bot.handlers_user import private_chat_member_changed
@@ -343,3 +346,83 @@ class AnalyticsAndPartnershipAuditTests(IsolatedAsyncioTestCase):
             self.assertGreater(pm['stars']['abandoned_orders'], 100)
             # Partner reports on real copy run cleanly with zero partners.
             self.assertEqual(await partners_report(copy_db, 30), [])
+
+    async def test_cohort_behavior_summary_and_screen(self):
+        # Empty DB is zero-division safe and renders valid HTML/Rich markup.
+        empty = await cohort_behavior_summary(self.db, None)
+        self.assertEqual(empty['total'], 0)
+        self.assertEqual(empty['traffic_quality']['label'], '⏳ Мало данных')
+        with patch('aurora_bot.handlers_admin.screen', new_callable=AsyncMock) as scr:
+            await cohort_behavior_screen(_call(99, 'adm:behavior:all:all'), self.db)
+            validate_section_html(scr.await_args.args[1])
+            _check_rich(self, scr.await_args.kwargs['rich_html'], scr.await_args.kwargs['reply_markup'])
+
+        # 1. Buyer (direct, premium, switched 2 providers -> paid in < 1m).
+        await self.db.register(701, 'b701', 'Buyer', via_start=True)
+        await self.db.execute('UPDATE users SET is_premium=1, first_start_at=?, last_seen=? WHERE user_id=701', (in_seconds(-120), in_seconds(-60)))
+        await self.db.execute(
+            "INSERT INTO screen_views(user_id,screen_key,tariff_id,first_viewed_at,last_viewed_at,views_count) VALUES(701,'preview',1,?,?,3)",
+            (in_seconds(-110), in_seconds(-90)),
+        )
+        o_fail = await self.shop.create_order(701, 1, 'stars')
+        await self.db.execute("UPDATE orders SET status='expired' WHERE id=?", (o_fail['id'],))
+        o_ok = await self.shop.create_order(701, 1, 'cactuspay')
+        await self.db.execute("UPDATE orders SET status='paid', paid_at=? WHERE id=?", (in_seconds(-80), o_ok['id']))
+
+        # 2. Abandoner alive (direct, last screen checkout, 1 provider).
+        await self.db.register(702, 'a702', 'Aband', via_start=True)
+        await self.db.execute('UPDATE users SET first_start_at=?, last_seen=? WHERE user_id=702', (in_seconds(-600), in_seconds(-400)))
+        await self.db.execute(
+            "INSERT INTO screen_views(user_id,screen_key,tariff_id,first_viewed_at,last_viewed_at,views_count) VALUES(702,'checkout',1,?,?,2)",
+            (in_seconds(-500), in_seconds(-400)),
+        )
+        o_ab = await self.shop.create_order(702, 1, 'stars')
+        await self.db.execute("UPDATE orders SET status='expired' WHERE id=?", (o_ab['id'],))
+
+        # 3. Stayer alive (last screen catalog, active 10m).
+        await self.db.register(703, 's703', 'Stay', via_start=True)
+        await self.db.execute('UPDATE users SET first_start_at=?, last_seen=? WHERE user_id=703', (in_seconds(-900), in_seconds(-300)))
+        await self.db.execute(
+            "INSERT INTO screen_views(user_id,screen_key,tariff_id,first_viewed_at,last_viewed_at,views_count) VALUES(703,'catalog',0,?,?,4)",
+            (in_seconds(-850), in_seconds(-300)),
+        )
+
+        # 4. Blocked with exact bot_blocked_at in 1-5m bucket, last screen tariff.
+        await self.db.register(704, 'x704', 'Blk', via_start=True)
+        await self.db.execute(
+            "UPDATE users SET first_start_at=?, last_seen=?, bot_blocked_at=?, bot_blocked_source='my_chat_member' WHERE user_id=704",
+            (in_seconds(-600), in_seconds(-580), in_seconds(-480)),
+        )
+        await self.db.execute(
+            "INSERT INTO screen_views(user_id,screen_key,tariff_id,first_viewed_at,last_viewed_at,views_count) VALUES(704,'tariff',2,?,?,1)",
+            (in_seconds(-590), in_seconds(-580)),
+        )
+
+        data = await cohort_behavior_summary(self.db, None)
+        self.assertEqual(data['total'], 4)
+        self.assertEqual(data['segments']['buyer']['users'], 1)
+        self.assertEqual(data['segments']['abandoner_alive']['users'], 1)
+        self.assertEqual(data['segments']['stayer_alive']['users'], 1)
+        self.assertEqual(data['segments']['blocked']['users'], 1)
+        self.assertEqual(data['last_screen']['blocked'], [('tariff', 1)])
+        self.assertEqual(data['last_screen']['stayer_alive'], [('catalog', 1)])
+        self.assertEqual(data['buyer_time']['<1m'], 1)
+        self.assertEqual(data['blocked_active']['<1m'], 1)
+        self.assertEqual(data['blocked_exact']['1-5m'], 1)
+        self.assertEqual(data['stayer_active']['5-30m'], 1)
+        self.assertEqual(data['provider_switching'], {'single_users': 1, 'single_buyers': 0, 'multi_users': 1, 'multi_buyers': 1})
+
+        with patch('aurora_bot.handlers_admin.screen', new_callable=AsyncMock) as scr:
+            await cohort_behavior_screen(_call(99, 'adm:behavior:7:all'), self.db)
+            text = scr.await_args.args[1]
+            self.assertIn('Качество трафика', text)
+            self.assertIn('Точный момент блокировки', text)
+            self.assertIn('Переключались (2+ способа)', text)
+            self.assertIn('до 1 мин.', text)
+            validate_section_html(text)
+            _check_rich(self, scr.await_args.kwargs['rich_html'], scr.await_args.kwargs['reply_markup'])
+
+            await stats(_call(99, 'adm:stats:7:all'), self.db, self.shop)
+            self.assertIn('adm:behavior:7:all', str(scr.await_args.kwargs['reply_markup']))
+            await audience_health_screen(_call(99, 'adm:audience:7:all'), self.db)
+            self.assertIn('adm:behavior:7:all', str(scr.await_args.kwargs['reply_markup']))

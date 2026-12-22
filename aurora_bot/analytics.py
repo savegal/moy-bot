@@ -1774,3 +1774,252 @@ async def users_origin_summary(db: Database) -> dict[str, int]:
         'direct': total - from_greetings,
         'whales': int(row.get('whales') or 0),
     }
+
+
+TIME_BUCKETS = ('<1m', '1-5m', '5-30m', '30m-24h', '>24h')
+
+
+def _bucket_sql(end_expr: str, start_expr: str) -> str:
+    diff = f"(strftime('%s', {end_expr}) - strftime('%s', {start_expr}))"
+    return (
+        f"CASE WHEN {diff} < 60 THEN '<1m' "
+        f"WHEN {diff} < 300 THEN '1-5m' "
+        f"WHEN {diff} < 1800 THEN '5-30m' "
+        f"WHEN {diff} < 86400 THEN '30m-24h' "
+        f"ELSE '>24h' END"
+    )
+
+
+async def cohort_behavior_summary(db: Database, days: int | None, *, source: str = 'all') -> dict:
+    """Return deep cohort behavior across buyers, abandoners, stayers, and blocked users."""
+    cutoff = report_cutoff(days)
+    blocked_expr = is_blocked_sql('u')
+    via_expr = via_greeting_sql('u')
+    where_parts = []
+    params: dict = {}
+    if days is not None:
+        where_parts.append('COALESCE(u.first_start_at, u.created_at) >= :cutoff')
+        params['cutoff'] = cutoff
+    if source == 'owner':
+        where_parts.append("COALESCE(u.source_kind, '') != 'partner'")
+    elif source == 'partner':
+        where_parts.append("u.source_kind = 'partner'")
+    where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ''
+
+    base_cte = f"""WITH u_seg AS (
+        SELECT u.user_id,
+               COALESCE(u.is_premium, 0) AS prem,
+               COALESCE(u.first_start_at, u.created_at) AS start_at,
+               COALESCE(u.last_seen, u.first_start_at, u.created_at) AS last_seen,
+               NULLIF(u.bot_blocked_at, '') AS bot_blocked_at,
+               CASE WHEN {blocked_expr} THEN 1 ELSE 0 END AS blocked,
+               CASE WHEN {via_expr} THEN 0 ELSE 1 END AS is_direct,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM orders o WHERE o.user_id=u.user_id
+                     AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+               ) THEN 1 ELSE 0 END AS is_buyer,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM orders o WHERE o.user_id=u.user_id
+                     AND o.provider!='admin' AND o.status IN ('pending','expired','failed')
+               ) THEN 1 ELSE 0 END AS has_unpaid,
+               (SELECT MIN(o.paid_at) FROM orders o WHERE o.user_id=u.user_id
+                  AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                  AND o.paid_at IS NOT NULL) AS first_paid_at
+        FROM users u
+        {where_sql}
+    ),
+    seg AS (
+        SELECT *,
+               CASE
+                   WHEN is_buyer=1 THEN 'buyer'
+                   WHEN blocked=1 THEN 'blocked'
+                   WHEN has_unpaid=1 THEN 'abandoner_alive'
+                   ELSE 'stayer_alive'
+               END AS segment
+        FROM u_seg
+    )"""
+
+    seg_rows, last_rows, buyer_t_rows, block_t_rows, block_exact_rows, stay_t_rows, switch_rows = await asyncio.gather(
+        db.read(
+            f"""{base_cte}
+            SELECT segment,
+                   COUNT(*) AS users,
+                   COALESCE(SUM(prem), 0) AS prem,
+                   COALESCE(SUM(is_direct), 0) AS direct_users,
+                   COALESCE(AVG(CASE WHEN last_seen>=start_at
+                       THEN (strftime('%s', last_seen) - strftime('%s', start_at)) / 60.0 END), 0) AS avg_active_mins,
+                   COALESCE(AVG((SELECT COALESCE(SUM(sv.views_count), 0)
+                                 FROM screen_views sv WHERE sv.user_id=seg.user_id)), 0) AS avg_clicks,
+                   COALESCE(AVG((SELECT COUNT(DISTINCT sv.tariff_id)
+                                 FROM screen_views sv
+                                 WHERE sv.user_id=seg.user_id AND sv.screen_key='tariff' AND sv.tariff_id>0)), 0) AS avg_tariffs,
+                   COUNT(CASE WHEN EXISTS (SELECT 1 FROM screen_views sv
+                       WHERE sv.user_id=seg.user_id AND sv.screen_key='preview') THEN 1 END) AS saw_preview,
+                   COUNT(CASE WHEN EXISTS (SELECT 1 FROM screen_views sv
+                       WHERE sv.user_id=seg.user_id AND sv.screen_key='reviews') THEN 1 END) AS saw_reviews,
+                   COUNT(CASE WHEN EXISTS (SELECT 1 FROM screen_views sv
+                       WHERE sv.user_id=seg.user_id AND sv.screen_key='checkout') THEN 1 END) AS saw_checkout,
+                   COUNT(CASE WHEN EXISTS (SELECT 1 FROM screen_views sv
+                       WHERE sv.user_id=seg.user_id AND sv.screen_key='info') THEN 1 END) AS saw_info,
+                   COUNT(CASE WHEN EXISTS (SELECT 1 FROM screen_views sv
+                       WHERE sv.user_id=seg.user_id AND sv.screen_key='help') THEN 1 END) AS saw_help
+            FROM seg GROUP BY segment""",
+            params,
+            many=True,
+        ),
+        db.read(
+            f"""{base_cte},
+            last_sv AS (
+                SELECT user_id, screen_key,
+                       ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY last_viewed_at DESC, views_count DESC) AS rn
+                FROM screen_views
+            )
+            SELECT seg.segment, COALESCE(l.screen_key, 'none') AS screen_key, COUNT(*) AS users
+            FROM seg LEFT JOIN last_sv l ON l.user_id=seg.user_id AND l.rn=1
+            WHERE seg.segment IN ('blocked', 'stayer_alive', 'abandoner_alive')
+            GROUP BY seg.segment, screen_key
+            ORDER BY seg.segment, users DESC, screen_key ASC""",
+            params,
+            many=True,
+        ),
+        db.read(
+            f"""{base_cte}
+            SELECT {_bucket_sql('first_paid_at', 'start_at')} AS bucket, COUNT(*) AS users
+            FROM seg WHERE is_buyer=1 AND first_paid_at IS NOT NULL
+            GROUP BY bucket""",
+            params,
+            many=True,
+        ),
+        db.read(
+            f"""{base_cte}
+            SELECT {_bucket_sql('last_seen', 'start_at')} AS bucket, COUNT(*) AS users
+            FROM seg WHERE segment='blocked'
+            GROUP BY bucket""",
+            params,
+            many=True,
+        ),
+        db.read(
+            f"""{base_cte}
+            SELECT {_bucket_sql('bot_blocked_at', 'start_at')} AS bucket, COUNT(*) AS users
+            FROM seg WHERE segment='blocked' AND bot_blocked_at IS NOT NULL
+            GROUP BY bucket""",
+            params,
+            many=True,
+        ),
+        db.read(
+            f"""{base_cte}
+            SELECT {_bucket_sql('last_seen', 'start_at')} AS bucket, COUNT(*) AS users
+            FROM seg WHERE segment='stayer_alive'
+            GROUP BY bucket""",
+            params,
+            many=True,
+        ),
+        db.read(
+            f"""{base_cte},
+            ord_prov AS (
+                SELECT o.user_id,
+                       COUNT(DISTINCT o.provider) AS prov_cnt,
+                       MAX(CASE WHEN o.status='paid' AND o.refund_requested_at IS NULL THEN 1 ELSE 0 END) AS bought
+                FROM orders o JOIN seg ON seg.user_id=o.user_id
+                WHERE o.provider!='admin'
+                GROUP BY o.user_id
+            )
+            SELECT CASE WHEN prov_cnt >= 2 THEN 'multi' ELSE 'single' END AS grp,
+                   COUNT(*) AS users,
+                   COALESCE(SUM(bought), 0) AS buyers
+            FROM ord_prov GROUP BY grp""",
+            params,
+            many=True,
+        ),
+    )
+
+    seg_keys = ('buyer', 'abandoner_alive', 'stayer_alive', 'blocked')
+    segments = {
+        k: {
+            'users': 0, 'prem': 0, 'direct_users': 0, 'avg_active_mins': 0.0,
+            'avg_clicks': 0.0, 'avg_tariffs': 0.0,
+            'saw_preview': 0, 'saw_reviews': 0, 'saw_checkout': 0, 'saw_info': 0, 'saw_help': 0,
+        }
+        for k in seg_keys
+    }
+    for r in seg_rows:
+        k = r['segment']
+        if k in segments:
+            segments[k] = {
+                'users': int(r['users'] or 0),
+                'prem': int(r['prem'] or 0),
+                'direct_users': int(r['direct_users'] or 0),
+                'avg_active_mins': round(float(r['avg_active_mins'] or 0.0), 1),
+                'avg_clicks': round(float(r['avg_clicks'] or 0.0), 1),
+                'avg_tariffs': round(float(r['avg_tariffs'] or 0.0), 2),
+                'saw_preview': int(r['saw_preview'] or 0),
+                'saw_reviews': int(r['saw_reviews'] or 0),
+                'saw_checkout': int(r['saw_checkout'] or 0),
+                'saw_info': int(r['saw_info'] or 0),
+                'saw_help': int(r['saw_help'] or 0),
+            }
+
+    last_screen: dict[str, list[tuple[str, int]]] = {
+        'blocked': [], 'stayer_alive': [], 'abandoner_alive': [],
+    }
+    for r in last_rows:
+        last_screen.setdefault(r['segment'], []).append((str(r['screen_key']), int(r['users'] or 0)))
+
+    def _buckets(rows: list[dict]) -> dict[str, int]:
+        out = dict.fromkeys(TIME_BUCKETS, 0)
+        for r in rows:
+            b = r['bucket']
+            if b in out:
+                out[b] = int(r['users'] or 0)
+        return out
+
+    buyer_time = _buckets(buyer_t_rows)
+    blocked_active = _buckets(block_t_rows)
+    blocked_exact = _buckets(block_exact_rows)
+    stayer_active = _buckets(stay_t_rows)
+
+    sw_map = {r['grp']: (int(r['users'] or 0), int(r['buyers'] or 0)) for r in switch_rows}
+    single_u, single_b = sw_map.get('single', (0, 0))
+    multi_u, multi_b = sw_map.get('multi', (0, 0))
+
+    total = sum(s['users'] for s in segments.values())
+    direct_u = sum(s['direct_users'] for s in segments.values())
+    prem_u = sum(s['prem'] for s in segments.values())
+    buyers = segments['buyer']['users']
+    checkout_u = sum(s['saw_checkout'] for s in segments.values())
+    direct_pct = round(direct_u / total * 100, 1) if total else 0.0
+    prem_pct = round(prem_u / total * 100, 1) if total else 0.0
+    checkout_pct = round(checkout_u / total * 100, 1) if total else 0.0
+    cr_pct = round(buyers / total * 100, 2) if total else 0.0
+
+    if total < 15:
+        q_label = '⏳ Мало данных'
+    elif cr_pct >= 3.0 or (prem_pct >= 15.0 and direct_pct >= 50.0):
+        q_label = '🔥 Горячий'
+    elif prem_pct < 8.0 and cr_pct < 1.5:
+        q_label = '🧊 Холодный'
+    else:
+        q_label = '🟡 Средний'
+
+    return {
+        'total': total,
+        'segments': segments,
+        'last_screen': last_screen,
+        'buyer_time': buyer_time,
+        'blocked_active': blocked_active,
+        'blocked_exact': blocked_exact,
+        'blocked_exact_total': sum(blocked_exact.values()),
+        'stayer_active': stayer_active,
+        'provider_switching': {
+            'single_users': single_u, 'single_buyers': single_b,
+            'multi_users': multi_u, 'multi_buyers': multi_b,
+        },
+        'traffic_quality': {
+            'label': q_label,
+            'total': total,
+            'direct_users': direct_u, 'direct_pct': direct_pct,
+            'prem_users': prem_u, 'prem_pct': prem_pct,
+            'checkout_users': checkout_u, 'checkout_pct': checkout_pct,
+            'buyers': buyers, 'cr_pct': cr_pct,
+        },
+    }
