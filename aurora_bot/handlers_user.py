@@ -37,6 +37,7 @@ from .access import AccessManager, validate_sale_channels
 from .greetings import WELCOME_CHAT_TYPES, WelcomeDelivery, greet_request, membership_changed
 from .legal import get_terms_of_service, get_privacy_policy
 from .live_stats import get_live_recent_purchases
+from .product_analytics import CATALOG_PAGE_SIZE, is_tiktok_archive, order_catalog_tariffs, record_catalog_impressions
 from .storefront import INLINE_LAYOUT, storefront_layout_for, storefront_scope
 from .ui import (
     button_tariff_name, cb, channel_entry_label, display_date, kb, link, esc, duration, duration_phrase, fmt_rub, is_https_url, is_menu_navigation_text,
@@ -352,25 +353,17 @@ async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database
                        preview_markup=None):
     tariffs = await shop.catalogs()
     catalog_order = (await db.setting('catalog_order') or {}).get('value', '')
-    if catalog_order:
-        positions = {tid.strip(): index for index, tid in enumerate(catalog_order.split(','))}
-        tariffs = sorted(tariffs, key=lambda tariff: positions.get(str(tariff['id']), len(positions)))
-    def is_tiktok(tariff):
-        name = re.sub(r'[^a-zа-я]', '', tariff['title'].lower())
-        return ('tiktok' in name or 'тикток' in name) and 'архив' in name
-
-    tariffs = sorted(tariffs, key=lambda tariff: (
-        0 if tariff_tier_kind(tariff['title'], tariff.get('tier', '')) == 'ultra'
-        else 1 if is_tiktok(tariff) else 2
-    ))
+    tariffs = order_catalog_tariffs(tariffs, catalog_order)
+    order_signature = ','.join(str(t['id']) for t in tariffs)
     promo = await shop.user_promo(target.from_user.id) if tariffs else None
-    page_size = 6
+    page_size = CATALOG_PAGE_SIZE
     page = min(page, max(0, (len(tariffs) - 1) // page_size))
+    page_items = tariffs[page * page_size:(page + 1) * page_size]
     rows = []
-    for t in tariffs[page * page_size:(page + 1) * page_size]:
+    for t in page_items:
         raw_title = t['title']
         tier_kind = tariff_tier_kind(raw_title, t.get('tier', ''))
-        tiktok = is_tiktok(t)
+        tiktok = is_tiktok_archive(t)
         style = 'primary' if tier_kind == 'ultra' else 'success' if tiktok else None
         title = short_tariff_name(raw_title, max_len=38)
         if tiktok:
@@ -422,6 +415,16 @@ async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database
     rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
     await send_section(msg, row, markup, fallback='Каталог временно пуст.', rich_markup=rich_markup)
     await _track_view(db, target, 'catalog', skip=preview_markup is not None, page=page)
+    if (preview_markup is None and tracking_enabled.get() and page_items
+            and not getattr(target.from_user, 'is_bot', False)):
+        await record_catalog_impressions(
+            db,
+            target.from_user.id,
+            page_items,
+            page=page,
+            order_signature=order_signature,
+            layout=storefront_layout_for(target.from_user.id),
+        )
 
 
 @router.message(F.text.in_({MENU_CATALOG, MENU_LEGACY_CATALOG, '◈ Каталог', 'Каталог', '🔐 Доступ к контенту'}))

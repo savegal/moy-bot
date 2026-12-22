@@ -2303,6 +2303,57 @@ class Database:
 
                     _restore_bundle_channels(con)
 
+                    # Catalog position impressions and full tariff version archive (user_version stays 35).
+                    con.execute('''CREATE TABLE IF NOT EXISTS catalog_impressions(
+                        id INTEGER PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        tariff_id INTEGER NOT NULL,
+                        tariff_version_id INTEGER,
+                        page INTEGER NOT NULL,
+                        position INTEGER NOT NULL,
+                        global_position INTEGER NOT NULL,
+                        shown_rub INTEGER NOT NULL DEFAULT 0,
+                        shown_stars INTEGER NOT NULL DEFAULT 0,
+                        layout TEXT NOT NULL DEFAULT '',
+                        order_signature TEXT NOT NULL DEFAULT '',
+                        source_kind TEXT NOT NULL DEFAULT '',
+                        premium INTEGER,
+                        shown_at TEXT NOT NULL
+                    )''')
+                    con.execute('CREATE INDEX IF NOT EXISTS cat_imp_time ON catalog_impressions(shown_at, tariff_id)')
+                    con.execute('CREATE INDEX IF NOT EXISTS cat_imp_user_tariff ON catalog_impressions(user_id, tariff_id, shown_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS cat_imp_tariff_pos ON catalog_impressions(tariff_id, global_position, shown_at)')
+                    con.execute('''CREATE TABLE IF NOT EXISTS tariff_versions(
+                        id INTEGER PRIMARY KEY,
+                        tariff_id INTEGER NOT NULL,
+                        version_no INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        preview_description TEXT NOT NULL DEFAULT '',
+                        rub INTEGER NOT NULL DEFAULT 0,
+                        stars INTEGER NOT NULL DEFAULT 0,
+                        duration_days INTEGER NOT NULL DEFAULT 0,
+                        tier TEXT NOT NULL DEFAULT '',
+                        active INTEGER NOT NULL DEFAULT 0,
+                        media_id TEXT NOT NULL DEFAULT '',
+                        media_type TEXT NOT NULL DEFAULT '',
+                        preview_media_id TEXT NOT NULL DEFAULT '',
+                        preview_media_type TEXT NOT NULL DEFAULT '',
+                        catalog_page INTEGER,
+                        catalog_position INTEGER,
+                        catalog_global_position INTEGER,
+                        order_signature TEXT NOT NULL DEFAULT '',
+                        changed_fields TEXT NOT NULL DEFAULT '',
+                        changed_by INTEGER,
+                        created_at TEXT NOT NULL,
+                        ended_at TEXT,
+                        UNIQUE(tariff_id, version_no)
+                    )''')
+                    con.execute('CREATE INDEX IF NOT EXISTS tariff_versions_lookup ON tariff_versions(tariff_id, created_at DESC, id DESC)')
+                    con.execute('CREATE INDEX IF NOT EXISTS tariff_versions_active ON tariff_versions(tariff_id, ended_at)')
+                    from .product_analytics import seed_baseline_tariff_versions_con
+                    seed_baseline_tariff_versions_con(con)
+
                     # Seed dormant promo code for broadcast campaigns; disabled on entry
                     # so cold traffic checks out at storefront prices without extra friction.
                     con.execute('''INSERT OR IGNORE INTO promos(code, discount, max_uses, enabled)

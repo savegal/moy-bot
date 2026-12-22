@@ -59,9 +59,11 @@ from .ui import (
     is_menu_navigation_text, product_text, rendered_section, rich_paragraphs, rich_table, send_section, send_text,
     tariff_section, tariff_view_media, validate_section_html,
 )
+from .handlers_admin_analytics import analytics_extra_router
 from .handlers_admin_partners import partner_admin_router
 from .handlers_admin_stars import stars_admin_router
 from .handlers_admin_journey import journey_admin_router
+from .product_analytics import record_tariff_version, sync_catalog_version_positions
 from .handlers_user import (
     _send_checkout_screen, _send_profile, refunded_stars, render_help_message, render_home, render_info, render_stats,
     send_review_gallery, show_catalog, successful_stars,
@@ -88,6 +90,7 @@ router.callback_query.filter(F.message.chat.type == 'private', IsAdmin())
 router.include_router(partner_admin_router)
 router.include_router(stars_admin_router)
 router.include_router(journey_admin_router)
+router.include_router(analytics_extra_router)
 
 
 @router.message.outer_middleware()
@@ -722,7 +725,10 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         (cb('👁 Просмотры', f'adm:views:{period}:{source}:0'), cb('📣 Кампании', f'adm:campaigns:{period}')),
         (cb('🩺 База и блокировки', f'adm:audience:{period}:{source}'),
          cb('🧭 Поведение когорт', f'adm:behavior:{period}:{source}')),
-        (cb('🧭 Путь покупателей', f'adm:journey:{period}:{source}:all:0'),),
+        (cb('🧭 Путь покупателей', f'adm:journey:{period}:{source}:all:0'),
+         cb('📐 Позиции каталога', f'adm:catpos:{period}:{source}')),
+        (cb('📈 Когорты (сроки)', f'adm:cohorts:{period if period != "1" else "7"}:{source}:all'),
+         cb('🕘 Версии и цены', 'adm:tver:list')),
         (cb('💳 Воронка оплат', f'adm:views:pay:{period}:{source}'),
          cb('🚫 Заблокировали', 'adm:users:blocked:0')),
     )
@@ -2628,7 +2634,7 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
     rows = [
         (cb('✏️ Название', f'adm:tf:{tid}:title'), cb('📝 Описание', f'adm:tf:{tid}:description')),
         (cb('⭐ Цена в Stars', f'adm:tf:{tid}:stars'), cb('₽ Цена в рублях', f'adm:tf:{tid}:rub')),
-        (cb('🕓 Срок', f'adm:tf:{tid}:duration_days'),),
+        (cb('🕓 Срок', f'adm:tf:{tid}:duration_days'), cb('🕘 Версии и цены', f'adm:tver:{tid}:0')),
         (cb('🔄 Привязать новый канал', f'adm:dreplace:{tid}', style='primary'),),
         (cb('👁 Что получит покупатель', f'adm:dpreview:{tid}'), cb('🔑 Настроить выдачу', f'adm:tf:{tid}:delivery')),
         (cb('🖼 Медиа карточки', f'adm:tm:{tid}'), cb('👀 Что внутри?', f'adm:tinside:{tid}')),
@@ -2720,6 +2726,8 @@ async def tariff_cycle_tier(call: CallbackQuery, shop: Shop, db: Database):
     cycle = {'': 'ultra', 'ultra': 'diamond', 'diamond': 'regular'}
     next_tier = cycle.get(current, 'regular')
     await db.execute('UPDATE tariffs SET tier=? WHERE id=?', (next_tier, tid))
+    await record_tariff_version(db, tid, changed_by=call.from_user.id)
+    await sync_catalog_version_positions(db, changed_by=call.from_user.id)
     await db.audit(call.from_user.id, 'tariff_tier', f'{tid}:{next_tier}')
     await call.answer()
     await tariff_screen(call, await shop.get_tariff(tid), notice='Класс тарифа обновлён.')
@@ -2755,6 +2763,8 @@ async def tariff_publish(call: CallbackQuery, shop: Shop, db: Database, bot: Bot
         return changed
     changed = await db.atomic(publish)
     if changed:
+        await record_tariff_version(db, int(tid), changed_by=call.from_user.id)
+        await sync_catalog_version_positions(db, changed_by=call.from_user.id)
         await db.audit(call.from_user.id, 'tariff_edit', f'{tid}:active={active}')
     current = await shop.get_tariff(int(tid))
     notice = 'Параметры товара изменились. Проверьте их и повторите действие.' if current['active'] != int(active) else ''
@@ -3007,6 +3017,9 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
             raise ShopError('Товар изменился в другой сессии. Проверьте параметры и повторите ввод.')
     except ValueError as exc:
         return await message.answer(esc(exc))
+    await record_tariff_version(db, tid, changed_by=message.from_user.id)
+    if field == 'title':
+        await sync_catalog_version_positions(db, changed_by=message.from_user.id)
     await db.audit(message.from_user.id, 'tariff_edit', f'{tid}:{field}')
     await state.clear()
     render = tariff_inside_screen if field == 'preview_description' else tariff_screen
@@ -3143,6 +3156,7 @@ async def new_tariff_save(message: Message, state: FSMContext, db: Database, bot
             tid = await db.atomic(create)
     except ValueError as exc:
         return await message.answer(esc(exc))
+    await record_tariff_version(db, tid, changed_by=message.from_user.id, reason='initial')
     await db.audit(message.from_user.id, 'tariff_new', str(tid))
     await state.clear()
     await tariff_screen(message, await shop.get_tariff(tid),
@@ -3227,6 +3241,7 @@ async def tariff_media_save(message: Message, state: FSMContext, db: Database, s
     if not changed:
         return await message.answer('Чтобы удалить обложку, сначала скройте товар с витрины.',
                                     reply_markup=form_nav('◀️ К товару', f'adm:t:{tid}'))
+    await record_tariff_version(db, tid, changed_by=message.from_user.id)
     await db.audit(message.from_user.id, audit_action, f"{tid}:{kind or 'clear'}")
     await state.clear()
     if data.get('media_library'):
@@ -5573,6 +5588,7 @@ async def micro_admin_create(call: CallbackQuery, db: Database):
 
     tid = await db.atomic(create)
     if tid:
+        await record_tariff_version(db, tid, changed_by=call.from_user.id, reason='initial')
         await db.audit(call.from_user.id, 'micro_offer_create', str(tid))
     await call.answer()
     await _render_micro_admin(call, db)
