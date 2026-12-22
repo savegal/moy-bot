@@ -36,11 +36,59 @@ def is_permanent_delivery_error(exc: Exception) -> bool:
     return False
 
 
-async def mark_permanent_delivery_block(db: Database, user_id: int) -> None:
+def is_blocked_sql(alias: str = 'u') -> str:
+    """SQL predicate matching users who blocked the bot or permanently failed DM delivery."""
+    return (
+        f"(COALESCE({alias}.bot_blocked_at,'')!='' "
+        f"OR COALESCE({alias}.promo_push_retry_at,'')>='9999-' "
+        f"OR COALESCE({alias}.review_push_retry_at,'')>='9999-')"
+    )
+
+
+def hot_abandoners_sql(alias: str = 'u') -> str:
+    """SQL predicate matching reachable users who reached checkout/created an order without buying."""
+    return (
+        f"NOT {is_blocked_sql(alias)} "
+        f"AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id "
+        "AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL) "
+        f"AND (EXISTS (SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id "
+        "AND o.provider!='admin' AND o.status IN ('pending','expired','failed')) "
+        f"OR EXISTS (SELECT 1 FROM screen_views sv WHERE sv.user_id={alias}.user_id "
+        "AND sv.screen_key='checkout'))"
+    )
+
+
+async def mark_permanent_delivery_block(db: Database, user_id: int, *, source: str = 'push_error') -> None:
     """Suppress future promo/review/reminder dispatches after a permanent Telegram block."""
+    timestamp = now()
     await db.execute(
-        'UPDATE users SET promo_push_retry_at=?, review_push_retry_at=? WHERE user_id=?',
-        (PERMANENT_BLOCK_UNTIL, PERMANENT_BLOCK_UNTIL, user_id),
+        """UPDATE users SET
+               promo_push_retry_at=?,
+               review_push_retry_at=?,
+               bot_blocked_at=COALESCE(NULLIF(bot_blocked_at, ''), ?),
+               bot_blocked_source=CASE
+                   WHEN ?='my_chat_member' OR COALESCE(NULLIF(bot_blocked_at, ''), '')=''
+                   THEN ? ELSE bot_blocked_source END
+           WHERE user_id=?""",
+        (PERMANENT_BLOCK_UNTIL, PERMANENT_BLOCK_UNTIL, timestamp, source, source, user_id),
+    )
+
+
+async def mark_user_unblocked(db: Database, user_id: int) -> None:
+    """Clear permanent block markers when a user unblocks/restarts the bot in private chat."""
+    timestamp = now()
+    await db.execute(
+        """UPDATE users SET
+               bot_blocked_at=NULL,
+               bot_blocked_source='',
+               bot_unblocked_at=?,
+               promo_push_retry_at=CASE WHEN COALESCE(promo_push_retry_at,'')>='9999-' THEN NULL ELSE promo_push_retry_at END,
+               review_push_retry_at=CASE WHEN COALESCE(review_push_retry_at,'')>='9999-' THEN NULL ELSE review_push_retry_at END
+           WHERE user_id=?
+             AND (COALESCE(bot_blocked_at,'')!=''
+                  OR COALESCE(promo_push_retry_at,'')>='9999-'
+                  OR COALESCE(review_push_retry_at,'')>='9999-')""",
+        (timestamp, user_id),
     )
 
 
@@ -465,10 +513,14 @@ def partner_balance_con(con, partner_id: int, timestamp: str) -> dict:
         COALESCE(SUM(partner_stars), 0) AS earned_stars,
         COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at, '') <= :now
                           THEN partner_rub END), 0) AS unlocked_rub,
-        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at) <= :now
+        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at, '') <= :now
                           THEN partner_stars END), 0) AS unlocked_stars,
-        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at) > :now
-                          THEN partner_stars END), 0) AS hold_stars
+        COALESCE(SUM(CASE WHEN COALESCE(partner_available_at, paid_at, '') > :now
+                          THEN partner_stars END), 0) AS hold_stars,
+        MIN(CASE WHEN COALESCE(partner_available_at, paid_at, '') > :now AND partner_rub > 0
+                 THEN partner_available_at END) AS next_rub_unlock_at,
+        MIN(CASE WHEN COALESCE(partner_available_at, paid_at, '') > :now AND partner_stars > 0
+                 THEN partner_available_at END) AS next_stars_unlock_at
         FROM orders WHERE partner_id=:partner AND status='paid' AND refund_requested_at IS NULL
           AND provider!='admin'""", {'now': timestamp, 'partner': partner_id}).fetchone()
     paid = con.execute("""SELECT COALESCE(SUM(amount_rub), 0) AS paid_rub,
@@ -483,16 +535,23 @@ def partner_balance_con(con, partner_id: int, timestamp: str) -> dict:
     paid_rub = round(float(paid['paid_rub'] or 0), 2)
     unlocked_stars = int(accrued['unlocked_stars'] or 0)
     paid_stars = int(paid['paid_stars'] or 0)
+    avail_rub = round(unlocked_rub - paid_rub, 2)
+    if avail_rub == 0:
+        avail_rub = 0.0
+    next_candidates = [x for x in (accrued['next_rub_unlock_at'], accrued['next_stars_unlock_at']) if x]
     return {
         'earned_rub': earned_rub,
-        'hold_rub': round(earned_rub - unlocked_rub, 2),
+        'hold_rub': round(max(0.0, earned_rub - unlocked_rub), 2),
         'earned_stars': int(accrued['earned_stars'] or 0),
         'unlocked_stars': unlocked_stars,
         'hold_stars': int(accrued['hold_stars'] or 0),
         'paid_rub': paid_rub,
         'paid_stars': paid_stars,
-        'available_rub': round(unlocked_rub - paid_rub, 2),
+        'available_rub': avail_rub,
         'available_stars': unlocked_stars - paid_stars,
+        'next_rub_unlock_at': accrued['next_rub_unlock_at'],
+        'next_stars_unlock_at': accrued['next_stars_unlock_at'],
+        'next_unlock_at': min(next_candidates) if next_candidates else None,
         'open_request': dict(open_req) if open_req else None,
     }
 
@@ -505,55 +564,90 @@ async def partner_balance(db: Database, partner_id: int) -> dict:
 
     return await asyncio.to_thread(read)
 
+
 async def partner_dashboard_stats(db: Database, partner_id: int, days: int | None) -> dict:
     req_cutoff = request_cutoff(days)
     paid_cutoff = report_cutoff(days)
+    rates = await revenue_rates(db)
+    net_expr = net_revenue_sql('o')
     funnel = await db.read("""WITH requests AS (
         SELECT e.id,e.user_id,e.sent_at,e.bot_started_at FROM greeting_events e
-        WHERE e.partner_id=? AND e.requested_at>=?
+        WHERE e.partner_id=:partner_id AND e.requested_at>=:req_cutoff
     ), cohort AS (
         SELECT user_id, MAX(sent_at IS NOT NULL) AS delivered, MAX(bot_started_at IS NOT NULL) AS started
         FROM requests GROUP BY user_id
+    ), cohort_paid AS (
+        SELECT COUNT(DISTINCT o.user_id) AS buyers
+        FROM requests r JOIN orders o ON o.greeting_event_id=r.id AND o.user_id=r.user_id
+        WHERE r.bot_started_at IS NOT NULL AND o.created_at>=r.bot_started_at
+          AND o.partner_id=:partner_id AND o.status='paid' AND o.provider!='admin'
+          AND o.refund_requested_at IS NULL
     )
     SELECT (SELECT COUNT(*) FROM requests) AS requests, COUNT(*) AS applicants,
-        COALESCE(SUM(delivered),0) AS delivered, COALESCE(SUM(started),0) AS started
-    FROM cohort""", (partner_id, req_cutoff))
-    fin = await db.read("""SELECT
+        COALESCE(SUM(delivered),0) AS delivered, COALESCE(SUM(started),0) AS started,
+        COALESCE((SELECT buyers FROM cohort_paid), 0) AS cohort_buyers
+    FROM cohort""", {'partner_id': partner_id, 'req_cutoff': req_cutoff})
+    fin = await db.read(f"""SELECT
         COUNT(*) AS orders,
-        COUNT(DISTINCT user_id) AS buyers,
-        COALESCE(SUM(CASE WHEN provider!='stars' THEN net_rub ELSE 0 END), 0) AS rub_net,
-        COALESCE(SUM(partner_rub), 0) AS partner_rub,
-        COALESCE(SUM(CASE WHEN provider='stars' THEN amount_stars ELSE 0 END), 0) AS stars_gross,
-        COALESCE(SUM(partner_stars), 0) AS partner_stars
+        COUNT(DISTINCT o.user_id) AS buyers,
+        COALESCE(SUM(CASE WHEN o.provider!='stars' THEN {net_expr} ELSE 0 END), 0) AS rub_net,
+        COALESCE(SUM(o.partner_rub), 0) AS partner_rub,
+        COALESCE(SUM(CASE WHEN o.provider='stars' THEN o.amount_stars ELSE 0 END), 0) AS stars_gross,
+        COALESCE(SUM(o.partner_stars), 0) AS partner_stars,
+        COUNT(CASE WHEN o.provider='cactuspay' AND o.cactus_fee_minor IS NULL THEN 1 END) AS cactus_pending
+        FROM orders o
+        WHERE o.partner_id=:partner_id AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+          AND o.paid_at>=:paid_cutoff""", {'partner_id': partner_id, 'paid_cutoff': paid_cutoff, **rates})
+    refunds = await db.read("""SELECT
+        COUNT(*) AS refunded_orders,
+        COALESCE(SUM(CASE WHEN provider!='stars' THEN partner_rub ELSE 0 END), 0) AS refunded_rub,
+        COALESCE(SUM(CASE WHEN provider='stars' THEN partner_stars ELSE 0 END), 0) AS refunded_stars
         FROM orders
-        WHERE partner_id=? AND status='paid' AND provider!='admin' AND refund_requested_at IS NULL
-          AND paid_at>=?""", (partner_id, paid_cutoff))
+        WHERE partner_id=? AND status='refunded' AND provider!='admin'
+          AND COALESCE(paid_at, created_at)>=?""", (partner_id, paid_cutoff))
+    orders = int(fin['orders'] or 0)
+    buyers = int(fin['buyers'] or 0)
+    rub_net = round(float(fin['rub_net'] or 0), 2)
+    stars_gross = int(fin['stars_gross'] or 0)
+    star_rub = rates['star_usd'] * rates['usd_rub']
+    avg_check_rub = round((rub_net + stars_gross * star_rub) / orders, 2) if orders else None
     return {
         'requests': int(funnel['requests'] or 0),
         'applicants': int(funnel['applicants'] or 0),
         'delivered': int(funnel['delivered'] or 0),
         'started': int(funnel['started'] or 0),
-        'orders': int(fin['orders'] or 0),
-        'buyers': int(fin['buyers'] or 0),
-        'rub_net': round(float(fin['rub_net'] or 0), 2),
+        'cohort_buyers': int(funnel['cohort_buyers'] or 0),
+        'orders': orders,
+        'buyers': buyers,
+        'repeat_orders': max(0, orders - buyers),
+        'rub_net': rub_net,
         'partner_rub': round(float(fin['partner_rub'] or 0), 2),
-        'stars_gross': int(fin['stars_gross'] or 0),
+        'stars_gross': stars_gross,
         'partner_stars': int(fin['partner_stars'] or 0),
+        'cactus_pending': int(fin['cactus_pending'] or 0),
+        'refunded_orders': int(refunds['refunded_orders'] or 0),
+        'refunded_rub': round(float(refunds['refunded_rub'] or 0), 2),
+        'refunded_stars': int(refunds['refunded_stars'] or 0),
+        'avg_check_rub': avg_check_rub,
     }
 
 
 async def partner_product_sales(db: Database, partner_id: int, days: int | None, limit: int, offset: int):
-    return await db.read("""SELECT t.id, COALESCE(t.title, o.title) AS title,
+    rates = await revenue_rates(db)
+    net_expr = net_revenue_sql('o')
+    return await db.read(f"""SELECT t.id, COALESCE(t.title, o.title) AS title,
         COUNT(*) AS sales, COUNT(DISTINCT o.user_id) AS buyers,
         COALESCE(SUM(o.partner_rub), 0) AS partner_rub,
         COALESCE(SUM(o.partner_stars), 0) AS partner_stars,
-        COALESCE(SUM(CASE WHEN o.provider!='stars' THEN o.net_rub ELSE 0 END), 0) AS net_rub
+        COALESCE(SUM(CASE WHEN o.provider!='stars' THEN {net_expr} ELSE 0 END), 0) AS net_rub
         FROM orders o LEFT JOIN tariffs t ON t.id=o.tariff_id
-        WHERE o.partner_id=? AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-          AND o.paid_at>=?
+        WHERE o.partner_id=:partner_id AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+          AND o.paid_at>=:cutoff
         GROUP BY t.id, COALESCE(t.title, o.title)
         ORDER BY sales DESC, partner_rub DESC, partner_stars DESC, title
-        LIMIT ? OFFSET ?""", (partner_id, report_cutoff(days), limit, offset), many=True)
+        LIMIT :limit OFFSET :offset""",
+        {'partner_id': partner_id, 'cutoff': report_cutoff(days), 'limit': limit, 'offset': offset, **rates},
+        many=True)
 
 
 async def partner_channels_list(db: Database, partner_id: int):
@@ -561,9 +655,17 @@ async def partner_channels_list(db: Database, partner_id: int):
         (SELECT COUNT(DISTINCT e.user_id) FROM greeting_events e WHERE e.chat_id=c.chat_id AND e.partner_id=c.partner_id) AS applicants,
         (SELECT COUNT(DISTINCT e.user_id) FROM greeting_events e WHERE e.chat_id=c.chat_id AND e.partner_id=c.partner_id
          AND e.sent_at IS NOT NULL) AS delivered,
+        (SELECT COUNT(DISTINCT e.user_id) FROM greeting_events e WHERE e.chat_id=c.chat_id AND e.partner_id=c.partner_id
+         AND e.bot_started_at IS NOT NULL) AS started,
         (SELECT COUNT(*) FROM orders o JOIN greeting_events e ON e.id=o.greeting_event_id
          WHERE e.chat_id=c.chat_id AND o.partner_id=c.partner_id
-           AND o.status='paid' AND o.refund_requested_at IS NULL AND o.provider!='admin') AS paid_orders
+           AND o.status='paid' AND o.refund_requested_at IS NULL AND o.provider!='admin') AS paid_orders,
+        COALESCE((SELECT SUM(o.partner_rub) FROM orders o JOIN greeting_events e ON e.id=o.greeting_event_id
+         WHERE e.chat_id=c.chat_id AND o.partner_id=c.partner_id
+           AND o.status='paid' AND o.refund_requested_at IS NULL AND o.provider!='admin'), 0) AS partner_rub,
+        COALESCE((SELECT SUM(o.partner_stars) FROM orders o JOIN greeting_events e ON e.id=o.greeting_event_id
+         WHERE e.chat_id=c.chat_id AND o.partner_id=c.partner_id
+           AND o.status='paid' AND o.refund_requested_at IS NULL AND o.provider!='admin'), 0) AS partner_stars
         FROM welcome_channels c WHERE c.partner_id=? AND c.owner_type='partner'
         ORDER BY c.title, c.chat_id""", (partner_id,), many=True)
 
@@ -609,9 +711,9 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
     timestamp = now()
     liabilities = await db.read("""WITH earnings AS (
         SELECT partner_id,SUM(CASE WHEN COALESCE(partner_available_at,paid_at,'')<=:now THEN partner_rub ELSE 0 END) AS rub,
-            SUM(CASE WHEN COALESCE(partner_available_at,paid_at)>:now THEN partner_rub ELSE 0 END) AS hold_rub,
-            SUM(CASE WHEN COALESCE(partner_available_at,paid_at)<=:now THEN partner_stars ELSE 0 END) AS stars,
-            SUM(CASE WHEN COALESCE(partner_available_at,paid_at)>:now THEN partner_stars ELSE 0 END) AS hold
+            SUM(CASE WHEN COALESCE(partner_available_at,paid_at,'')>:now THEN partner_rub ELSE 0 END) AS hold_rub,
+            SUM(CASE WHEN COALESCE(partner_available_at,paid_at,'')<=:now THEN partner_stars ELSE 0 END) AS stars,
+            SUM(CASE WHEN COALESCE(partner_available_at,paid_at,'')>:now THEN partner_stars ELSE 0 END) AS hold
         FROM orders WHERE partner_id IS NOT NULL AND status='paid' AND refund_requested_at IS NULL
           AND provider!='admin' GROUP BY partner_id
     ), payouts AS (
@@ -667,13 +769,24 @@ async def partners_report(db: Database, days: int | None):
     cutoff = report_cutoff(days)
     req_cutoff = request_cutoff(days)
     timestamp = now()
-    return await db.read("""SELECT p.user_id, p.project_name, p.contact, p.share_pct, p.status,
+    rates = await revenue_rates(db)
+    net_expr = net_revenue_sql('o')
+    return await db.read(f"""SELECT p.user_id, p.project_name, p.contact, p.share_pct, p.status,
         (SELECT COUNT(*) FROM welcome_channels c WHERE c.partner_id=p.user_id AND c.owner_type='partner') AS channels,
         (SELECT COUNT(DISTINCT e.user_id) FROM greeting_events e
          WHERE e.partner_id=p.user_id AND e.requested_at>=:req_cutoff) AS applicants,
+        (SELECT COUNT(DISTINCT e.user_id) FROM greeting_events e
+         WHERE e.partner_id=p.user_id AND e.requested_at>=:req_cutoff AND e.bot_started_at IS NOT NULL) AS started,
         COALESCE((SELECT COUNT(*) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff), 0) AS orders,
-        COALESCE((SELECT SUM(o.net_rub) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
+        COALESCE((SELECT COUNT(DISTINCT o.user_id) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
+                  AND o.provider!='admin' AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff), 0) AS buyers,
+        COALESCE((SELECT COUNT(*) FROM orders o WHERE o.partner_id=p.user_id AND o.status='refunded'
+                  AND o.provider!='admin' AND COALESCE(o.paid_at, o.created_at)>=:cutoff), 0) AS refunded_orders,
+        COALESCE((SELECT COUNT(*) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
+                  AND o.provider='cactuspay' AND o.cactus_fee_minor IS NULL
+                  AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff), 0) AS cactus_pending,
+        COALESCE((SELECT SUM({net_expr}) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff), 0) AS net_rub,
         COALESCE((SELECT SUM(o.partner_rub) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff), 0) AS partner_rub,
@@ -688,17 +801,17 @@ async def partners_report(db: Database, days: int | None):
          - COALESCE((SELECT SUM(pp.amount_rub) FROM partner_payouts pp WHERE pp.partner_id=p.user_id), 0) AS due_rub,
         COALESCE((SELECT SUM(o.partner_rub) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL
-                  AND COALESCE(o.partner_available_at, o.paid_at)>:now), 0) AS hold_rub,
+                  AND COALESCE(o.partner_available_at, o.paid_at, '')>:now), 0) AS hold_rub,
         COALESCE((SELECT SUM(o.partner_stars) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL
-                  AND COALESCE(o.partner_available_at, o.paid_at)<=:now), 0)
+                  AND COALESCE(o.partner_available_at, o.paid_at, '')<=:now), 0)
          - COALESCE((SELECT SUM(pp.amount_stars) FROM partner_payouts pp WHERE pp.partner_id=p.user_id), 0) AS due_stars,
         COALESCE((SELECT SUM(o.partner_stars) FROM orders o WHERE o.partner_id=p.user_id AND o.status='paid'
                   AND o.provider!='admin' AND o.refund_requested_at IS NULL
-                  AND COALESCE(o.partner_available_at, o.paid_at)>:now), 0) AS hold_stars
+                  AND COALESCE(o.partner_available_at, o.paid_at, '')>:now), 0) AS hold_stars
         FROM partners p
         ORDER BY p.status='active' DESC, partner_rub DESC, p.created_at DESC""",
-        {'cutoff': cutoff, 'req_cutoff': req_cutoff, 'now': timestamp}, many=True)
+        {'cutoff': cutoff, 'req_cutoff': req_cutoff, 'now': timestamp, **rates}, many=True)
 
 
 TRACKED_SCREENS = ('catalog', 'tariff', 'preview', 'checkout', 'stats', 'help', 'reviews', 'info')
@@ -1328,6 +1441,7 @@ async def behavior_insights_report(db: Database, days: int | None, *, source: st
         )
         SELECT CASE WHEN COALESCE(u.is_premium, 0) != 0 THEN 'premium' ELSE 'regular' END AS seg,
                COUNT(*) AS users,
+               SUM(CASE WHEN {is_blocked_sql('u')} THEN 1 ELSE 0 END) AS blocked,
                SUM(CASE WHEN tv.user_id IS NOT NULL THEN 1 ELSE 0 END) AS tariff_viewers,
                SUM(CASE WHEN pu.user_id IS NOT NULL THEN 1 ELSE 0 END) AS buyers
         FROM base_users b
@@ -1363,6 +1477,7 @@ async def behavior_insights_report(db: Database, days: int | None, *, source: st
         tr = top_map.get(seg)
         premium_split[seg] = {
             'users': int(sr.get('users') or 0),
+            'blocked': int(sr.get('blocked') or 0),
             'tariff_viewers': int(sr.get('tariff_viewers') or 0),
             'buyers': int(sr.get('buyers') or 0),
             'top_tariff_title': tr['title'] if tr else None,
@@ -1382,7 +1497,7 @@ async def payment_methods_funnel(db: Database, days: int | None, *, source: str 
     cutoff = report_cutoff(days)
     period_orders_cte = f"""period_orders AS (
         SELECT o.user_id, o.provider, o.status, o.amount_rub, o.amount_stars,
-               o.checkout_shown_at, o.invoice_sent_at, o.invoice_sending_at,
+               o.checkout_shown_at, o.invoice_shown_at, o.invoice_sent_at, o.invoice_sending_at,
                o.payment_url, o.external_id, o.checkout_id, o.paid_at, o.refund_requested_at,
                o.invoice_failure_at, o.invoice_rejected_at
         FROM orders o
@@ -1414,11 +1529,21 @@ async def payment_methods_funnel(db: Database, days: int | None, *, source: str 
                 OR payment_url != '' OR checkout_id != '' OR paid_at IS NOT NULL
             ) THEN user_id END) AS stars_checkout_users,
             COUNT(DISTINCT CASE WHEN provider = 'stars' AND (
+                invoice_shown_at IS NOT NULL OR checkout_id != '' OR (status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL)
+            ) THEN user_id END) AS stars_invoice_shown_users,
+            COUNT(DISTINCT CASE WHEN provider = 'stars' AND (
                 checkout_id != '' OR (status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL)
             ) THEN user_id END) AS stars_precheckout_users,
             COUNT(DISTINCT CASE WHEN provider = 'stars' AND status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN user_id END) AS stars_paid_users,
             COUNT(CASE WHEN provider = 'stars' AND status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN 1 END) AS stars_paid_orders,
-            COALESCE(SUM(CASE WHEN provider = 'stars' AND status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN amount_stars ELSE 0 END), 0) AS stars_sum
+            COALESCE(SUM(CASE WHEN provider = 'stars' AND status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN amount_stars ELSE 0 END), 0) AS stars_sum,
+            COUNT(CASE WHEN provider = 'stars' AND status IN ('expired', 'failed') THEN 1 END) AS stars_abandoned_orders,
+            COALESCE(SUM(CASE WHEN provider = 'stars' AND status IN ('expired', 'failed') THEN amount_stars ELSE 0 END), 0) AS stars_abandoned_stars,
+            COALESCE(SUM(CASE WHEN provider = 'stars' AND status IN ('expired', 'failed') THEN amount_rub ELSE 0 END), 0) AS stars_abandoned_rub,
+            COUNT(DISTINCT CASE WHEN provider = 'stars' AND status IN ('expired', 'failed')
+                AND NOT EXISTS (SELECT 1 FROM period_orders p2 WHERE p2.user_id = period_orders.user_id
+                                AND p2.provider = 'stars' AND p2.status = 'paid' AND p2.refund_requested_at IS NULL)
+                THEN user_id END) AS stars_abandoned_users
         FROM period_orders""",
         {'cutoff': cutoff},
     ) or {}
@@ -1432,7 +1557,13 @@ async def payment_methods_funnel(db: Database, days: int | None, *, source: str 
                COUNT(DISTINCT CASE WHEN invoice_rejected_at IS NOT NULL THEN user_id END) AS failed_creation_users,
                COUNT(DISTINCT CASE WHEN status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN user_id END) AS paid_users,
                COUNT(CASE WHEN status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN 1 END) AS paid_orders,
-               COALESCE(SUM(CASE WHEN status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN amount_rub ELSE 0 END), 0) AS rub_sum
+               COALESCE(SUM(CASE WHEN status = 'paid' AND refund_requested_at IS NULL AND paid_at IS NOT NULL THEN amount_rub ELSE 0 END), 0) AS rub_sum,
+               COUNT(CASE WHEN status IN ('expired', 'failed') THEN 1 END) AS abandoned_orders,
+               COALESCE(SUM(CASE WHEN status IN ('expired', 'failed') THEN amount_rub ELSE 0 END), 0) AS abandoned_rub,
+               COUNT(DISTINCT CASE WHEN status IN ('expired', 'failed')
+                   AND NOT EXISTS (SELECT 1 FROM period_orders p2 WHERE p2.user_id = period_orders.user_id
+                                   AND p2.provider = period_orders.provider AND p2.status = 'paid' AND p2.refund_requested_at IS NULL)
+                   THEN user_id END) AS abandoned_users
         FROM period_orders
         WHERE provider != 'stars'
         GROUP BY provider
@@ -1452,6 +1583,9 @@ async def payment_methods_funnel(db: Database, days: int | None, *, source: str 
             'paid_users': int(row['paid_users'] or 0),
             'paid_orders': int(row['paid_orders'] or 0),
             'rub_sum': int(row['rub_sum'] or 0),
+            'abandoned_users': int(row['abandoned_users'] or 0),
+            'abandoned_orders': int(row['abandoned_orders'] or 0),
+            'abandoned_rub': int(row['abandoned_rub'] or 0),
         })
     return {
         'checkout_opened_users': int(summary.get('checkout_opened_users') or 0),
@@ -1459,10 +1593,15 @@ async def payment_methods_funnel(db: Database, days: int | None, *, source: str 
         'paid_total_users': int(summary.get('paid_total_users') or 0),
         'stars': {
             'checkout_users': int(summary.get('stars_checkout_users') or 0),
+            'invoice_shown_users': int(summary.get('stars_invoice_shown_users') or 0),
             'precheckout_users': int(summary.get('stars_precheckout_users') or 0),
             'paid_users': int(summary.get('stars_paid_users') or 0),
             'paid_orders': int(summary.get('stars_paid_orders') or 0),
             'stars_sum': int(summary.get('stars_sum') or 0),
+            'abandoned_users': int(summary.get('stars_abandoned_users') or 0),
+            'abandoned_orders': int(summary.get('stars_abandoned_orders') or 0),
+            'abandoned_stars': int(summary.get('stars_abandoned_stars') or 0),
+            'abandoned_rub': int(summary.get('stars_abandoned_rub') or 0),
         },
         'external': external,
     }
@@ -1475,6 +1614,132 @@ def via_greeting_sql(user_alias: str = 'u') -> str:
         f"AND (e.sent_at IS NOT NULL OR e.bot_started_at IS NOT NULL) "
         f"AND e.requested_at<=CAST(strftime('%s', COALESCE({user_alias}.first_start_at, {user_alias}.created_at)) AS INTEGER)+5)"
     )
+
+
+async def audience_health_summary(db: Database, days: int | None = None, *, source: str = 'all') -> dict:
+    """Summarize reachable vs blocked users, block sources, depth drop-off, and hot abandoners."""
+    cutoff = report_cutoff(days)
+    blocked_expr = is_blocked_sql('u')
+    via_expr = via_greeting_sql('u')
+    where_parts = []
+    params: dict = {}
+    if days is not None:
+        where_parts.append('COALESCE(u.first_start_at, u.created_at) >= :cutoff')
+        params['cutoff'] = cutoff
+    if source == 'owner':
+        where_parts.append("COALESCE(u.source_kind, '') != 'partner'")
+    elif source == 'partner':
+        where_parts.append("u.source_kind = 'partner'")
+    where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ''
+
+    base_cte = f"""WITH base AS (
+        SELECT u.user_id,
+               CASE WHEN {blocked_expr} THEN 1 ELSE 0 END AS blocked,
+               COALESCE(u.bot_blocked_source, '') AS block_src,
+               CASE WHEN COALESCE(u.bot_unblocked_at, '') != '' AND NOT {blocked_expr} THEN 1 ELSE 0 END AS unblocked,
+               COALESCE(u.broadcast_opt_out, 0) AS opt_out,
+               CASE WHEN COALESCE(u.is_premium, 0) != 0 THEN 1 ELSE 0 END AS is_premium,
+               CASE WHEN {via_expr} THEN 1 ELSE 0 END AS via_greeting,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM orders o WHERE o.user_id=u.user_id
+                     AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+               ) THEN 1 ELSE 0 END AS is_buyer,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM screen_views sv WHERE sv.user_id=u.user_id AND sv.screen_key='checkout'
+               ) OR EXISTS (
+                   SELECT 1 FROM orders o WHERE o.user_id=u.user_id
+                     AND o.provider!='admin' AND o.status IN ('pending','expired','failed')
+               ) THEN 1 ELSE 0 END AS reached_checkout,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM screen_views sv WHERE sv.user_id=u.user_id AND sv.screen_key='preview'
+               ) THEN 1 ELSE 0 END AS saw_preview,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM screen_views sv WHERE sv.user_id=u.user_id AND sv.screen_key='tariff'
+               ) THEN 1 ELSE 0 END AS saw_tariff,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM screen_views sv WHERE sv.user_id=u.user_id AND sv.screen_key='catalog'
+               ) THEN 1 ELSE 0 END AS saw_catalog
+        FROM users u
+        {where_sql}
+    )"""
+    row = await db.read(
+        f"""{base_cte}
+        SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN blocked = 0 THEN 1 ELSE 0 END), 0) AS reachable,
+            COALESCE(SUM(blocked), 0) AS blocked,
+            COALESCE(SUM(CASE WHEN blocked = 1 AND block_src = 'my_chat_member' THEN 1 ELSE 0 END), 0) AS blocked_telegram,
+            COALESCE(SUM(CASE WHEN blocked = 1 AND block_src = 'broadcast_error' THEN 1 ELSE 0 END), 0) AS blocked_broadcast,
+            COALESCE(SUM(CASE WHEN blocked = 1 AND block_src NOT IN ('my_chat_member', 'broadcast_error') THEN 1 ELSE 0 END), 0) AS blocked_push,
+            COALESCE(SUM(unblocked), 0) AS unblocked_count,
+            COALESCE(SUM(opt_out), 0) AS opt_out,
+            COALESCE(SUM(is_premium), 0) AS premium,
+            COALESCE(SUM(CASE WHEN is_premium = 1 AND blocked = 1 THEN 1 ELSE 0 END), 0) AS premium_blocked,
+            COALESCE(SUM(is_buyer), 0) AS buyers,
+            COALESCE(SUM(CASE WHEN is_buyer = 1 AND blocked = 1 THEN 1 ELSE 0 END), 0) AS buyers_blocked,
+            COALESCE(SUM(CASE WHEN is_buyer = 0 AND blocked = 0 THEN 1 ELSE 0 END), 0) AS never_bought_reachable,
+            COALESCE(SUM(CASE WHEN is_buyer = 0 AND reached_checkout = 1 AND blocked = 0 THEN 1 ELSE 0 END), 0) AS abandoners_reachable,
+            COALESCE(SUM(CASE WHEN via_greeting = 1 THEN 1 ELSE 0 END), 0) AS greeting_total,
+            COALESCE(SUM(CASE WHEN via_greeting = 1 AND blocked = 1 THEN 1 ELSE 0 END), 0) AS greeting_blocked,
+            COALESCE(SUM(CASE WHEN via_greeting = 0 THEN 1 ELSE 0 END), 0) AS direct_total,
+            COALESCE(SUM(CASE WHEN via_greeting = 0 AND blocked = 1 THEN 1 ELSE 0 END), 0) AS direct_blocked,
+            COALESCE((
+                SELECT SUM(max_rub) FROM (
+                    SELECT o.user_id, MAX(o.amount_rub) AS max_rub
+                    FROM orders o JOIN base b ON b.user_id=o.user_id
+                    WHERE o.provider!='admin' AND o.status IN ('pending','expired','failed')
+                      AND b.blocked = 0 AND b.is_buyer = 0
+                    GROUP BY o.user_id
+                )
+            ), 0) AS abandoners_rub
+        FROM base""",
+        params,
+    ) or {}
+    depth_rows = await db.read(
+        f"""{base_cte},
+        staged AS (
+            SELECT
+                CASE
+                    WHEN is_buyer = 1 THEN 'buyer'
+                    WHEN reached_checkout = 1 THEN 'checkout'
+                    WHEN saw_preview = 1 THEN 'preview'
+                    WHEN saw_tariff = 1 THEN 'tariff'
+                    WHEN saw_catalog = 1 THEN 'catalog'
+                    ELSE 'no_screens'
+                END AS stage,
+                blocked
+            FROM base
+        )
+        SELECT stage, COUNT(*) AS total, COALESCE(SUM(blocked), 0) AS blocked
+        FROM staged GROUP BY stage""",
+        params,
+        many=True,
+    )
+    depth = {key: {'total': 0, 'blocked': 0} for key in ('no_screens', 'catalog', 'tariff', 'preview', 'checkout', 'buyer')}
+    for item in depth_rows:
+        depth[item['stage']] = {'total': int(item['total'] or 0), 'blocked': int(item['blocked'] or 0)}
+    return {
+        'total': int(row.get('total') or 0),
+        'reachable': int(row.get('reachable') or 0),
+        'blocked': int(row.get('blocked') or 0),
+        'blocked_telegram': int(row.get('blocked_telegram') or 0),
+        'blocked_broadcast': int(row.get('blocked_broadcast') or 0),
+        'blocked_push': int(row.get('blocked_push') or 0),
+        'unblocked_count': int(row.get('unblocked_count') or 0),
+        'opt_out': int(row.get('opt_out') or 0),
+        'premium': int(row.get('premium') or 0),
+        'premium_blocked': int(row.get('premium_blocked') or 0),
+        'buyers': int(row.get('buyers') or 0),
+        'buyers_blocked': int(row.get('buyers_blocked') or 0),
+        'never_bought_reachable': int(row.get('never_bought_reachable') or 0),
+        'abandoners_reachable': int(row.get('abandoners_reachable') or 0),
+        'abandoners_rub': int(row.get('abandoners_rub') or 0),
+        'greeting_total': int(row.get('greeting_total') or 0),
+        'greeting_blocked': int(row.get('greeting_blocked') or 0),
+        'direct_total': int(row.get('direct_total') or 0),
+        'direct_blocked': int(row.get('direct_blocked') or 0),
+        'depth': depth,
+    }
 
 
 async def users_origin_summary(db: Database) -> dict[str, int]:

@@ -20,8 +20,8 @@ from .analytics import (
     partners_report,
 )
 from .db import DEFAULT_SETTINGS, Database, now, partner_settings, partners_visible
-from .handlers_partner import _period_days, _stars_usd_text, _usd_from_str, partner_approve_rows
-from .ui import cb, esc, fmt_money, fmt_rub, kb, link, rich_table
+from .handlers_partner import _conversion, _period_days, _stars_usd_text, _usd_from_str, partner_approve_rows
+from .ui import cb, display_date, esc, fmt_money, fmt_rub, kb, link, rich_table
 
 log = logging.getLogger(__name__)
 partner_admin_router = Router(name='admin_partners')
@@ -286,30 +286,56 @@ async def _render_partner_card(target: Message | CallbackQuery, db: Database, pa
     owner_rub = round(stats['rub_net'] - stats['partner_rub'], 2)
     owner_stars = stats['stars_gross'] - stats['partner_stars']
 
+    p_title = _PERIOD_TITLES[period]
+    cr_text = _conversion(stats['cohort_buyers'], stats['applicants'])
+    orders_line = f"{fmt_rub(stats['orders'])} зак. ({fmt_rub(stats['buyers'])} пок.)"
+    if stats['avg_check_rub'] is not None:
+        orders_line += f" · ср. ~{fmt_money(stats['avg_check_rub'])} ₽"
     facts = [
         ('ID / Контакт', f"{partner_id} · {partner['contact'] or '—'}"),
         ('Ставка / Статус', f"{partner['share_pct']}% · {'Активен' if partner['status'] == 'active' else 'Приостановлен'}"),
         ('Каналы', len(channels)),
-        (f"Трафик ({_PERIOD_TITLES[period]})", f"Заявок {stats['applicants']} · Оплат {stats['orders']}"),
-        ('Доля партнёра за период', f"{fmt_money(stats['partner_rub'])} ₽ · {fmt_rub(stats['partner_stars'])} ⭐"),
-        ('Ваша доля за период', f"{fmt_money(owner_rub)} ₽ · {fmt_rub(owner_stars)} ⭐"),
+        (f'Воронка ({p_title})', f"{fmt_rub(stats['applicants'])} заяв. → {fmt_rub(stats['started'])} /start · CR {cr_text}"),
+        (f'Оплаты ({p_title})', orders_line),
+        ('Доля партнёра (период)', f"{fmt_money(stats['partner_rub'])} ₽ · {fmt_rub(stats['partner_stars'])} ⭐"),
+        ('Ваша доля (период)', f"{fmt_money(owner_rub)} ₽ · {fmt_rub(owner_stars)} ⭐"),
+    ]
+    if stats['refunded_orders']:
+        facts.append((
+            'Возвраты за период',
+            f"{fmt_rub(stats['refunded_orders'])} шт. · {fmt_money(stats['refunded_rub'])} ₽ · {fmt_rub(stats['refunded_stars'])} ⭐",
+        ))
+    if stats['cactus_pending']:
+        facts.append(('CactusPay без сверки', f"{fmt_rub(stats['cactus_pending'])} опл."))
+    bal_facts = [
         ('К выплате сейчас', f"{fmt_money(bal['available_rub'])} ₽ · {fmt_rub(bal['available_stars'])} ⭐ ({_stars_usd_text(bal['available_stars'], star_usd)})"),
         ('Stars в холде', f"{fmt_rub(bal['hold_stars'])} ⭐"),
-        ('Выплачено всего', f"{fmt_money(bal['paid_rub'])} ₽ · {fmt_rub(bal['paid_stars'])} ⭐"),
     ]
     if bal['hold_rub']:
-        facts.insert(-2, ('Рубли в холде Merchant001', f"{fmt_money(bal['hold_rub'])} ₽"))
+        bal_facts.append(('Рубли в холде Merchant001', f"{fmt_money(bal['hold_rub'])} ₽"))
+    if bal.get('next_unlock_at'):
+        bal_facts.append(('Ближайшая разблокировка', display_date(bal['next_unlock_at'])))
+    bal_facts.append(('Выплачено всего', f"{fmt_money(bal['paid_rub'])} ₽ · {fmt_rub(bal['paid_stars'])} ⭐"))
     ch_lines = [
         (ch['title'][:36] or str(ch['chat_id']),
-         f"ID {ch['chat_id']} · заявок {fmt_rub(ch['applicants'])} · покупок {fmt_rub(ch['paid_orders'])}")
+         f"ID {ch['chat_id']} · {fmt_rub(ch['applicants'])}→{fmt_rub(ch['started'])} · "
+         f"{fmt_rub(ch['paid_orders'])} опл. · {fmt_money(ch['partner_rub'])} ₽ / {fmt_rub(ch['partner_stars'])} ⭐")
         for ch in channels
     ]
     title = esc(partner['project_name'])
-    text = f"<b>👤 Партнёр · {title}</b>\n\n" + "\n".join(f"{k} · <b>{esc(str(v))}</b>" for k, v in facts)
+    text = (
+        f"<b>👤 Партнёр · {title}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        + "\n".join(f"{k} · <b>{esc(str(v))}</b>" for k, v in facts)
+        + "\n\n<b>Баланс (всё время)</b>\n"
+        + "\n".join(f"{k} · <b>{esc(str(v))}</b>" for k, v in bal_facts)
+    )
     if ch_lines:
         text += "\n\n<b>Подключённые каналы</b>\n" + "\n".join(f"{esc(k)} · <b>{v}</b>" for k, v in ch_lines)
     rich = (
-        f"<h2>👤 {title}</h2>" + rich_table(facts)
+        f"<h2>👤 {title}</h2>"
+        "<h3>Показатели</h3>" + rich_table(facts)
+        + "<h3>Баланс (всё время)</h3>" + rich_table(bal_facts)
         + ("<h3>Каналы</h3>" + rich_table(ch_lines) if ch_lines else '<p>Каналы ещё не подключены.</p>')
     )
     req_id = bal['open_request']['id'] if bal['open_request'] else 0
@@ -715,7 +741,12 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
     tot_own_stars = sum(int(r['gross_stars'] or 0) - int(r['partner_stars'] or 0) for r in rows_data)
     tot_due_rub = round(sum(max(0, float(r['due_rub'] or 0)) for r in rows_data), 2)
     tot_due_stars = sum(max(0, int(r['due_stars'] or 0)) for r in rows_data)
+    tot_overpaid_rub = round(sum(max(0, -float(r['due_rub'] or 0)) for r in rows_data), 2)
+    tot_overpaid_stars = sum(max(0, -int(r['due_stars'] or 0)) for r in rows_data)
     tot_hold_rub = round(sum(float(r['hold_rub'] or 0) for r in rows_data), 2)
+    tot_hold_stars = sum(int(r['hold_stars'] or 0) for r in rows_data)
+    tot_refunds = sum(int(r['refunded_orders'] or 0) for r in rows_data)
+    tot_cactus = sum(int(r['cactus_pending'] or 0) for r in rows_data)
 
     plain_blocks = []
     rich_blocks = []
@@ -724,17 +755,26 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
         owner_stars = int(item['gross_stars'] or 0) - int(item['partner_stars'] or 0)
         due_rub = round(float(item['due_rub'] or 0), 2)
         due_stars = int(item['due_stars'] or 0)
+        if due_rub == 0:
+            due_rub = 0.0
         status_icon = '🟢' if item['status'] == 'active' else '⛔'
         p_rows = [
-            ('Трафик', f"{fmt_rub(item['applicants'])} заявок · {fmt_rub(item['orders'])} оплат"),
+            ('Воронка', f"{fmt_rub(item['applicants'])} заяв. → {fmt_rub(item['started'])} /start"),
+            ('Оплаты', f"{fmt_rub(item['orders'])} зак. ({fmt_rub(item['buyers'])} пок.)"),
             (f"Партнёру ({item['share_pct']}%)", f"{fmt_money(item['partner_rub'])} ₽ · {fmt_rub(item['partner_stars'])} ⭐"),
             ('Ваша доля', f"{fmt_money(owner_rub)} ₽ · {fmt_rub(owner_stars)} ⭐"),
         ]
+        if item['refunded_orders']:
+            p_rows.append(('Возвраты (период)', f"{fmt_rub(item['refunded_orders'])} шт."))
+        if item['cactus_pending']:
+            p_rows.append(('CactusPay без сверки', f"{fmt_rub(item['cactus_pending'])} опл."))
         if due_rub or due_stars:
-            due_row_label = 'Переплата (долг за ним)' if (due_rub < 0 or due_stars < 0) else 'Долг к выплате'
+            due_row_label = 'Переплата (всё время)' if (due_rub < 0 or due_stars < 0) else 'Долг (всё время)'
             p_rows.append((due_row_label, f"{fmt_money(due_rub)} ₽ · {fmt_rub(due_stars)} ⭐"))
         if item['hold_rub']:
             p_rows.append(('Рубли в холде Merchant001', f"{fmt_money(item['hold_rub'])} ₽"))
+        if item['hold_stars']:
+            p_rows.append(('Stars в холде', f"{fmt_rub(item['hold_stars'])} ⭐"))
         p_title = esc(item['project_name'][:32])
         plain_blocks.append(
             f"<b>{status_icon} {p_title}</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in p_rows)
@@ -746,7 +786,10 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
             due_parts.append(f"{fmt_money(due_rub)} ₽")
         if due_stars:
             due_parts.append(f"{fmt_rub(due_stars)} ⭐")
-        due_label = ' · '.join(due_parts) if due_parts else '0 ₽'
+        if due_rub < 0 or due_stars < 0:
+            due_label = '↺ ' + ' · '.join(due_parts)
+        else:
+            due_label = ' · '.join(due_parts) if due_parts else '0 ₽'
         buttons.append((cb(f"{status_icon} {item['project_name'][:18]} · {due_label}",
                            f"adm:prt:card:{item['user_id']}:{period}"),))
 
@@ -760,8 +803,16 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
         ('Ваша доля за период', f'{fmt_money(tot_own_rub)} ₽ · {fmt_rub(tot_own_stars)} ⭐'),
         ('Доступный долг (всего)', f'{fmt_money(tot_due_rub)} ₽ · {fmt_rub(tot_due_stars)} ⭐'),
     ]
+    if tot_overpaid_rub or tot_overpaid_stars:
+        summary_rows.append(('Переплаты (долг за ним)', f'{fmt_money(tot_overpaid_rub)} ₽ · {fmt_rub(tot_overpaid_stars)} ⭐'))
+    if tot_hold_stars:
+        summary_rows.append(('Stars в холде (всего)', f'{fmt_rub(tot_hold_stars)} ⭐'))
     if tot_hold_rub:
         summary_rows.append(('Рубли в холде Merchant001', f'{fmt_money(tot_hold_rub)} ₽'))
+    if tot_refunds:
+        summary_rows.append(('Возвратов за период', f'{fmt_rub(tot_refunds)} шт.'))
+    if tot_cactus:
+        summary_rows.append(('CactusPay без сверки', f'{fmt_rub(tot_cactus)} опл.'))
     subtitle = f"Партнёров: {len(rows_data)} · Страница {page + 1} из {total_pages}" if total_pages > 1 else ''
     if rows_data:
         totals_line = '<b>Итого по всем партнёрам</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in summary_rows) + '\n\n'

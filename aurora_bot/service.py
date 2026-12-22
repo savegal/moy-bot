@@ -1207,8 +1207,9 @@ class Shop:
                 if row['status'] == 'paid' and payment_time is not None and evidence_matches and row['paid_at'] != paid_timestamp:
                     available_at = row['partner_available_at']
                     if available_at and row['paid_at']:
-                        hold = timedelta(seconds=iso_unix(available_at) - iso_unix(row['paid_at']))
-                        available_at = (payment_time.astimezone(timezone.utc) + hold).isoformat(timespec='seconds')
+                        hold_sec = max(0, iso_unix(available_at) - iso_unix(row['paid_at']))
+                        available_at = (payment_time.astimezone(timezone.utc) + timedelta(seconds=hold_sec)).isoformat(
+                            timespec='seconds')
                     con.execute('UPDATE orders SET paid_at=?,partner_available_at=? WHERE id=?',
                                 (paid_timestamp, available_at, order_id))
                 return False

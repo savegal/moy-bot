@@ -27,10 +27,12 @@ from .pushes import (
     send_promo_push_to_user, send_review_push_to_user,
 )
 from .analytics import (
-    CAMPAIGNS, CAMPAIGN_WINDOW_DAYS, TOUCH_WINDOW_DAYS, acquisition_summary, behavior_insights_report,
-    campaign_summary, checkout_summary, net_revenue_sql, owner_pnl_summary, payment_breakdown, payment_methods_funnel,
-    product_sales, report_cutoff, request_cutoff, revenue_rates, screen_views_summary, tariff_deep_dive, tariff_preview_views_report,
-    storefront_conversion_summary, tariff_views_report, users_origin_summary, via_greeting_sql,
+    CAMPAIGNS, CAMPAIGN_WINDOW_DAYS, TOUCH_WINDOW_DAYS, acquisition_summary, audience_health_summary,
+    behavior_insights_report, campaign_summary, checkout_summary, hot_abandoners_sql, is_blocked_sql,
+    is_permanent_delivery_error, mark_permanent_delivery_block, net_revenue_sql, owner_pnl_summary,
+    payment_breakdown, payment_methods_funnel, product_sales, report_cutoff, request_cutoff, revenue_rates,
+    screen_views_summary, storefront_conversion_summary, tariff_deep_dive, tariff_preview_views_report,
+    tariff_views_report, users_origin_summary, via_greeting_sql,
 )
 from .stars_analytics import cohort_unit_economics
 from .stars_receivers import StarsReceiverError, StarsReceivers, admin_receiver_label
@@ -525,6 +527,19 @@ def _fmt_pct_opt(val: float | None) -> str:
     return f'{val:.2f}%'.replace('.', ',') if val is not None else '—'
 
 
+def _biggest_dropoff(steps: list[tuple[str, int]]) -> tuple[str, int, float] | None:
+    """Return (label, lost_users, loss_pct) for the steepest step-to-step funnel drop."""
+    worst: tuple[str, int, float] | None = None
+    for (prev_name, prev_cnt), (cur_name, cur_cnt) in zip(steps, steps[1:]):
+        if prev_cnt <= 0:
+            continue
+        lost = max(0, prev_cnt - cur_cnt)
+        pct = lost / prev_cnt * 100
+        if worst is None or pct > worst[2] or (pct == worst[2] and lost > worst[1]):
+            worst = (f'{prev_name} → {cur_name}', lost, pct)
+    return worst if worst and worst[1] > 0 else None
+
+
 @router.callback_query(F.data == 'adm:stats')
 @router.callback_query(F.data.regexp(r'^adm:stats:(1|7|30|all)(?::(all|owner|partner))?$'))
 async def stats(call: CallbackQuery, db: Database, shop: Shop):
@@ -539,7 +554,7 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
             return await db.owner_acquisition_requests(request_cutoff(days))
         return 0
 
-    sales, totals, checkout, payments_rows, pnl, unit, requests = await asyncio.gather(
+    sales, totals, checkout, payments_rows, pnl, unit, requests, health = await asyncio.gather(
         sales_summary(db, days, source=source),
         shop.statistics(),
         checkout_summary(db, days, source=source),
@@ -547,6 +562,7 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         owner_pnl_summary(db, days),
         cohort_unit_economics(db, days, source=source),
         _fetch_requests(),
+        audience_health_summary(db, None, source=source),
     )
     payments = {row['stage']: row for row in payments_rows}
     first = payments.get('first', {}).get('payments', 0)
@@ -564,27 +580,48 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         else pnl['owner_total_rub'] + pnl['owner_total_stars'] * star_rub_rate
     )
     avg_check_cohort = _fmt_rub_opt(unit['avg_check_rub'])
+    drop = _biggest_dropoff([
+        ('Старт', checkout['started']),
+        ('Товары', checkout['viewed']),
+        ('Счёт', checkout['checkout']),
+        ('Покупка', checkout['bought']),
+    ])
+    drop_line = (
+        f"🔻 Главная потеря · <b>{drop[0]}</b> (−{drop[2]:.0f}%, −{fmt_rub(drop[1])})"
+        if drop else ''
+    )
+
+    health_rows = [
+        ('Всего пользователей', fmt_rub(totals['users'])),
+        ('Доступы (вход / ссылка)', fmt_rub(totals['grants'])),
+        ('🟢 Доступны', f"{fmt_rub(health['reachable'])} ({conversion(health['reachable'], health['total'])})"),
+        ('🚫 Заблокировали бота', f"{fmt_rub(health['blocked'])} ({conversion(health['blocked'], health['total'])})"),
+    ]
+    if health['abandoners_reachable']:
+        health_rows.append((
+            '🔥 Бросили оплату (живы)',
+            f"{fmt_rub(health['abandoners_reachable'])} (~{fmt_rub(health['abandoners_rub'])} ₽)",
+        ))
 
     text = (f"<b>{heading}</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"💰 Расчётный доход (по дате оплаты) · <b>~{fmt_rub(round(period_owner_rub))} ₽</b>\n"
-            f"👤 Доход с пользователя (ARPU) · <b>{_fmt_rub_opt(unit['arpu'])}</b>\n"
-            f"🛒 Доход с покупателя (ARPPU) · <b>{_fmt_rub_opt(unit['arppu'])}</b>\n"
-            f"👥 Новых (старт в период) · <b>{fmt_rub(unit['users'])}</b>\n"
-            f"🎯 Конверсия в покупку · <b>{_fmt_pct_opt(unit['conversion'])}</b>\n\n"
-            f"<b>Продажи (по дате оплаты, Gross)</b>\n"
-            f"Оплат · <b>{fmt_rub(sales['paid'])}</b> (перв.: {fmt_rub(first)}, повт.: {fmt_rub(repeat)} / {fmt_rub(repeat_buyers)})\n"
-            f"Покупателей · <b>{fmt_rub(sales['buyers'])}</b>\n"
-            f"Stars · <b>{fmt_rub(sales['stars'])} ⭐</b> · RUB · <b>{fmt_rub(sales['rub'])} ₽</b>\n"
-            f"Ср. чек когорты · <b>{avg_check_cohort}</b>\n"
+            f"💰 Доход (по дате оплаты) · <b>~{fmt_rub(round(period_owner_rub))} ₽</b>\n"
+            f"👤 ARPU · <b>{_fmt_rub_opt(unit['arpu'])}</b> · ARPPU · <b>{_fmt_rub_opt(unit['arppu'])}</b>\n"
+            f"👥 Новых (старт в период) · <b>{fmt_rub(unit['users'])}</b> · CR <b>{_fmt_pct_opt(unit['conversion'])}</b>\n\n"
+            f"<b>Продажи (Gross)</b>\n"
+            f"Оплат · <b>{fmt_rub(sales['paid'])}</b> (перв. {fmt_rub(first)} · повт. {fmt_rub(repeat)} / {fmt_rub(repeat_buyers)})\n"
+            f"Покупателей · <b>{fmt_rub(sales['buyers'])}</b> · Ср. чек · <b>{avg_check_cohort}</b>\n"
+            f"Выручка · <b>{fmt_rub(sales['stars'])} ⭐</b> · <b>{fmt_rub(sales['rub'])} ₽</b>\n"
             f"Добавлены в базу · <b>{fmt_rub(sales['new_users'])}</b>\n\n"
             f"<b>Воронка когорты</b>\n"
             f"Запустили бота · <b>{fmt_rub(checkout['started'])}</b>\n"
-            f"Открыли товары · <b>{fmt_rub(checkout['viewed'])}</b> · {conversion(checkout['viewed'], checkout['started'])}\n"
-            f"Получили счёт · <b>{fmt_rub(checkout['checkout'])}</b> · {conversion(checkout['checkout'], checkout['started'])}\n"
-            f"Купили · <b>{fmt_rub(checkout['bought'])}</b> · {conversion(checkout['bought'], checkout['checkout'])} от счёта\n\n"
-            f"<b>База проекта (всего)</b>\n"
-            f"Пользователей · <b>{fmt_rub(totals['users'])}</b> · Доступов · <b>{fmt_rub(totals['grants'])}</b>\n\n")
+            f"Открыли товары · <b>{fmt_rub(checkout['viewed'])}</b> ({conversion(checkout['viewed'], checkout['started'])})\n"
+            f"Получили счёт · <b>{fmt_rub(checkout['checkout'])}</b> ({conversion(checkout['checkout'], checkout['started'])})\n"
+            f"Купили · <b>{fmt_rub(checkout['bought'])}</b> ({conversion(checkout['bought'], checkout['checkout'])} от счёта)\n"
+            + (f"{drop_line}\n\n" if drop_line else '\n')
+            + "<b>База проекта (всего)</b>\n"
+            + '\n'.join(f'{k} · <b>{v}</b>' for k, v in health_rows)
+            + '\n\n')
 
     rich = f'<h2>{heading}</h2><h3>Когортная экономика</h3>' + rich_table([
         ('Расчётный доход (когорта)', _fmt_rub_opt(unit['net_income_rub'])),
@@ -620,7 +657,7 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
             pnl_rows = [
                 ('🤝 Оборот партнёров (Net)', f"{fmt_money(pnl['partners_net_rub'])} ₽ · {fmt_rub(pnl['partners_stars'])} ⭐"),
                 ('📤 Доля партнёров', f"{fmt_money(pnl['partner_share_rub'])} ₽ · {fmt_rub(pnl['partner_share_stars'])} ⭐"),
-                ('💰 Твоя доля с партнёров', f"{fmt_money(pnl['owner_from_partners_rub'])} ₽ · {fmt_rub(pnl['owner_from_partners_stars'])} ⭐"),
+                ('💰 Твой итог до вывода', f"{fmt_money(pnl['owner_from_partners_rub'])} ₽ · {fmt_rub(pnl['owner_from_partners_stars'])} ⭐"),
                 ('🧾 Долг к выплате (всего)', f"{fmt_money(pnl['all_due_rub'])} ₽ · {fmt_rub(pnl['all_due_stars'])} ⭐"),
             ]
         if pnl['all_hold_stars']:
@@ -628,7 +665,7 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         if pnl['all_hold_rub']:
             pnl_rows.append(('⏳ Рубли в холде Merchant001', f"{fmt_money(pnl['all_hold_rub'])} ₽"))
         if cactus_pending:
-            pnl_rows.append(('CactusPay по расчётной комиссии', f'{fmt_rub(cactus_pending)} оплат ждут сверки'))
+            pnl_rows.append(('CactusPay без сверки', f'{fmt_rub(cactus_pending)} оплат'))
         pnl_note = 'Доход показан до расходов на инфраструктуру, рекламу и вывод.'
         text += (f'<b>{pnl_heading}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in pnl_rows)
                  + f'\n<i>{pnl_note}</i>\n\n')
@@ -655,15 +692,15 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
                  + f'\n<i>{comparison_note}</i>\n\n')
         rich += f'<h3>{comparison_heading}</h3>' + rich_table(comparison_rows) + f'<p>{comparison_note}</p>'
     text += f'<i>{note}</i>'
-    rich += '<h3>Воронка новых пользователей</h3>' + rich_table([
+    rich_funnel = [
         ('Запустили бота', fmt_rub(checkout['started'])),
         ('Открывали товар или оплату', f'{fmt_rub(checkout["viewed"])} · {conversion(checkout["viewed"], checkout["started"])}'),
         ('Получили счёт', f'{fmt_rub(checkout["checkout"])} · {conversion(checkout["checkout"], checkout["started"])}'),
-        ('Купили', f'{fmt_rub(checkout["bought"])} · {conversion(checkout["bought"], checkout["started"])}'),
-    ]) + '<h3>База проекта (всего)</h3>' + rich_table([
-        ('Всего пользователей', fmt_rub(totals['users'])),
-        ('Доступы (вход или ссылка)', fmt_rub(totals['grants'])),
-    ]) + f'<footer>{note}</footer>'
+        ('Купили', f'{fmt_rub(checkout["bought"])} · {conversion(checkout["bought"], checkout["checkout"])} от счёта'),
+    ]
+    if drop:
+        rich_funnel.append(('🔻 Главная потеря', f'{drop[0]} (−{drop[2]:.0f}%)'))
+    rich += '<h3>Воронка новых пользователей</h3>' + rich_table(rich_funnel) + '<h3>База проекта (всего)</h3>' + rich_table(health_rows) + f'<footer>{note}</footer>'
     source_tabs = (
         cb('🌍 Общая', f'adm:stats:{period}:all', style='primary' if source == 'all' else None),
         cb('💎 Мой трафик', f'adm:stats:{period}:owner', style='primary' if source == 'owner' else None),
@@ -676,6 +713,8 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         (cb('💰 Финансы', f'adm:statsfin:{period}:{source}'), cb('📈 Воронка', f'adm:statsfunnel:{period}:{source}')),
         (cb('📦 Товары', products_cb), cb('⭐ Кассы Stars', 'adm:stars')),
         (cb('👁 Просмотры', f'adm:views:{period}:{source}:0'), cb('📣 Кампании', f'adm:campaigns:{period}')),
+        (cb('🩺 База и блокировки', f'adm:audience:{period}:{source}'),
+         cb('🚫 Заблокировали', 'adm:users:blocked:0')),
     )
     await screen(
         call,
@@ -684,6 +723,78 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         rich_html=rich,
         rich_markup=kb(*stats_rows, (cb('🔄 Обновить', f'adm:stats:{period}:{source}'), cb('‹ Назад', 'adm:home'))),
     )
+
+
+@router.callback_query(F.data.regexp(r'^adm:audience:(1|7|30|all):(all|owner|partner)$'))
+async def audience_health_screen(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, period, source = call.data.split(':')
+    health = await audience_health_summary(db, period_days(period), source=source)
+    source_tag = {'all': '', 'owner': ' · Мой трафик', 'partner': ' · Партнёры'}[source]
+    heading = f'🩺 База и блокировки{source_tag} · {REPORT_PERIODS[period]}'
+    total = health['total']
+
+    summary_rows = [
+        ('Всего в выборке', fmt_rub(total)),
+        ('🟢 Доступны (живы)', f"{fmt_rub(health['reachable'])} ({conversion(health['reachable'], total)})"),
+        ('🚫 Заблокировали бота', f"{fmt_rub(health['blocked'])} ({conversion(health['blocked'], total)})"),
+        ('🔄 Разблокировали', fmt_rub(health['unblocked_count'])),
+        ('🔕 Отписались от рассылок', fmt_rub(health['opt_out'])),
+        ('🛒 Покупатели (забл.)', f"{fmt_rub(health['buyers'])} ({fmt_rub(health['buyers_blocked'])} забл.)"),
+        ('🔥 Бросили оплату (живы)', f"{fmt_rub(health['abandoners_reachable'])} (~{fmt_rub(health['abandoners_rub'])} ₽)"),
+    ]
+    source_rows = [
+        ('Событие Telegram', fmt_rub(health['blocked_telegram'])),
+        ('Ошибка автопушей', fmt_rub(health['blocked_push'])),
+        ('Ошибка рассылки', fmt_rub(health['blocked_broadcast'])),
+    ]
+    origin_rows = [
+        ('👋 С приветствий', f"{fmt_rub(health['greeting_blocked'])}/{fmt_rub(health['greeting_total'])} ({conversion(health['greeting_blocked'], health['greeting_total'])})"),
+        ('🚀 Прямой запуск', f"{fmt_rub(health['direct_blocked'])}/{fmt_rub(health['direct_total'])} ({conversion(health['direct_blocked'], health['direct_total'])})"),
+        ('⭐ Telegram Premium', f"{fmt_rub(health['premium_blocked'])}/{fmt_rub(health['premium'])} ({conversion(health['premium_blocked'], health['premium'])})"),
+    ]
+    depth_labels = (
+        ('no_screens', 'Без экранов'),
+        ('catalog', 'Только каталог'),
+        ('tariff', 'Смотрели товар'),
+        ('preview', 'Открывали «Что внутри?»'),
+        ('checkout', 'Дошли до оплаты'),
+        ('buyer', 'Покупатели'),
+    )
+    depth_rows = [
+        (label, f"{fmt_rub(health['depth'][key]['blocked'])}/{fmt_rub(health['depth'][key]['total'])} ({conversion(health['depth'][key]['blocked'], health['depth'][key]['total'])})")
+        for key, label in depth_labels
+    ]
+    note = ('Блокировки фиксируются мгновенно по событию Telegram (my_chat_member) и при ошибках доставки пушей/рассылок. '
+            'Сумма «Бросили оплату» считается по максимальному неоплаченному заказу каждого доступного пользователя.')
+
+    def _blk(title: str, rows_data: list[tuple[str, str]]) -> str:
+        return f'<b>{title}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in rows_data)
+
+    text = (
+        f'<b>{heading}</b>\n'
+        '━━━━━━━━━━━━━━━━━━\n'
+        + _blk('Доступность базы', summary_rows)
+        + '\n\n' + _blk('Как обнаружены блокировки', source_rows)
+        + '\n\n' + _blk('Доля заблокировавших по сегментам', origin_rows)
+        + '\n\n' + _blk('Глубина воронки (забл. / всего)', depth_rows)
+        + f'\n\n<i>{note}</i>'
+    )
+    rich = (
+        f'<h2>{heading}</h2>'
+        '<h3>Доступность базы</h3>' + rich_table(summary_rows)
+        + '<h3>Как обнаружены блокировки</h3>' + rich_table(source_rows)
+        + '<h3>По сегментам (забл. / всего)</h3>' + rich_table(origin_rows)
+        + '<h3>Глубина воронки (забл. / всего)</h3>' + rich_table(depth_rows)
+        + f'<footer>{note}</footer>'
+    )
+    rows = (
+        _views_source_tabs('audience', period, source),
+        report_period_buttons('audience', period, f':{source}'),
+        (cb('🔥 Бросили оплату', 'adm:users:abandoners:0'), cb('🚫 Заблокировали', 'adm:users:blocked:0')),
+        (cb('🟢 Доступны', 'adm:users:alive:0'), cb('‹ Аналитика', _stats_back_cb(period, source))),
+    )
+    await screen(call, text, reply_markup=kb(*rows), rich_html=rich)
 
 
 @router.callback_query(F.data.regexp(r'^adm:statsfin:(1|7|30|all):(all|owner|partner)$'))
@@ -861,35 +972,58 @@ async def payment_report(call: CallbackQuery, db: Database):
 async def campaign_report(call: CallbackQuery, db: Database):
     await call.answer()
     period = call.data.rsplit(':', 1)[1]
-    metrics = await campaign_summary(db, period_days(period))
+    metrics, rates = await asyncio.gather(
+        campaign_summary(db, period_days(period)),
+        revenue_rates(db),
+    )
+    star_rub = rates['star_usd'] * rates['usd_rub']
     metrics.sort(key=lambda row: (-row['orders'], -row['clicked'], -row['sent'], row['campaign']))
-    title = f'📈 Конверсия дожимов · {REPORT_PERIODS[period]}'
-    text, rich = f'<b>{title}</b>', f'<h2>{title}</h2>'
+    title = f'📣 Конверсия дожимов · {REPORT_PERIODS[period]}'
+    text = f'<b>{title}</b>\n━━━━━━━━━━━━━━━━━━'
+    rich = f'<h2>{title}</h2>'
+    if metrics:
+        tot_sent = sum(int(r['sent'] or 0) for r in metrics)
+        tot_clicked = sum(int(r['clicked'] or 0) for r in metrics)
+        tot_buyers = sum(int(r['buyers'] or 0) for r in metrics)
+        tot_orders = sum(int(r['orders'] or 0) for r in metrics)
+        tot_stars = sum(int(r['stars'] or 0) for r in metrics)
+        tot_rub = sum(float(r['rub'] or 0) for r in metrics)
+        tot_eq = tot_rub + tot_stars * star_rub
+        tot_rows = [
+            ('Получатели (сумма)', fmt_rub(tot_sent)),
+            ('Нажали (CTR)', f'{fmt_rub(tot_clicked)} · {conversion(tot_clicked, tot_sent)}'),
+            ('Купили / заказов', f'{fmt_rub(tot_buyers)} / {fmt_rub(tot_orders)}'),
+            ('Выручка (Gross)', f'{fmt_rub(tot_stars)} ⭐ · {fmt_rub(tot_rub)} ₽'),
+        ]
+        if tot_sent:
+            tot_rows.append(('Доход / 100 отправок', f'~{fmt_money(tot_eq * 100 / tot_sent)} ₽'))
+        text += '\n\n<b>Итого</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in tot_rows)
+        rich += '<h3>Итого</h3>' + rich_table(tot_rows)
     for row in metrics:
         label = esc(CAMPAIGNS.get(row['campaign'], row['campaign']))
         click_rate = conversion(row['clicked'], row['sent'])
         buyer_rate = conversion(row['buyers'], row['clicked'])
+        send_cr = conversion(row['buyers'], row['sent'])
+        eq_rub = float(row['rub'] or 0) + int(row['stars'] or 0) * star_rub
+        per_100 = f'~{fmt_money(eq_rub * 100 / row["sent"])} ₽' if row['sent'] else '—'
         revenue = f"{fmt_rub(row['stars'])} ⭐ · {fmt_rub(row['rub'])} ₽"
         text += (f"\n\n<b>{label}</b>\n"
-                 f"Получили {fmt_rub(row['sent'])} · нажали {fmt_rub(row['clicked'])} ({click_rate} получателей)\n"
-                 f"Купили {fmt_rub(row['buyers'])} ({buyer_rate} нажавших) · заказов {fmt_rub(row['orders'])}\n"
-                 f"Выручка {revenue}")
+                 f"Получили {fmt_rub(row['sent'])} · нажали {fmt_rub(row['clicked'])} ({click_rate})\n"
+                 f"Купили {fmt_rub(row['buyers'])} ({buyer_rate} от клика · {send_cr} от отпр.)\n"
+                 f"Выручка <b>{revenue}</b> · /100 отпр.: <b>{per_100}</b>")
         rich += f'<h3>{label}</h3>' + rich_table([
-            ('Получатели', fmt_rub(row['sent'])),
-            ('Нажали', f"{fmt_rub(row['clicked'])} · {click_rate} получателей"),
-            ('Купили', f"{fmt_rub(row['buyers'])} · {buyer_rate} нажавших"),
-            ('Оплачено заказов', fmt_rub(row['orders'])),
-            ('Выручка', revenue),
+            ('Получили / нажали', f"{fmt_rub(row['sent'])} / {fmt_rub(row['clicked'])} ({click_rate})"),
+            ('Купили (CR)', f"{fmt_rub(row['buyers'])} ({buyer_rate} клик · {send_cr} отпр.)"),
+            ('Заказов / выручка', f"{fmt_rub(row['orders'])} · {revenue}"),
+            ('Доход / 100 отпр.', per_100),
         ])
     if not metrics:
         empty = 'За этот период нет зафиксированных отправок.'
         text += f'\n\n{empty}'
         rich += f'<p>{empty}</p>'
-    note = ('Период по дате отправки. Получатели, нажавшие и купившие — уникальные люди в каждом дожиме. '
-            'Отправку подтверждает Telegram или нажатие кнопки. Прочтения Telegram не сообщает. '
+    note = ('Период по дате отправки. Прочтения Telegram не сообщает. '
             f'Заказ относится к последнему переходу по кнопке до выставления счёта. '
-            f'Оплата учитывается в течение {CAMPAIGN_WINDOW_DAYS} дней с отправки. '
-            'Учитываются пуши с сохранённой историей отправок.')
+            f'Оплата учитывается в течение {CAMPAIGN_WINDOW_DAYS} дней с отправки.')
     await screen(call, f'{text}\n\n<i>{note}</i>', rich_html=rich + f'<footer>{note}</footer>', reply_markup=kb(
         report_period_buttons('campaigns', period),
         (cb('🧪 Тест автопромо', 'adm:experiment:promo'),),
@@ -1290,29 +1424,39 @@ async def views_report(call: CallbackQuery, db: Database):
     scr = summary['screens']
     source_tag = _VIEW_SOURCE_TAGS[source]
     heading = f'👁 Просмотры экранов{source_tag} · {REPORT_PERIODS[period]}'
-    funnel_line = (
-        f"Каталог {fmt_rub(mf['catalog'])} ({conversion(mf['catalog'], base)}) → "
-        f"Товар {fmt_rub(mf['any_tariff'])} ({conversion(mf['any_tariff'], base)}) → "
-        f"Оплата {fmt_rub(mf['any_checkout'])} ({conversion(mf['any_checkout'], base)}) → "
-        f"Купили {fmt_rub(mf['buyers'])} ({conversion(mf['buyers'], base)})"
-    )
+    drop = _biggest_dropoff([
+        ('Каталог', mf['catalog']),
+        ('Товар', mf['any_tariff']),
+        ('Оплата', mf['any_checkout']),
+        ('Покупка', mf['buyers']),
+    ])
+    funnel_lines = [
+        f"Аудитория · <b>{fmt_rub(base)}</b> чел.",
+        f"Каталог · <b>{fmt_rub(mf['catalog'])}</b> ({conversion(mf['catalog'], base)})",
+        f"Товар · <b>{fmt_rub(mf['any_tariff'])}</b> ({conversion(mf['any_tariff'], mf['catalog'])} от кат.)",
+        f"«Что внутри?» · <b>{fmt_rub(mf['any_preview'])}</b> ({conversion(mf['any_preview'], mf['any_tariff'])} от тов.)",
+        f"Оплата · <b>{fmt_rub(mf['any_checkout'])}</b> ({conversion(mf['any_checkout'], mf['any_tariff'])} от тов.)",
+        f"Купили · <b>{fmt_rub(mf['buyers'])}</b> ({conversion(mf['buyers'], mf['any_checkout'])} от опл.)",
+    ]
+    if drop:
+        funnel_lines.append(f"🔻 Главная потеря · <b>{drop[0]}</b> (−{drop[2]:.0f}%, −{fmt_rub(drop[1])})")
     screen_rows = []
-    for key, label in (('catalog', '📱 Каталог'), ('stats', '📊 Статистика проекта'), ('reviews', '⭐ Отзывы'),
+    for key, label in (('catalog', '📱 Каталог'), ('stats', '📊 Статистика'), ('reviews', '⭐ Отзывы'),
                        ('help', '💬 Помощь'), ('info', '💎 О клубе')):
         viewers, views = scr[key]['users'], scr[key]['views']
-        screen_rows.append((label, f'{fmt_rub(viewers)} чел. ({conversion(viewers, base)}) · {fmt_rub(views)} открытий'))
+        screen_rows.append((label, f'{fmt_rub(viewers)} чел. ({conversion(viewers, base)}) · {fmt_rub(views)} откр.'))
     text_lines = [
         f'<b>{heading}</b>',
+        '━━━━━━━━━━━━━━━━━━',
+        '<b>Воронка витрины</b>',
+        *funnel_lines,
         '',
-        f'Аудитория периода · <b>{fmt_rub(base)}</b> чел.',
-        funnel_line,
-        '',
-        '<b>Общие экраны (уник. пользователей и % от аудитории)</b>',
+        '<b>Общие экраны</b>',
         *[f'{label} · <b>{value}</b>' for label, value in screen_rows],
         '',
         f'<b>Товары (стр. {page + 1} из {total_pages})</b>',
     ]
-    tariff_rich_rows: list[tuple[str, str]] = []
+    tariff_rich_sections: list[str] = []
     for idx, item in enumerate(page_items):
         display_title = _view_tariff_display_title(item)
         pct_base = conversion(item['viewers'], base)
@@ -1328,49 +1472,50 @@ async def views_report(call: CallbackQuery, db: Database):
             if item['viewers'] > 0 else '—'
         )
         prev_text = (
-            f"«Что внутри?»: <b>{fmt_rub(item['preview_users'])}</b> ({pct_prev} · ауд. {pct_prev_aud})"
-            if has_prev else '«Что внутри?»: не настроен'
+            f"<b>{fmt_rub(item['preview_users'])}</b> ({pct_prev} · ауд. {pct_prev_aud})"
+            if has_prev else 'не настроен'
         )
         prev_rich = (
-            f"Внутри {fmt_rub(item['preview_users'])} ({pct_prev} · ауд. {pct_prev_aud})"
-            if has_prev else 'Внутри не настроен'
+            f"{fmt_rub(item['preview_users'])} ({pct_prev} · ауд. {pct_prev_aud})"
+            if has_prev else 'не настроен'
         )
         if idx:
             text_lines.append('')
         text_lines.extend([
             f'<b>{esc(display_title)}</b>',
-            f"Открыли: <b>{fmt_rub(item['viewers'])}</b> ({pct_base}) · {prev_text}",
-            f"К оплате: <b>{fmt_rub(item['checkout_users'])}</b> ({pct_chk}) · "
-            f"Купили: <b>{fmt_rub(item['buyers'])}</b> (CR {cohort_cr})",
-            f'До покупки: мед. <b>{med}</b> · ср. <b>{avg}</b> · RPV: {rpv_text}',
+            f"Открыли · <b>{fmt_rub(item['viewers'])}</b> ({pct_base}) · «Внутри»: {prev_text}",
+            f"Оплата · <b>{fmt_rub(item['checkout_users'])}</b> ({pct_chk}) · Купили · <b>{fmt_rub(item['buyers'])}</b> (CR {cohort_cr})",
+            f'Время · мед. <b>{med}</b> / ср. <b>{avg}</b> · RPV <b>{rpv_text}</b>',
         ])
-        tariff_rich_rows.append((
-            display_title,
-            f"Откр. {fmt_rub(item['viewers'])} ({pct_base}) · {prev_rich} · "
-            f"Оплата {fmt_rub(item['checkout_users'])} ({pct_chk}) · Купили {fmt_rub(item['buyers'])} "
-            f"(CR {cohort_cr}) · Мед. {med} / Ср. {avg} · RPV {rpv_text}",
-        ))
+        tariff_rich_sections.append(
+            f'<h3>{esc(display_title)}</h3>' + rich_table([
+                ('Открыли / «Внутри»', f"{fmt_rub(item['viewers'])} ({pct_base}) · {prev_rich}"),
+                ('Оплата / Купили', f"{fmt_rub(item['checkout_users'])} ({pct_chk}) · {fmt_rub(item['buyers'])} (CR {cohort_cr})"),
+                ('Время / RPV', f'мед. {med} · ср. {avg} · {rpv_text}'),
+            ])
+        )
     if not page_items:
         text_lines.append('Товаров и просмотров за период пока нет.')
 
-    note = ('Уникальные зрители считаются по человеку. Повторные просмотры за период учитываются с обновления счётчика. '
-            'Профиль и Доступы не учитываются. Просмотры «Что внутри?» считаются отдельно по каждому товару. '
-            'CR — доля купивших среди смотревших товар за период; время до покупки — от 1-го открытия карточки до 1-й оплаты.')
+    note = ('Уникальные зрители считаются по человеку. CR — доля купивших среди смотревших товар за период; '
+            'время до покупки — от 1-го открытия карточки до 1-й оплаты.')
     text_lines.extend(['', f'<i>{note}</i>'])
 
     rich_funnel_rows = [
         ('Аудитория периода', f'{fmt_rub(base)} чел.'),
         ('Каталог', f"{fmt_rub(mf['catalog'])} ({conversion(mf['catalog'], base)})"),
-        ('Карточка товара', f"{fmt_rub(mf['any_tariff'])} ({conversion(mf['any_tariff'], base)})"),
-        ('Экран оплаты', f"{fmt_rub(mf['any_checkout'])} ({conversion(mf['any_checkout'], base)})"),
-        ('Купили', f"{fmt_rub(mf['buyers'])} ({conversion(mf['buyers'], base)})"),
+        ('Карточка товара', f"{fmt_rub(mf['any_tariff'])} ({conversion(mf['any_tariff'], mf['catalog'])} от кат.)"),
+        ('«Что внутри?»', f"{fmt_rub(mf['any_preview'])} ({conversion(mf['any_preview'], mf['any_tariff'])} от тов.)"),
+        ('Экран оплаты', f"{fmt_rub(mf['any_checkout'])} ({conversion(mf['any_checkout'], mf['any_tariff'])} от тов.)"),
+        ('Купили', f"{fmt_rub(mf['buyers'])} ({conversion(mf['buyers'], mf['any_checkout'])} от опл.)"),
     ]
+    if drop:
+        rich_funnel_rows.append(('🔻 Главная потеря', f'{drop[0]} (−{drop[2]:.0f}%)'))
     rich_html = (
         f'<h2>{heading}</h2>'
         f'<h3>Воронка витрины</h3>' + rich_table(rich_funnel_rows)
         + '<h3>Общие экраны</h3>' + rich_table(screen_rows)
-        + f'<h3>Товары (стр. {page + 1} из {total_pages})</h3>'
-        + (rich_table(tariff_rich_rows) if tariff_rich_rows else '<p>Товаров и просмотров за период пока нет.</p>')
+        + (''.join(tariff_rich_sections) if tariff_rich_sections else '<h3>Товары</h3><p>Товаров и просмотров за период пока нет.</p>')
         + f'<footer>{note}</footer>'
     )
     rows = [
@@ -1412,7 +1557,7 @@ async def views_preview_report(call: CallbackQuery, db: Database):
         f'Аудитория периода · <b>{fmt_rub(base)}</b> чел.',
         f'<b>Товары (стр. {page + 1} из {total_pages})</b>',
     ]
-    rich_rows: list[tuple[str, str]] = []
+    rich_sections: list[str] = []
     for idx, item in enumerate(page_items):
         display_title = _view_tariff_display_title(item)
         pv = item['preview_users']
@@ -1434,22 +1579,23 @@ async def views_preview_report(call: CallbackQuery, db: Database):
         text_lines.append(f'<b>{esc(display_title)}</b>')
         if not has_prev:
             text_lines.append('Раздел «Что внутри?» не настроен · 0 просмотров')
-            rich_rows.append((display_title, 'Раздел «Что внутри?» не настроен · 0 просмотров'))
+            rich_sections.append(f'<h3>{esc(display_title)}</h3><p>Раздел «Что внутри?» не настроен · 0 просмотров</p>')
             continue
         text_lines.extend([
-            f'Открыли «Что внутри?»: <b>{fmt_rub(pv)}</b> ({pct_aud} от ауд. · {pct_card} от карточки)',
-            f'Всего открытий: <b>{fmt_rub(pv_views)}</b> · 2+ раза: <b>{fmt_rub(pv_repeat)}</b> · в ср. {avg_pv}',
-            f'К оплате после: <b>{fmt_rub(pv_chk)}</b> ({pct_chk}) · купили товар: <b>{fmt_rub(pv_buy)}</b> (CR {cr_pv})',
-            f'Эффект для товара: с «Что внутри?» <b>{cr_with}</b> ({fmt_rub(lift["with_buyers"])}/{fmt_rub(lift["with_users"])}) · '
-            f'без него <b>{cr_without}</b> ({fmt_rub(lift["without_buyers"])}/{fmt_rub(lift["without_users"])})',
+            f'Открыли · <b>{fmt_rub(pv)}</b> ({pct_aud} от ауд. · {pct_card} от карточки)',
+            f'Повторы · <b>{fmt_rub(pv_views)}</b> откр. (2+: <b>{fmt_rub(pv_repeat)}</b>, ср. {avg_pv})',
+            f'Оплата · <b>{fmt_rub(pv_chk)}</b> ({pct_chk}) · Купили · <b>{fmt_rub(pv_buy)}</b> (CR {cr_pv})',
+            f'Эффект · с ним <b>{cr_with}</b> ({fmt_rub(lift["with_buyers"])}/{fmt_rub(lift["with_users"])}) vs '
+            f'без <b>{cr_without}</b> ({fmt_rub(lift["without_buyers"])}/{fmt_rub(lift["without_users"])})',
         ])
-        rich_rows.append((
-            display_title,
-            f'Открыли: {fmt_rub(pv)} ({pct_aud} от ауд. · {pct_card} от карточки) · '
-            f'Открытий: {fmt_rub(pv_views)} (2+: {fmt_rub(pv_repeat)}) · '
-            f'К оплате: {fmt_rub(pv_chk)} ({pct_chk}) · Купили: {fmt_rub(pv_buy)} (CR {cr_pv}) · '
-            f'С просмотром {cr_with} vs без {cr_without}',
-        ))
+        rich_sections.append(
+            f'<h3>{esc(display_title)}</h3>' + rich_table([
+                ('Открыли', f'{fmt_rub(pv)} ({pct_aud} ауд. · {pct_card} карт.)'),
+                ('Повторы', f'{fmt_rub(pv_views)} откр. · 2+: {fmt_rub(pv_repeat)} · ср. {avg_pv}'),
+                ('Оплата / Купили', f'{fmt_rub(pv_chk)} ({pct_chk}) · {fmt_rub(pv_buy)} (CR {cr_pv})'),
+                ('С «Внутри» vs без', f'{cr_with} vs {cr_without}'),
+            ])
+        )
     if not page_items:
         text_lines.append('Товаров и просмотров за период пока нет.')
 
@@ -1459,9 +1605,8 @@ async def views_preview_report(call: CallbackQuery, db: Database):
 
     rich_html = (
         f'<h2>{heading}</h2>'
-        f'<p>Аудитория периода: {fmt_rub(base)} чел.</p>'
-        f'<h3>Товары (стр. {page + 1} из {total_pages})</h3>'
-        + (rich_table(rich_rows) if rich_rows else '<p>Товаров и просмотров за период пока нет.</p>')
+        f'<p>Аудитория периода: <b>{fmt_rub(base)}</b> чел. · стр. {page + 1} из {total_pages}</p>'
+        + (''.join(rich_sections) if rich_sections else '<p>Товаров и просмотров за период пока нет.</p>')
         + f'<footer>{note}</footer>'
     )
     rows = [
@@ -1633,19 +1778,20 @@ async def views_behavior_report(call: CallbackQuery, db: Database):
         seg = report['premium_split'][seg_key]
         view_pct = conversion(seg['tariff_viewers'], seg['users'])
         buy_cr = conversion(seg['buyers'], seg['users'])
+        blk_pct = conversion(seg.get('blocked', 0), seg['users'])
         top_text = (
-            f"{seg['top_tariff_title'][:32]} ({fmt_rub(seg['top_tariff_viewers'])})"
+            f"{seg['top_tariff_title'][:28]} ({fmt_rub(seg['top_tariff_viewers'])})"
             if seg['top_tariff_title'] else '—'
         )
         prem_text.append(
-            f"{seg_label}: <b>{fmt_rub(seg['users'])}</b> чел. · смотрели товары: "
-            f"<b>{fmt_rub(seg['tariff_viewers'])}</b> ({view_pct}) · купили: "
-            f"<b>{fmt_rub(seg['buyers'])}</b> (CR {buy_cr}) · топ: {esc(top_text)}"
+            f"{seg_label}\n"
+            f"Чел. <b>{fmt_rub(seg['users'])}</b> · забл. <b>{blk_pct}</b> · "
+            f"товары <b>{fmt_rub(seg['tariff_viewers'])}</b> ({view_pct})\n"
+            f"Купили <b>{fmt_rub(seg['buyers'])}</b> (CR {buy_cr}) · топ: {esc(top_text)}"
         )
         prem_rich.append((
             seg_label,
-            f"{fmt_rub(seg['users'])} чел. · товары {fmt_rub(seg['tariff_viewers'])} ({view_pct}) · "
-            f"купили {fmt_rub(seg['buyers'])} (CR {buy_cr}) · топ: {top_text}",
+            f"{fmt_rub(seg['users'])} чел. · забл. {blk_pct} · CR {buy_cr} · топ: {top_text}",
         ))
 
     text_lines = [
@@ -1702,22 +1848,26 @@ async def views_payments_report(call: CallbackQuery, db: Database):
         ('Оплачено заказов', fmt_rub(paid_orders)),
     ]
     stars_rows = [
-        ('Экран оплаты (с кнопкой Stars)', fmt_rub(stars['checkout_users'])),
-        ('Подтвердили окно Stars', fmt_rub(stars['precheckout_users'])),
+        ('Экран оплаты (с Stars)', fmt_rub(stars['checkout_users'])),
+        ('Показано окно Stars', fmt_rub(stars.get('invoice_shown_users', 0))),
+        ('Подтвердили pre-checkout', fmt_rub(stars['precheckout_users'])),
         ('Оплатили', f"{fmt_rub(stars['paid_users'])} ({fmt_rub(stars['paid_orders'])} зак., доля {stars_share})"),
         ('Сумма', f"{fmt_rub(stars['stars_sum'])} ⭐"),
     ]
+    if stars.get('abandoned_orders'):
+        stars_rows.append((
+            'Не оплатили / истекли',
+            f"{fmt_rub(stars['abandoned_users'])} чел. · {fmt_rub(stars['abandoned_orders'])} зак. · "
+            f"{fmt_rub(stars['abandoned_stars'])} ⭐",
+        ))
     text_lines = [
         f'<b>{heading}</b>',
-        '',
-        f'Открыли экран оплаты · <b>{fmt_rub(opened)}</b> · Оплатили · <b>{fmt_rub(paid_users)}</b> '
-        f'({conversion(paid_users, opened)}) · Заказов · <b>{fmt_rub(paid_orders)}</b>',
+        '━━━━━━━━━━━━━━━━━━',
+        f'Открыли оплату · <b>{fmt_rub(opened)}</b> · Оплатили · <b>{fmt_rub(paid_users)}</b> ({conversion(paid_users, opened)})',
+        f'Оплачено заказов · <b>{fmt_rub(paid_orders)}</b>',
         '',
         '<b>Telegram Stars</b>',
-        f"Экран оплаты (с кнопкой Stars): <b>{fmt_rub(stars['checkout_users'])}</b> · "
-        f"Подтвердили окно Stars: <b>{fmt_rub(stars['precheckout_users'])}</b> · "
-        f"Оплатили: <b>{fmt_rub(stars['paid_users'])}</b> ({fmt_rub(stars['paid_orders'])} зак., доля {stars_share}) · "
-        f"<b>{fmt_rub(stars['stars_sum'])} ⭐</b>",
+        *[f'{k} · <b>{v}</b>' for k, v in stars_rows],
     ]
     rich_parts = [
         f'<h2>{heading}</h2>',
@@ -1732,19 +1882,6 @@ async def views_payments_report(call: CallbackQuery, db: Database):
             prov_label = PROVIDERS.get(ext['provider'], ext['provider'])
             share_ext = conversion(ext['paid_orders'], paid_orders)
             cr_issued = conversion(ext['paid_users'], ext['issued_users'])
-            failed_part = (
-                f" · Ошибок создания: <b>{fmt_rub(ext['failed_creation_users'])}</b>"
-                if ext['failed_creation_users'] > 0 else ''
-            )
-            if ext_idx:
-                text_lines.append('')
-            text_lines.extend([
-                f'<b>{esc(prov_label)}</b>',
-                f"Нажали способ: <b>{fmt_rub(ext['clicked_users'])}</b> · "
-                f"Получили счёт: <b>{fmt_rub(ext['issued_users'])}</b>{failed_part}",
-                f"Оплатили: <b>{fmt_rub(ext['paid_users'])}</b> (CR от счёта {cr_issued}) · "
-                f"{fmt_rub(ext['paid_orders'])} зак. (доля {share_ext}) · <b>{fmt_rub(ext['rub_sum'])} ₽</b>",
-            ])
             ext_rows = [
                 ('Нажали способ', fmt_rub(ext['clicked_users'])),
                 ('Получили счёт', fmt_rub(ext['issued_users'])),
@@ -1756,6 +1893,16 @@ async def views_payments_report(call: CallbackQuery, db: Database):
                 ('Заказов и доля', f"{fmt_rub(ext['paid_orders'])} зак. (доля {share_ext})"),
                 ('Сумма', f"{fmt_rub(ext['rub_sum'])} ₽"),
             ])
+            if ext.get('abandoned_orders'):
+                ext_rows.append((
+                    'Не оплатили / истекли',
+                    f"{fmt_rub(ext['abandoned_users'])} чел. · {fmt_rub(ext['abandoned_orders'])} зак. · "
+                    f"{fmt_rub(ext['abandoned_rub'])} ₽",
+                ))
+            if ext_idx:
+                text_lines.append('')
+            text_lines.append(f'<b>{esc(prov_label)}</b>')
+            text_lines.extend(f'{k} · <b>{v}</b>' for k, v in ext_rows)
             rich_parts.extend([f'<h3>{esc(prov_label)}</h3>', rich_table(ext_rows)])
     else:
         text_lines.extend(['', 'Платежей через внешние кассы за период не было.'])
@@ -3872,14 +4019,17 @@ async def reject_manual(call: CallbackQuery, db: Database, bot: Bot):
 USERS_PAGE_SIZE = 5
 USER_FILTER_MODES = (
     'recent', 'buyers', 'nobuy', 'unpaid', 'new', 'active', 'whales',
-    'owner', 'partner', 'greeting', 'direct',
+    'owner', 'partner', 'greeting', 'direct', 'alive', 'blocked', 'abandoners',
 )
-_USER_FILTER_REGEX = r'^adm:users:(recent|buyers|nobuy|unpaid|new|active|whales|owner|partner|greeting|direct):[0-9]{1,6}$'
+_USER_FILTER_REGEX = r'^adm:users:(recent|buyers|nobuy|unpaid|new|active|whales|owner|partner|greeting|direct|alive|blocked|abandoners):[0-9]{1,6}$'
 _USER_FILTER_LABELS = {
     'recent': '🕒 Все (активность)',
     'buyers': '🛒 Покупатели',
     'nobuy': '⚪ Без покупок',
     'unpaid': '⏳ Неоплаченный счёт',
+    'abandoners': '🔥 Бросили оплату (живы)',
+    'alive': '🟢 Доступны (не забл.)',
+    'blocked': '🚫 Заблокировали бота',
     'new': '🆕 Недавние регистрации',
     'active': '🔥 По активности',
     'whales': '🐋 Топ LTV',
@@ -3891,7 +4041,7 @@ _USER_FILTER_LABELS = {
 _LAST_USERS_CTX: dict[int, tuple[str, int]] = {}
 
 
-@router.callback_query(F.data.regexp(r'^adm:usersfilters:(recent|buyers|nobuy|unpaid|new|active|whales|owner|partner|greeting|direct)$'))
+@router.callback_query(F.data.regexp(r'^adm:usersfilters:(recent|buyers|nobuy|unpaid|new|active|whales|owner|partner|greeting|direct|alive|blocked|abandoners)$'))
 async def user_filters_menu(call: CallbackQuery):
     current = call.data.rsplit(':', 1)[1]
     await call.answer()
@@ -3917,7 +4067,7 @@ async def user_list(call: CallbackQuery, db: Database):
     if call.from_user:
         _LAST_USERS_CTX[call.from_user.id] = (mode, page)
 
-    summary = await users_origin_summary(db)
+    summary, health = await asyncio.gather(users_origin_summary(db), audience_health_summary(db, None))
     total = summary['total']
     from_greetings = summary['from_greetings']
     direct = summary['direct']
@@ -3987,6 +4137,15 @@ async def user_list(call: CallbackQuery, db: Database):
         elif mode == 'partner':
             where_sql = "WHERE u.source_kind = 'partner'"
             subtitle = 'Партнёрский трафик'
+        elif mode == 'blocked':
+            where_sql = f'WHERE {is_blocked_sql("u")}'
+            subtitle = f"Заблокировали бота ({fmt_rub(health['blocked'])})"
+        elif mode == 'alive':
+            where_sql = f'WHERE NOT {is_blocked_sql("u")}'
+            subtitle = f"Доступны для сообщений ({fmt_rub(health['reachable'])})"
+        elif mode == 'abandoners':
+            where_sql = f'WHERE {hot_abandoners_sql("u")}'
+            subtitle = f"Бросили оплату, доступны ({fmt_rub(health['abandoners_reachable'])})"
         users = await db.read(
             f"""SELECT u.*, CASE WHEN {via_sql} THEN 1 ELSE 0 END AS via_greeting
                 FROM users u {where_sql}
@@ -4026,6 +4185,8 @@ async def user_list(call: CallbackQuery, db: Database):
     text = (
         f"<b>👥 Пользователи</b>\n"
         f"Всего в базе: <b>{fmt_rub(total)}</b>\n"
+        f"🟢 Доступны: <b>{fmt_rub(health['reachable'])}</b> ({conversion(health['reachable'], total)}) · "
+        f"🚫 Забл.: <b>{fmt_rub(health['blocked'])}</b> ({conversion(health['blocked'], total)})\n"
         f"👋 С приветствий: <b>{fmt_rub(from_greetings)}</b> ({conversion(from_greetings, total)})\n"
         f"🚀 С запуска бота: <b>{fmt_rub(direct)}</b> ({conversion(direct, total)})\n\n"
         f"{subtitle} · стр. {page + 1}"
@@ -4034,6 +4195,8 @@ async def user_list(call: CallbackQuery, db: Database):
     )
     stats_rows = [
         ('Всего в базе', fmt_rub(total)),
+        ('🟢 Доступны / 🚫 Забл.', f"{fmt_rub(health['reachable'])} ({conversion(health['reachable'], total)}) / "
+                                   f"{fmt_rub(health['blocked'])} ({conversion(health['blocked'], total)})"),
         ('👋 С приветствий', f'{fmt_rub(from_greetings)} ({conversion(from_greetings, total)})'),
         ('🚀 С запуска бота', f'{fmt_rub(direct)} ({conversion(direct, total)})'),
     ]
@@ -4120,8 +4283,26 @@ async def user_details(target: Message | CallbackQuery, db: Database, user: dict
     back_mode, back_page = _LAST_USERS_CTX.get(admin_uid, ('recent', 0))
     back_cb = f'adm:users:{back_mode}:{back_page}'
 
+    is_blocked = bool(
+        (user.get('bot_blocked_at') or '')
+        or (user.get('promo_push_retry_at') or '') >= '9999-'
+        or (user.get('review_push_retry_at') or '') >= '9999-'
+    )
+    if is_blocked:
+        src_map = {'my_chat_member': 'Telegram', 'broadcast_error': 'рассылка', 'push_error': 'автопуш'}
+        blk_src = src_map.get(user.get('bot_blocked_source') or '', 'ошибка доставки')
+        blk_when = short_date(user['bot_blocked_at']) if user.get('bot_blocked_at') else 'ранее'
+        delivery_status = f'🚫 Заблокировал бота ({blk_when} · {blk_src})'
+    elif user.get('broadcast_opt_out'):
+        delivery_status = '🔕 Отписан от рассылок'
+    elif user.get('bot_unblocked_at'):
+        delivery_status = f"🟢 Доступен (вернулся {short_date(user['bot_unblocked_at'])})"
+    else:
+        delivery_status = '🟢 Доступен'
+
     text = (f"👤 <b>{esc(user['name'][:100]) or 'Пользователь'}</b>\n"
             f"ID <code>{uid}</code> · {username}\n"
+            f"Доставка · <b>{delivery_status}</b>\n"
             f"Регистрация {short_date(user['created_at'])}\n"
             f"Активность {short_date(user['last_seen'])}\n"
             f"Вход в бота · <b>{origin_label}</b>\n"
@@ -4653,7 +4834,12 @@ async def _run_broadcast(bot: Bot, db: Database, admin_id: int, from_chat_id: in
                     await _copy_broadcast_post(bot, uid, from_chat_id, post_ids)
             except (TimeoutError, ClientError, TelegramNetworkError, TelegramServerError):
                 await save_status(uid, 'unknown')
-            except Exception:
+            except Exception as exc:
+                if is_permanent_delivery_error(exc):
+                    try:
+                        await mark_permanent_delivery_block(db, uid, source='broadcast_error')
+                    except Exception:
+                        pass
                 await save_status(uid, 'failed')
             else:
                 await save_status(uid, 'sent')

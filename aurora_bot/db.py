@@ -2258,6 +2258,16 @@ class Database:
                     con.execute('CREATE INDEX IF NOT EXISTS users_created_at ON users(created_at DESC, user_id DESC)')
                     con.execute('CREATE INDEX IF NOT EXISTS users_first_start_src ON users(first_start_at, source_kind)')
 
+                    user_block_cols = {row['name'] for row in con.execute('PRAGMA table_info(users)')}
+                    for col_name, col_def in (
+                        ('bot_blocked_at', 'TEXT'),
+                        ('bot_blocked_source', "TEXT NOT NULL DEFAULT ''"),
+                        ('bot_unblocked_at', 'TEXT'),
+                    ):
+                        if col_name not in user_block_cols:
+                            con.execute(f'ALTER TABLE users ADD COLUMN {col_name} {col_def}')
+                    con.execute('CREATE INDEX IF NOT EXISTS users_bot_blocked ON users(bot_blocked_at)')
+
                     if not con.execute('SELECT 1 FROM tariffs LIMIT 1').fetchone():
                         tiers = {5: 'ultra', 6: 'ultra', 7: 'diamond'}
                         con.executemany(
@@ -2333,12 +2343,20 @@ class Database:
                         first_start_at=COALESCE(users.first_start_at,excluded.first_start_at),
                         is_premium=CASE WHEN ? IS NOT NULL THEN excluded.is_premium ELSE users.is_premium END,
                         promo_push_retry_at=CASE WHEN ? AND COALESCE(users.promo_push_retry_at,'')>='9999-' THEN NULL ELSE users.promo_push_retry_at END,
-                        review_push_retry_at=CASE WHEN ? AND COALESCE(users.review_push_retry_at,'')>='9999-' THEN NULL ELSE users.review_push_retry_at END''',
+                        review_push_retry_at=CASE WHEN ? AND COALESCE(users.review_push_retry_at,'')>='9999-' THEN NULL ELSE users.review_push_retry_at END,
+                        bot_blocked_at=CASE WHEN ? THEN NULL ELSE users.bot_blocked_at END,
+                        bot_blocked_source=CASE WHEN ? THEN '' ELSE users.bot_blocked_source END,
+                        bot_unblocked_at=CASE WHEN ? AND (
+                            COALESCE(users.bot_blocked_at,'')!=''
+                            OR COALESCE(users.promo_push_retry_at,'')>='9999-'
+                            OR COALESCE(users.review_push_retry_at,'')>='9999-'
+                        ) THEN excluded.last_seen ELSE users.bot_unblocked_at END''',
                         (user_id, username or '', name or '', timestamp, timestamp,
                          timestamp if via_start else None, 1 if is_premium else 0,
                          username, name,
                          1 if is_premium is not None else None,
-                         1 if via_start else 0, 1 if via_start else 0))
+                         1 if via_start else 0, 1 if via_start else 0,
+                         1 if via_start else 0, 1 if via_start else 0, 1 if via_start else 0))
         await self.atomic(txn)
 
     async def audit(self, admin: int, action: str, subject: str):

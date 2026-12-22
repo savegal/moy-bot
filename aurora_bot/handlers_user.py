@@ -20,7 +20,8 @@ from aiohttp import ClientError
 from .alerts import dispatch_whale_alerts, paying_perk_rows
 from .pushes import render_push_template, safe_send_media
 from .analytics import (
-    CAMPAIGN_CALLBACK, attribute_campaign_order, campaign_click, record_engagement, record_invoice_failure,
+    CAMPAIGN_CALLBACK, attribute_campaign_order, campaign_click, mark_permanent_delivery_block,
+    mark_user_unblocked, record_engagement, record_invoice_failure,
     record_invoice_shown, record_screen_view,
 )
 from .config import Config
@@ -178,6 +179,19 @@ async def _finish_welcome(message: Message, db: Database, shop: Shop, config: Co
 @router.my_chat_member(F.chat.type.in_(WELCOME_CHAT_TYPES))
 async def discover_channel(event, db: Database):
     await membership_changed(event, db)
+
+
+@router.my_chat_member(F.chat.type == 'private')
+async def private_chat_member_changed(event, db: Database):
+    chat = getattr(event, 'chat', None)
+    user_id = getattr(chat, 'id', 0)
+    if not user_id or isinstance(user_id, bool) or user_id <= 0:
+        return
+    status = getattr(getattr(event, 'new_chat_member', None), 'status', '')
+    if status == 'kicked':
+        await mark_permanent_delivery_block(db, user_id, source='my_chat_member')
+    elif status == 'member':
+        await mark_user_unblocked(db, user_id)
 
 
 @router.chat_join_request()

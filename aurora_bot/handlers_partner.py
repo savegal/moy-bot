@@ -23,9 +23,9 @@ from .analytics import (
     product_sales,
 )
 from .config import Config
-from .db import PAID_CHANNEL_SQL, Database, now, partner_settings, partners_visible
+from .db import DEFAULT_SETTINGS, PAID_CHANNEL_SQL, Database, now, partner_settings, partners_visible
 from .greetings import WELCOME_CHAT_TYPES
-from .ui import cb, esc, fmt_money, fmt_rub, is_menu_navigation_text, kb, link, rich_paragraphs, rich_table, send_section
+from .ui import cb, display_date, esc, fmt_money, fmt_rub, is_menu_navigation_text, kb, link, rich_paragraphs, rich_table, send_section
 
 log = logging.getLogger(__name__)
 router = Router(name='partner')
@@ -618,12 +618,17 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
     period_eq_rub = stats['partner_rub'] + stats['partner_stars'] * star_usd * usd_rub
     epc = f"{fmt_money(period_eq_rub / applicants)} ₽" if applicants else '—'
     share = partner['share_pct']
+    cohort_buyers = stats['cohort_buyers']
+    orders_detail = f"{fmt_rub(stats['orders'])} ({fmt_rub(stats['buyers'])} пок.)"
+    if stats['repeat_orders']:
+        orders_detail += f" · +{fmt_rub(stats['repeat_orders'])} повт."
 
     funnel_rows = [
         ('Заявки (уникальные)', f"{fmt_rub(applicants)}"),
         ('Отправлено приветок', f"{fmt_rub(stats['delivered'])} · {_conversion(stats['delivered'], applicants)}"),
         ('Запустили бота (/start)', f"{fmt_rub(stats['started'])} · {_conversion(stats['started'], applicants)}"),
-        ('Оплачено заказов', f"{fmt_rub(stats['orders'])} · {_conversion(stats['orders'], applicants)} от заявок"),
+        ('Купили из заявок', f"{fmt_rub(cohort_buyers)} · {_conversion(cohort_buyers, applicants)}"),
+        ('Оплачено заказов', orders_detail),
         ('Доход с 1 заявки (ваш)', epc),
     ]
     fin_rows = [
@@ -632,6 +637,13 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
         ('Stars (Gross)', f"{fmt_rub(stats['stars_gross'])} ⭐"),
         (f'Ваша доля ⭐ ({share}%)', f"{fmt_rub(stats['partner_stars'])} ⭐ ({_stars_usd_text(stats['partner_stars'], star_usd)})"),
     ]
+    if stats['avg_check_rub'] is not None:
+        fin_rows.append(('Средний чек заказа', f"~{fmt_money(stats['avg_check_rub'])} ₽"))
+    if stats['refunded_orders']:
+        fin_rows.append((
+            'Возвраты за период',
+            f"{fmt_rub(stats['refunded_orders'])} шт. · −{fmt_money(stats['refunded_rub'])} ₽ · −{fmt_rub(stats['refunded_stars'])} ⭐",
+        ))
     bal_rows = [
         ('Доступно ₽', f"{fmt_money(bal['available_rub'])} ₽"),
         ('Доступно ⭐', f"{fmt_rub(bal['available_stars'])} ⭐ ({_stars_usd_text(bal['available_stars'], star_usd)})"),
@@ -640,6 +652,8 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
     ]
     if bal['hold_rub']:
         bal_rows.insert(1, ('Рубли в холде', f"{fmt_money(bal['hold_rub'])} ₽"))
+    if bal.get('next_unlock_at'):
+        bal_rows.insert(-1, ('Ближайшая разблокировка', display_date(bal['next_unlock_at'])))
     if bal['open_request']:
         bal_rows.append(('Статус запроса', '⏳ Открыт запрос на выплату'))
 
@@ -647,11 +661,12 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
     p_title = PARTNER_PERIOD_TITLES[period]
     text = (
         f"📊 <b>Кабинет партнёра · {title}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
         f"Ставка: <b>{share}%</b> · Каналов: <b>{len(channels)}</b> · Период: <b>{p_title}</b>\n\n"
         "<b>Воронка по вашим каналам</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in funnel_rows) + "\n\n"
         "<b>Финансы за период (Net)</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in fin_rows) + "\n\n"
         "<b>Баланс к выплате (всё время)</b>\n" + "\n".join(f"{k} · <b>{v}</b>" for k, v in bal_rows) + "\n\n"
-        "<i>Данные обновляются онлайн. Возвраты исключены автоматически.</i>"
+        "<i>Оплаты считаются по дате платежа, заявки — по дате вступления. Возвраты исключены.</i>"
     )
     rich = (
         f"<h2>📊 Кабинет партнёра · {title}</h2>"
@@ -659,7 +674,7 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
         "<h3>Воронка по вашим каналам</h3>" + rich_table(funnel_rows)
         + "<h3>Финансы за период (Net)</h3>" + rich_table(fin_rows)
         + "<h3>Баланс к выплате (всё время)</h3>" + rich_table(bal_rows)
-        + "<footer>Возвраты вычитаются автоматически. Запросите выплату кнопкой ниже.</footer>"
+        + "<footer>Оплаты считаются по дате платежа, заявки — по дате вступления. Возвраты вычитаются автоматически.</footer>"
     )
     rows = [
         _period_buttons('prt:home', period),
@@ -736,7 +751,8 @@ async def _render_partner_channels(target: Message | CallbackQuery, db: Database
         rows.append((cb(f"{status_icon} {title[:36]}", f"prt:ch:{ch['chat_id']}"),))
         facts.append((
             title[:36],
-            f"Заявок {fmt_rub(ch['applicants'])} · Приветок {fmt_rub(ch['delivered'])} · Оплат {fmt_rub(ch['paid_orders'])}",
+            f"{fmt_rub(ch['applicants'])} заяв. · {fmt_rub(ch['started'])} /start · {fmt_rub(ch['paid_orders'])} опл. · "
+            f"{fmt_money(ch['partner_rub'])} ₽ · {fmt_rub(ch['partner_stars'])} ⭐",
         ))
     nav_pager = pager('prt:channels', page, (page + 1) * _CH_PAGE_SIZE < len(channels))
     if nav_pager:
@@ -996,7 +1012,7 @@ def _payout_request_error(bal: dict, cfg: dict) -> str:
         return 'У вас уже есть открытый запрос на выплату. Менеджер свяжется с вами.'
     star_usd = _usd_from_str(cfg, 'partner_star_usd', 0.013)
     usd_rub = _usd_from_str(cfg, 'partner_usd_rub', 90.0)
-    min_rub = float(cfg['partner_min_payout_rub'] or 0)
+    min_rub = float(cfg.get('partner_min_payout_rub') or DEFAULT_SETTINGS['partner_min_payout_rub'])
     avail_eq_rub = bal['available_rub'] + bal['available_stars'] * star_usd * usd_rub
     if avail_eq_rub <= 0 or avail_eq_rub + 1e-6 < min_rub:
         note = (f"Доступно к выплате: {fmt_money(bal['available_rub'])} ₽ и {fmt_rub(bal['available_stars'])} ⭐. "
