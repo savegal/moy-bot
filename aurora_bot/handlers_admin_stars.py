@@ -124,7 +124,7 @@ async def _render_stars_hub(
         ('Кассы', f"{overview['receiver_count']} · активных: {overview['active_count']}"),
         ('Режим', mode_label),
         ('Последняя сверка', short_date(overview['last_sync_at'])),
-        ('Основной бот (истор.)', f"{_fmt_stars(main_bal)} ({main_note})"),
+        ('Основной бот', f"{_fmt_stars(main_bal)} ({main_note})"),
     ]
     lines = [
         '<b>⭐ Telegram Stars</b>',
@@ -135,8 +135,10 @@ async def _render_stars_hub(
         '',
         f"Кассы: <b>{overview['receiver_count']}</b> · активных: <b>{overview['active_count']}</b>",
         f"Режим: <b>{esc(mode_label)}</b>",
+        ('Основной бот принимает новые Stars' if not routing['linked_receivers'] else
+         'Основной бот не принимает новые Stars при подключённых кассах'),
         f"Последняя сверка: <b>{short_date(overview['last_sync_at'])}</b>",
-        f"Основной бот (истор.): <b>{_fmt_stars(main_bal)}</b> ({esc(main_note)})",
+        f"Основной бот: <b>{_fmt_stars(main_bal)}</b> ({esc(main_note)})",
     ]
     if not vault.ok:
         lines.extend(['', f'⚠️ <i>{esc(vault.message)}</i>'])
@@ -771,7 +773,7 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
     active = [r for r in receivers if r['status'] == 'active' and r['configured']]
     mode = routing['mode']
     selected = routing['selected_bot_id']
-    fb = routing['allow_main_fallback']
+    linked = routing['linked_receivers']
     per_page = 4
     total_pages = max(1, (len(active) + per_page - 1) // per_page)
     page = min(page, total_pages - 1)
@@ -782,7 +784,7 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
         '',
         f"Режим: <b>{esc(ROUTING_MODES[mode])}</b>",
         f"Активных касс: <b>{len(active)}</b>",
-        f"Возврат на осн. бот при недоступности касс: <b>{'разрешён (явно)' if fb else 'запрещён'}</b>",
+        f"Основной бот: <b>{'не принимает новые платежи (кассы подключены)' if linked else 'принимает новые платежи автоматически'}</b>",
     ]
     if total_pages > 1:
         lines.append(f'Страница {page + 1} из {total_pages}')
@@ -791,7 +793,6 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
     rows = [
         (cb('Одна касса', 'adm:stars:setm:single', style='primary' if mode == 'single' else None),
          cb('Round-robin', 'adm:stars:setm:round_robin', style='primary' if mode == 'round_robin' else None)),
-        (cb('Основной бот (истор.)', 'adm:stars:setm:main', style='primary' if mode == 'main' else None),),
     ]
     for rec in page_items:
         if mode == 'single':
@@ -804,10 +805,6 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
     nav = pager('adm:stars:mode', page, (page + 1) * per_page < len(active))
     if nav and mode in ('single', 'round_robin'):
         rows.append(tuple(nav))
-    rows.append((
-        cb('🔴 Откл. автооткат на осн. бот' if fb else '⚪ Разрешить откат на осн. бот',
-           f"adm:stars:fb:{0 if fb else 1}"),
-    ))
     rows.append((cb('‹ К кассам', 'adm:stars'),))
     await screen(target, '\n'.join(lines), reply_markup=kb(*rows))
 
@@ -822,7 +819,10 @@ async def stars_set_mode(call: CallbackQuery, stars_receivers: StarsReceivers):
                   if r['status'] == 'active' and r['configured']]
         if not any(r['bot_id'] == routing['selected_bot_id'] for r in active) and active:
             selected_id = active[0]['bot_id']
-    await stars_receivers.set_routing_mode(mode, actor_id=call.from_user.id, selected_bot_id=selected_id)
+    try:
+        await stars_receivers.set_routing_mode(mode, actor_id=call.from_user.id, selected_bot_id=selected_id)
+    except StarsReceiverError as exc:
+        return await call.answer(str(exc)[:195], show_alert=True)
     await call.answer('Режим обновлён.')
     await _render_routing_screen(call, stars_receivers)
 
@@ -864,7 +864,10 @@ async def stars_toggle_rr(call: CallbackQuery, stars_receivers: StarsReceivers):
 @stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:fb:[01]$'))
 async def stars_toggle_fallback(call: CallbackQuery, stars_receivers: StarsReceivers):
     allow = call.data.endswith(':1')
-    await stars_receivers.set_allow_main_fallback(allow, actor_id=call.from_user.id)
+    try:
+        await stars_receivers.set_allow_main_fallback(allow, actor_id=call.from_user.id)
+    except StarsReceiverError as exc:
+        return await call.answer(str(exc)[:195], show_alert=True)
     await call.answer('Настройка сохранена.')
     await _render_routing_screen(call, stars_receivers)
 
@@ -926,8 +929,9 @@ async def stars_analytics_all(call: CallbackQuery, db: Database, stars_receivers
     lines = [f'<b>📊 Аналитика Stars · {STARS_PERIODS[period]}</b>', '']
     lines.extend(f'{k} · <b>{v}</b>' for k, v in table_rows)
     lines.extend(['', '<b>По кассам</b>'])
+    main_label = 'Основной бот (истор.)' if any(r['status']!='archived' for r in receivers) else 'Основной бот'
     lines.append(
-        f"• Основной бот (истор.): <b>{fmt_rub(main_m['paid_orders'])}</b> опл. · "
+        f"• {main_label}: <b>{fmt_rub(main_m['paid_orders'])}</b> опл. · "
         f"<b>{fmt_rub(main_m['gross_stars'])} ⭐</b> · CR {_fmt_pct(main_m['invoice_conversion'])}"
     )
     per_page = 5

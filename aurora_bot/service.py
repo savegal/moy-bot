@@ -411,18 +411,25 @@ def _resolve_order_partner_con(con: sqlite3.Connection, user_id: int, event_id: 
     return None
 
 
+def _has_linked_stars_receivers_con(con: sqlite3.Connection) -> bool:
+    # Archived receivers retain history but are no longer linked for sales.
+    return bool(con.execute("SELECT 1 FROM stars_receivers WHERE status!='archived' LIMIT 1").fetchone())
+
+
 def _current_stars_mode_con(con: sqlite3.Connection) -> str:
+    if not _has_linked_stars_receivers_con(con):
+        return 'main'
     row = con.execute("SELECT value FROM settings WHERE key='stars_routing_mode'").fetchone()
     mode = (row['value'] if row else '') or 'main'
-    return mode if mode in ('main', 'single', 'round_robin') else 'main'
+    # Legacy main mode must not send new orders to the storefront while a receiver is linked.
+    return mode if mode in ('single', 'round_robin') else 'single'
 
 
 def _is_unsent_main_stars_draft(existing, active_mode: str) -> bool:
     keys = existing.keys() if hasattr(existing, 'keys') else ()
     bot_id = int(existing['payment_bot_id'] or 0) if 'payment_bot_id' in keys else 0
     return (
-        bot_id == 0
-        and active_mode != 'main'
+        ((bot_id == 0 and active_mode != 'main') or (bot_id > 0 and active_mode == 'main'))
         and not existing['payment_url']
         and not existing['invoice_sent_at']
         and not existing['invoice_sending_at']
@@ -467,12 +474,9 @@ def _select_stars_receiver_con(con: sqlite3.Connection, amount_stars: int, times
         "('stars_routing_mode', 'stars_selected_bot_id', 'stars_rr_last_bot_id', 'stars_allow_main_fallback')"
     ).fetchall()
     cfg = {r['key']: r['value'] for r in rows}
-    mode = cfg.get('stars_routing_mode') or 'main'
-    if mode not in ('main', 'single', 'round_robin'):
-        mode = 'main'
+    mode = _current_stars_mode_con(con)
     if mode == 'main':
         return 0
-    allow_fallback = cfg.get('stars_allow_main_fallback') == '1'
     if mode == 'single':
         try:
             selected_id = int(cfg.get('stars_selected_bot_id') or 0)
@@ -485,8 +489,6 @@ def _select_stars_receiver_con(con: sqlite3.Connection, amount_stars: int, times
             ).fetchone()
             if rec and _receiver_cap_fits_con(con, rec, amount_stars, timestamp):
                 return selected_id
-        if allow_fallback:
-            return 0
         raise ShopError('Приём Telegram Stars временно недоступен. Попробуй позже или напиши в поддержку.')
 
     # Round-robin across active, configured receivers opted into the RR pool.
@@ -508,8 +510,6 @@ def _select_stars_receiver_con(con: sqlite3.Connection, amount_stars: int, times
                     (str(chosen),),
                 )
                 return chosen
-    if allow_fallback:
-        return 0
     raise ShopError('Нет доступной кассы Telegram Stars в пределах дневного лимита. Попробуй позже или напиши в поддержку.')
 
 
@@ -863,7 +863,10 @@ class Shop:
         timestamp = now()
         return bool(await self.db.execute("""UPDATE orders SET invoice_sending_at=?
             WHERE id=? AND status='pending' AND expires_at>? AND invoice_sent_at IS NULL AND checkout_id=''
-              AND (invoice_sending_at IS NULL OR invoice_sending_at<?)""",
+              AND (invoice_sending_at IS NULL OR invoice_sending_at<?)
+              AND (provider!='stars' OR
+                (payment_bot_id=0 AND NOT EXISTS(SELECT 1 FROM stars_receivers WHERE status!='archived'))
+                OR (payment_bot_id>0 AND EXISTS(SELECT 1 FROM stars_receivers WHERE bot_id=orders.payment_bot_id AND status='active' AND configured=1)))""",
             (timestamp, order_id, timestamp, in_seconds(-30))))
 
     async def authorize_stars(self, order_id: str, user_id: int, amount: int, checkout_id: str,

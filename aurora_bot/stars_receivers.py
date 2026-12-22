@@ -163,8 +163,11 @@ class StarsReceivers:
         )
         cfg = {r['key']: r['value'] for r in rows}
         mode = cfg.get('stars_routing_mode') or 'main'
-        if mode not in ROUTING_MODES:
+        linked = bool(await self.db.read("SELECT 1 FROM stars_receivers WHERE status!='archived' LIMIT 1"))
+        if not linked:
             mode = 'main'
+        elif mode not in ('single', 'round_robin'):
+            mode = 'single'
         try:
             selected_id = int(cfg.get('stars_selected_bot_id') or 0)
         except (TypeError, ValueError):
@@ -172,7 +175,8 @@ class StarsReceivers:
         return {
             'mode': mode,
             'selected_bot_id': selected_id,
-            'allow_main_fallback': cfg.get('stars_allow_main_fallback') == '1',
+            'allow_main_fallback': not linked,
+            'linked_receivers': linked,
         }
 
     async def get_bot(self, bot_id: int) -> Bot:
@@ -507,6 +511,8 @@ class StarsReceivers:
         def txn(con):
             con.execute('UPDATE stars_receivers SET status=? WHERE bot_id=?', (status, bot_id))
             switched = False
+            if not con.execute("SELECT 1 FROM stars_receivers WHERE status!='archived' LIMIT 1").fetchone():
+                con.execute("INSERT INTO settings(key,value) VALUES('stars_routing_mode','main') ON CONFLICT(key) DO UPDATE SET value='main'")
             if status == 'active':
                 mode_row = con.execute("SELECT value FROM settings WHERE key='stars_routing_mode'").fetchone()
                 current_mode = (mode_row['value'] if mode_row else '') or 'main'
@@ -602,6 +608,8 @@ class StarsReceivers:
                 raise StarsReceiverError('Выбранная касса должна быть активной и настроенной.')
 
         def txn(con):
+            if mode == 'main' and con.execute("SELECT 1 FROM stars_receivers WHERE status!='archived' LIMIT 1").fetchone():
+                raise StarsReceiverError('Основной бот принимает Stars только когда нет подключённых касс.')
             con.execute(
                 "INSERT INTO settings(key,value) VALUES('stars_routing_mode',?) "
                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -622,9 +630,11 @@ class StarsReceivers:
         await self.db.atomic(txn)
 
     async def set_allow_main_fallback(self, allow: bool, *, actor_id: int) -> None:
-        value = '1' if allow else '0'
-        await self.db.set_setting('stars_allow_main_fallback', value)
-        await self.db.audit(actor_id, 'stars_routing_updated', f'main_fallback={value}')
+        # Deprecated setting retained for compatibility with old callback buttons.
+        if allow and await self.db.read("SELECT 1 FROM stars_receivers WHERE status!='archived' LIMIT 1"):
+            raise StarsReceiverError('При подключённых кассах автооткат на основной бот запрещён.')
+        await self.db.set_setting('stars_allow_main_fallback', '0')
+        await self.db.audit(actor_id, 'stars_routing_updated', 'main_fallback=automatic_when_unlinked')
 
     async def set_daily_cap(
         self,

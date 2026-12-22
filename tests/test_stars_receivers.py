@@ -188,6 +188,25 @@ class StarsReceiversTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class StarsReceiverLifecycleTests(StarsReceiversTestBase):
+    async def test_main_only_when_no_linked_receivers(self):
+        draft = await self.shop.create_order(101, 1, 'stars')
+        self.assertEqual(draft['payment_bot_id'], 0)
+        await self.receivers.connect_receiver(REC1_TOKEN, actor_id=99)
+        self.assertFalse(await self.shop.claim_invoice(draft['id']))
+        with self.assertRaises(ShopError):
+            await self.shop.create_order(202, 1, 'stars')
+        await self.db.set_setting('stars_allow_main_fallback', '1')
+        with self.assertRaises(ShopError):
+            await self.shop.create_order(202, 1, 'stars')
+        await self.receivers.set_status(REC1_ID, 'active', actor_id=99)
+        rec = await self.shop.create_order(202, 1, 'stars')
+        self.assertEqual(rec['payment_bot_id'], REC1_ID)
+        await self.receivers.set_status(REC1_ID, 'paused', actor_id=99)
+        with self.assertRaises(ShopError):
+            await self.shop.create_order(303, 1, 'stars')
+        await self.receivers.set_status(REC1_ID, 'archived', actor_id=99)
+        self.assertEqual((await self.shop.create_order(303, 1, 'stars'))['payment_bot_id'], 0)
+
     async def test_connect_reserve_activate_pause_archive_and_secret_safety(self):
         log_buf: list[str] = []
 
@@ -613,14 +632,13 @@ class StarsRoutingAndPaymentTests(StarsReceiversTestBase):
 
 class StarsAnalyticsReconcileAndAdminTests(StarsReceiversTestBase):
     async def test_refund_inbox_isolation_separate_cursors_and_reversal_log(self):
+        main_ord = await self.shop.create_order(202, 1, 'stars')
         await self.receivers.connect_receiver(REC1_TOKEN, actor_id=99)
         await self.receivers.set_status(REC1_ID, 'active', actor_id=99)
         rec_ord = await self.shop.create_order(101, 1, 'stars')
         # Refund arrives for REC1 BEFORE successful_payment.
         self.assertFalse(await self.shop.refund_stars('early-chg', rec_ord['amount_stars'], user_id=101, payment_bot_id=REC1_ID))
         # A main-bot (bot_id=0) order with same charge_id must NOT be affected by REC1's refund inbox!
-        await self.receivers.set_routing_mode('main', actor_id=99)
-        main_ord = await self.shop.create_order(202, 1, 'stars')
         self.assertTrue(await self.shop.settle_stars(main_ord['id'], 202, main_ord['amount_stars'], 'early-chg', payment_bot_id=0))
         # Settling REC1 order consumes REC1's refund inbox and marks it refunded!
         self.assertFalse(await self.shop.settle_stars(rec_ord['id'], 101, rec_ord['amount_stars'], 'early-chg', payment_bot_id=REC1_ID))
@@ -941,7 +959,8 @@ class StarsUpgradeFlowTests(StarsReceiversTestBase):
         # Both connected receivers stay in reserve until explicit 1-click activation.
         self.assertEqual((await self.receivers.get_receiver(REC1_ID))['status'], 'reserve')
         self.assertEqual((await self.receivers.get_receiver(REC2_ID))['status'], 'reserve')
-        self.assertEqual((await self.receivers.routing_settings())['mode'], 'main')
+        self.assertEqual((await self.receivers.routing_settings())['mode'], 'single')
+        self.assertFalse((await self.receivers.routing_settings())['allow_main_fallback'])
 
         # Activate ready reserves -> activates both and auto-switches main -> round_robin.
         with patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:

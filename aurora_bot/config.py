@@ -64,6 +64,7 @@ class Config:
     stars_bot_key: str = ''
     stars_bot_key_file: str = ''
     stars_bot_tokens: tuple[str, ...] = ()
+    admin_backup_key: str = ''
 
     @property
     def crypto_enabled(self) -> bool:
@@ -155,6 +156,7 @@ class Config:
             merchant001_min_rub=merchant_min,
             merchant001_max_rub=merchant_max,
             stars_bot_key=os.getenv('STARS_BOT_KEY', '').strip(),
+            admin_backup_key=os.getenv('ADMIN_BACKUP_KEY', '').strip(),
             stars_bot_key_file=os.getenv('STARS_BOT_KEY_FILE', '').strip(),
             stars_bot_tokens=tuple(
                 item.strip() for item in os.getenv('STARS_BOT_TOKENS', '').split(',') if item.strip()

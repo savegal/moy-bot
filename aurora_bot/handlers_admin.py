@@ -61,6 +61,7 @@ from .ui import (
 )
 from .handlers_admin_partners import partner_admin_router
 from .handlers_admin_stars import stars_admin_router
+from .handlers_admin_journey import journey_admin_router
 from .handlers_user import (
     _send_checkout_screen, _send_profile, refunded_stars, render_help_message, render_home, render_info, render_stats,
     send_review_gallery, show_catalog, successful_stars,
@@ -86,6 +87,7 @@ router.message.filter(F.chat.type == 'private', IsAdmin())
 router.callback_query.filter(F.message.chat.type == 'private', IsAdmin())
 router.include_router(partner_admin_router)
 router.include_router(stars_admin_router)
+router.include_router(journey_admin_router)
 
 
 @router.message.outer_middleware()
@@ -101,7 +103,7 @@ async def clear_admin_form(handler, event, data):
         if isinstance(event, CallbackQuery):
             cb_data = event.data or ''
             if (cb_data not in ('adm:sendbroadcast', 'adm:rpush:done')
-                    and not cb_data.startswith(('adm:newt:back:', 'adm:prt:paybtn:'))):
+                    and not cb_data.startswith(('adm:newt:back:', 'adm:prt:paybtn:', 'adm:givedays:'))):
                 if cb_data.startswith('adm:') or in_admin_state:
                     should_clear = True
         elif isinstance(event, Message):
@@ -277,6 +279,7 @@ def home_kb(partner_alerts: int = 0, issues: int = 0):
         (cb('💰 Платежи', 'adm:payments'), cb('📋 Журнал', 'adm:audit')),
         (cb('👋 Приветка', 'adm:greetings'), cb(prt_label, 'adm:prt', style='primary' if partner_alerts else None)),
         (cb('🩺 Готовность', 'adm:health'), cb('⚙️ Настройки', 'adm:settings')),
+        (cb('📦 Выгрузка базы', 'adm:dbexport'),),
         (cb('🔄 Обновить', 'adm:home'), cb('Закрыть', 'adm:close')),
     )
 
@@ -719,6 +722,7 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
         (cb('👁 Просмотры', f'adm:views:{period}:{source}:0'), cb('📣 Кампании', f'adm:campaigns:{period}')),
         (cb('🩺 База и блокировки', f'adm:audience:{period}:{source}'),
          cb('🧭 Поведение когорт', f'adm:behavior:{period}:{source}')),
+        (cb('🧭 Путь покупателей', f'adm:journey:{period}:{source}:all:0'),),
         (cb('💳 Воронка оплат', f'adm:views:pay:{period}:{source}'),
          cb('🚫 Заблокировали', 'adm:users:blocked:0')),
     )
@@ -4501,6 +4505,7 @@ async def user_details(target: Message | CallbackQuery, db: Database, user: dict
     rows.extend((*partner_row_btn,
                  (cb('💳 Все заказы', f'adm:uorders:{uid}:0'),
                   cb('➕ Выдать доступ', f'adm:give:{uid}', style='success')),
+                 (cb('🧭 История действий', f'adm:juser:{uid}:0'), cb('🔑 Все доступы', f'adm:uaccess:{uid}:0')),
                  (cb('🔄 Обновить', f'adm:user:{uid}'), cb('◀️ Пользователи', back_cb))))
     await screen(target, text, reply_markup=kb(*rows))
 
@@ -4587,10 +4592,10 @@ async def purchase_details(target: Message | CallbackQuery, db: Database, purcha
     current = not purchase['expires_at'] or purchase['expires_at'] > now()
     refunded = purchase['order_status'] == 'refunded'
     paused = bool(purchase['refund_requested_at']) and not refunded
-    active = current and purchase['order_status'] == 'paid' and not paused
+    active = current and purchase['order_status'] == 'paid' and not paused and not purchase.get('revoked_by_admin', 0)
     removal_errors = [grant for grant in grants if not current and grant['revoke_retry_at']
                       and grant['state'] not in ('expired', 'revoked')]
-    status = 'Возврат' if refunded else 'Возврат проверяется' if paused else 'Активен' if active else 'Завершён'
+    status = 'Возврат' if refunded else 'Возврат проверяется' if paused else 'Отозван администратором' if purchase.get('revoked_by_admin', 0) else 'Активен' if active else 'Завершён'
     term_line = f"Действует до {short_date(purchase['expires_at'])}" if purchase['expires_at'] else 'Срок · <b>НАВСЕГДА</b>'
     text = (f"<b>🔑 Доступ #{pid}</b>\n{esc(purchase['title'][:110])}\n\n"
             f"Покупатель <code>{purchase['user_id']}</code>\n"
@@ -4710,17 +4715,118 @@ async def retry_purchase(call: CallbackQuery, db: Database, access: AccessManage
     await screen(call, text, reply_markup=form_nav('◀️ К доступу', f"adm:purchase:{pid}" if purchase else 'adm:grants'))
 
 
-@router.callback_query(F.data.regexp(r'^adm:give:[0-9]{1,16}$'))
+@router.callback_query(F.data.regexp(r'^adm:uaccess:[0-9]{1,16}:[0-9]{1,6}$'))
+async def user_access_list(call: CallbackQuery, db: Database):
+    _, _, raw_uid, raw_page = call.data.split(':')
+    uid, page = int(raw_uid), int(raw_page)
+    await call.answer()
+    items = await db.read("""SELECT p.*,o.status AS order_status,o.provider,o.refund_requested_at
+        FROM purchases p JOIN orders o ON o.id=p.order_id WHERE p.user_id=?
+        ORDER BY (p.revoked_by_admin=0 AND o.status='paid' AND o.refund_requested_at IS NULL
+                  AND (p.expires_at IS NULL OR p.expires_at>?)) DESC,p.id DESC LIMIT 9 OFFSET ?""",
+        (uid, now(), page*8), many=True)
+    rows, lines = [], [f'<b>🔑 Доступы пользователя {uid}</b> · стр. {page+1}']
+    for item in items[:8]:
+        active = (not item['revoked_by_admin'] and item['order_status']=='paid' and not item['refund_requested_at']
+                  and (not item['expires_at'] or item['expires_at']>now()))
+        status = '🟢' if active else '⛔' if item['revoked_by_admin'] else '⚪'
+        term = short_date(item['expires_at']) if item['expires_at'] else 'навсегда'
+        lines.append(f"{status} #{item['id']} {esc(item['title'][:32])} · {term}")
+        rows.append((cb(f"{status} #{item['id']} {item['title'][:38]}", f"adm:purchase:{item['id']}"),))
+    if not items:
+        lines.append('Нет доступов.')
+    nav = pager(f'adm:uaccess:{uid}',page,len(items)>8)
+    if nav:
+        rows.append(tuple(nav))
+    rows.extend([(cb('➕ Выдать доступ',f'adm:give:{uid}',style='success'),cb('🔄 Обновить',call.data)),
+                 (cb('‹ Пользователь',f'adm:user:{uid}'),)])
+    await screen(call,'\n'.join(lines),reply_markup=kb(*rows))
+
+
+@router.callback_query(F.data.regexp(r'^adm:give:[0-9]{1,16}(?::[0-9]{1,5})?$'))
 async def grant_for_user(call: CallbackQuery, state: FSMContext, db: Database):
-    uid = int(call.data.split(':')[2])
+    parts = call.data.split(':')
+    uid, page = int(parts[2]), int(parts[3]) if len(parts)>3 else 0
     if not await db.read('SELECT 1 FROM users WHERE user_id=?', (uid,)):
         return await call.answer('Пользователь не найден.', show_alert=True)
-    await state.set_state(AdminState.grant)
-    await state.update_data(uid=uid)
+    items = await db.read('SELECT id,title,active,duration_days FROM tariffs ORDER BY active DESC,id LIMIT 9 OFFSET ?', (page*8,), many=True)
+    rows = [(cb(f"{'📦' if t['active'] else '⚪'} #{t['id']} {t['title'][:38]}",f"adm:givepick:{uid}:{t['id']}"),)
+              for t in items[:8]]
+    nav = pager(f'adm:give:{uid}',page,len(items)>8)
+    if nav:
+        rows.append(tuple(nav))
+    rows.append((cb('‹ Пользователь',f'adm:user:{uid}'),))
     await call.answer()
-    await screen(call, f'<b>➕ Выдать доступ пользователю {uid}</b>\n\n'
-                 'Введите ID товара и срок в днях. Например <code>1 30</code> (<code>0</code> — навсегда).',
-                 reply_markup=form_nav('◀️ Отменить', f'adm:user:{uid}'))
+    await screen(call,f'<b>➕ Выдать доступ · {uid}</b>\n\nВыберите товар. Неактивные товары также доступны для ручной выдачи.',
+                 reply_markup=kb(*rows))
+
+
+@router.callback_query(F.data.regexp(r'^adm:givepick:[0-9]{1,16}:[0-9]{1,16}$'))
+async def grant_product(call: CallbackQuery, state: FSMContext, db: Database, shop: Shop):
+    _,_,raw_uid,raw_tid=call.data.split(':')
+    uid,tid=int(raw_uid),int(raw_tid)
+    tariff=await shop.get_tariff(tid)
+    if not tariff or not await db.read('SELECT 1 FROM users WHERE user_id=?',(uid,)):
+        return await call.answer('Товар или пользователь не найден.',show_alert=True)
+    try:
+        _,urls=tariff_delivery(tariff)
+    except (ValueError,ShopError) as exc:
+        return await call.answer(str(exc)[:195],show_alert=True)
+    await state.set_state(AdminState.grant)
+    await state.update_data(uid=uid,tid=tid)
+    await call.answer()
+    rows=[]
+    if not urls:
+        rows.append(tuple(cb(f'{d} дн.',f'adm:givedays:{uid}:{tid}:{d}') for d in (1,3,7)))
+        rows.append(tuple(cb(f'{d} дн.',f'adm:givedays:{uid}:{tid}:{d}') for d in (14,30,90)))
+    rows.extend([(cb('♾ Выдать навсегда',f'adm:givedays:{uid}:{tid}:0',style='success'),),(cb('‹ Выбрать товар',f'adm:give:{uid}'),)])
+    note=('Готовая общая ссылка: ограничить её срок технически нельзя.' if urls else
+          f'Выберите срок или отправьте число дней от 1 до {MAX_DURATION_DAYS}.')
+    await screen(call,f"<b>➕ {esc(tariff['title'])}</b>\nПользователь: <code>{uid}</code>\n\n{note}\nНажатие кнопки выполняет бесплатную выдачу.",
+                 reply_markup=kb(*rows))
+
+
+async def _grant_access(db,shop,bot,uid,tariff_id,days,actor):
+    if not (0 < uid < 2**52 and 0 < tariff_id < 2**52 and 0 <= days <= MAX_DURATION_DAYS):
+        raise ShopError('Проверьте ID и срок доступа.')
+    tariff=await shop.get_tariff(tariff_id)
+    if not tariff:
+        raise ShopError('Товар не найден.')
+    ids, _ = tariff_delivery(tariff)
+    if ids:
+        await validate_sale_channels(bot,ids)
+    await db.register(uid)
+    order=await shop.create_order(uid,tariff_id,'admin',duration_days=days)
+    await shop.settle(order['id'],'admin')
+    await db.audit(actor,'grant_access',f"{order['id']}:{days}")
+    return await db.read('SELECT id FROM purchases WHERE order_id=?',(order['id'],))
+
+
+@router.callback_query(F.data.regexp(r'^adm:givedays:[0-9]{1,16}:[0-9]{1,16}:[0-9]{1,4}$'), AdminState.grant)
+async def grant_duration(call: CallbackQuery, state: FSMContext, db: Database, shop: Shop, bot: Bot):
+    _,_,uid,tid,days=call.data.split(':'); uid,tid,days=int(uid),int(tid),int(days)
+    data=await state.get_data()
+    if data.get('uid')!=uid or data.get('tid')!=tid:
+        return await call.answer('Откройте выдачу заново.',show_alert=True)
+    await call.answer()
+    # Consume the selected form before issuing; repeated stale callbacks cannot grant twice.
+    await state.clear()
+    try:
+        purchase=await _grant_access(db,shop,bot,uid,tid,days,call.from_user.id)
+    except (ValueError,ShopError) as exc:
+        return await screen(call,f'Ошибка: {esc(exc)}',reply_markup=form_nav('‹ Повторить',f'adm:give:{uid}'))
+    except Exception:
+        log.exception('Manual grant failed')
+        return await screen(call,'Не удалось подтвердить выдачу. Проверьте список доступов перед повтором.',
+                            reply_markup=form_nav('‹ Доступы',f'adm:uaccess:{uid}:0'))
+    await screen(call,'✅ Доступ выдан. Бот готовит доставку.',
+                 reply_markup=kb((cb('🔑 К доступу',f"adm:purchase:{purchase['id']}"),),
+                                 (cb('‹ Все доступы',f'adm:uaccess:{uid}:0'),)))
+
+
+@router.callback_query(F.data.startswith('adm:givedays:'))
+async def stale_grant_duration(call: CallbackQuery):
+    await call.answer('Откройте выдачу заново.', show_alert=True)
 
 
 @router.callback_query(F.data.regexp(r'^adm:extend:[0-9]{1,16}$'))
@@ -4803,23 +4909,13 @@ async def manual_grant(message: Message, state: FSMContext, db: Database,
     try:
         data = await state.get_data()
         fields = (message.text or '').split()
+        if data.get('tid'):
+            fields.insert(0,str(data['tid']))
         if data.get('uid'):
-            fields.insert(0, str(data['uid']))
+            fields.insert(0,str(data['uid']))
         uid, tariff_id, days = map(int, fields)
-        if not (0 < uid < 2 ** 52 and 0 < tariff_id < 2 ** 52 and 0 <= days <= MAX_DURATION_DAYS):
-            raise ValueError('Проверьте ID и срок доступа.')
-        await db.register(uid)
-        tariff = await shop.get_tariff(tariff_id)
-        if not tariff:
-            raise ShopError('Товар не найден.')
-        ids, _ = tariff_delivery(tariff)
-        if ids:
-            await validate_sale_channels(bot, ids)
-        order = await shop.create_order(uid, tariff_id, 'admin', duration_days=days)
-        await shop.settle(order['id'], 'admin')
-        await db.audit(message.from_user.id, 'grant_access', f'{order["id"]}:{days}')
+        purchase = await _grant_access(db,shop,bot,uid,tariff_id,days,message.from_user.id)
         await state.clear()
-        purchase = await db.read('SELECT id FROM purchases WHERE order_id=?', (order['id'],))
         term = 'навсегда' if days == 0 else f'на {duration(days)}'
         await message.answer(f"✅ Доступ оформлен ({term}). Бот готовит приглашения.",
                              reply_markup=form_nav('🔑 Открыть доступ', f"adm:purchase:{purchase['id']}"))

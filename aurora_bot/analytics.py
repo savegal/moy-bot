@@ -818,6 +818,7 @@ async def partners_report(db: Database, days: int | None):
 
 
 TRACKED_SCREENS = ('catalog', 'tariff', 'preview', 'checkout', 'stats', 'help', 'reviews', 'info')
+JOURNEY_ONLY_SCREENS = ('home', 'profile', 'my_orders', 'accesses', 'access_card')
 _GENERAL_SCREENS = ('catalog', 'stats', 'help', 'reviews', 'info')
 
 
@@ -859,9 +860,12 @@ def _duration_metrics(deltas: list[int]) -> tuple[int, int | None, int | None]:
     return len(deltas), int(round(statistics.median(deltas))), int(round(sum(deltas) / len(deltas)))
 
 
-async def record_screen_view(db: Database, user_id: int | None, screen_key: str, tariff_id: int = 0) -> None:
+async def record_screen_view(db: Database, user_id: int | None, screen_key: str, tariff_id: int = 0, *,
+                             order_id: str = '', provider: str = '', page: int = 0,
+                             rub: int | None = None, stars: int | None = None,
+                             journey_screen: str | None = None) -> None:
     """Record or update a unique per-user screen view while preserving first_viewed_at."""
-    if not user_id or isinstance(user_id, bool) or user_id <= 0 or screen_key not in TRACKED_SCREENS or not hasattr(db, 'execute'):
+    if not user_id or isinstance(user_id, bool) or user_id <= 0 or screen_key not in TRACKED_SCREENS + JOURNEY_ONLY_SCREENS or not hasattr(db, 'execute'):
         return
     tid = int(tariff_id or 0)
     if tid < 0:
@@ -877,11 +881,24 @@ async def record_screen_view(db: Database, user_id: int | None, screen_key: str,
     storefront = screen_key in ('catalog', 'tariff', 'preview', 'checkout')
     experiment_id = storefront_experiment_for(user_id) if storefront else None
 
+    from .journey import insert_event, stamp, tracking_enabled
+    if not tracking_enabled.get():
+        return
+    observed_at = stamp()
+
     def txn(con):
+        if screen_key in JOURNEY_ONLY_SCREENS:
+            insert_event(con, user_id, 'view', screen_key, tariff_id=tid, order_id=order_id,
+                         provider=provider, page=page, layout=layout, rub=rub, stars=stars,
+                         occurred_at=observed_at)
+            return
         con.execute(sql, params)
         attribution = latest_greeting_touch(con, user_id) if screen_key == 'tariff' else None
-        con.execute('''INSERT INTO storefront_events(user_id,screen_key,tariff_id,viewed_at,greeting_event_id)
+        view = con.execute('''INSERT INTO storefront_events(user_id,screen_key,tariff_id,viewed_at,greeting_event_id)
             VALUES(?,?,?,?,?)''', (user_id, screen_key, tid, timestamp, attribution['id'] if attribution else None))
+        insert_event(con, user_id, 'view', journey_screen or screen_key, tariff_id=tid, order_id=order_id,
+                     provider=provider, page=page, layout=layout, rub=rub, stars=stars,
+                     occurred_at=observed_at, view_id=view.lastrowid)
         if not storefront:
             return
         if experiment_id is not None:

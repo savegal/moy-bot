@@ -362,6 +362,19 @@ CREATE TABLE IF NOT EXISTS storefront_events(
 );
 CREATE INDEX IF NOT EXISTS storefront_events_period ON storefront_events(viewed_at,screen_key);
 CREATE INDEX IF NOT EXISTS storefront_events_greeting ON storefront_events(greeting_event_id,screen_key,tariff_id,viewed_at);
+CREATE TABLE IF NOT EXISTS journey_events(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
+ event_key TEXT NOT NULL, tariff_id INTEGER NOT NULL DEFAULT 0,
+ order_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
+ page INTEGER NOT NULL DEFAULT 0, layout TEXT NOT NULL DEFAULT '',
+ amount_rub INTEGER, amount_stars INTEGER, source_kind TEXT NOT NULL DEFAULT '',
+ premium INTEGER, campaign_tag TEXT NOT NULL DEFAULT '',
+ occurred_at TEXT NOT NULL, dedup_key TEXT UNIQUE, view_id INTEGER UNIQUE
+);
+CREATE INDEX IF NOT EXISTS journey_user_time ON journey_events(user_id,occurred_at,id);
+CREATE INDEX IF NOT EXISTS journey_time ON journey_events(kind,occurred_at);
+CREATE INDEX IF NOT EXISTS journey_product ON journey_events(tariff_id,kind,occurred_at,user_id);
+
 CREATE TABLE IF NOT EXISTS sales_experiments(
  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('layout','promo')),
  started_at TEXT NOT NULL, ended_at TEXT
@@ -2154,6 +2167,10 @@ class Database:
                     con.execute('CREATE INDEX IF NOT EXISTS orders_storefront_experiment ON orders(storefront_experiment_id,user_id)')
                     con.execute("""CREATE INDEX IF NOT EXISTS orders_partner_alert_due ON orders(partner_alert_due_at)
                         WHERE partner_alert_due_at IS NOT NULL AND status='paid' AND refund_requested_at IS NULL""")
+                    con.execute('''INSERT OR IGNORE INTO journey_events(user_id,kind,event_key,tariff_id,occurred_at,view_id)
+                        SELECT user_id,'view',screen_key,tariff_id,viewed_at,id
+                        FROM storefront_events WHERE NOT EXISTS (SELECT 1 FROM journey_events j WHERE j.view_id=storefront_events.id)
+                        ORDER BY id''')
                     self._init_paid_order_channels(con, rebuilt_orders=version < 34)
 
                     # v36: Separate Stars receiver bots, per-bot ledgers, refund inbox isolation, and query indexes.

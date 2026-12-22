@@ -31,6 +31,7 @@ from .service import (
     tariff_is_available, tariff_tier_kind, upgrade_settings,
 )
 from .experiments import record_layout_exposure, user_layout
+from .journey import callback_fields, campaign_tag, record_action, tracking_enabled
 from .payments import GatewayError, GatewayUnavailable, Payments
 from .access import AccessManager, validate_sale_channels
 from .greetings import WELCOME_CHAT_TYPES, WelcomeDelivery, greet_request, membership_changed
@@ -90,12 +91,20 @@ async def track_shop_interaction(handler, event, data):
             isinstance(event, Message) and is_menu_navigation_text(event.text))
         if navigating:
             await state.clear()
-    if user and not user.is_bot and not is_start:
-        eligible = user.id not in getattr(data.get('config'), 'admin_ids', ())
-        layout, experiment_id = await user_layout(db, user.id, eligible=eligible)
-        with storefront_scope(layout, user.id, experiment_id=experiment_id):
-            return await handler(event, data)
-    return await handler(event, data)
+    eligible = bool(user and not user.is_bot and user.id not in getattr(data.get('config'), 'admin_ids', ()))
+    token = tracking_enabled.set(eligible)
+    try:
+        if eligible and isinstance(event, CallbackQuery) and (fields := callback_fields(event.data)):
+            key, tid, provider, page, order_id = fields
+            await record_action(db, user.id, key, tariff_id=tid, provider=provider, page=page,
+                                order_id=order_id, dedup=f'callback:{event.id}')
+        if user and not user.is_bot and not is_start:
+            layout, experiment_id = await user_layout(db, user.id, eligible=eligible)
+            with storefront_scope(layout, user.id, experiment_id=experiment_id):
+                return await handler(event, data)
+        return await handler(event, data)
+    finally:
+        tracking_enabled.reset(token)
 
 
 class UserInput(StatesGroup):
@@ -151,6 +160,10 @@ async def welcome(message: Message, db: Database, shop: Shop, config: Config, st
     await db.register(message.from_user.id, message.from_user.username or '', message.from_user.full_name,
                       via_start=True, is_premium=bool(getattr(message.from_user, 'is_premium', False)))
     await record_engagement(db, message.from_user.id, deep_arg, started=True)
+    if message.from_user.id not in config.admin_ids:
+        await record_action(db, message.from_user.id, 'start', tag=campaign_tag(deep_arg),
+                            dedup=(f'start:{message.from_user.id}:{message.message_id}'
+                                   if getattr(message, 'message_id', None) is not None else None))
     first_start = not (existing or {}).get('first_start_at')
     layout, experiment_id = await user_layout(db, message.from_user.id,
                                               eligible=message.from_user.id not in config.admin_ids, enroll=first_start)
@@ -182,7 +195,7 @@ async def discover_channel(event, db: Database):
 
 
 @router.my_chat_member(F.chat.type == 'private')
-async def private_chat_member_changed(event, db: Database):
+async def private_chat_member_changed(event, db: Database, event_update: Update | None = None):
     chat = getattr(event, 'chat', None)
     user_id = getattr(chat, 'id', 0)
     if not user_id or isinstance(user_id, bool) or user_id <= 0:
@@ -190,8 +203,12 @@ async def private_chat_member_changed(event, db: Database):
     status = getattr(getattr(event, 'new_chat_member', None), 'status', '')
     if status == 'kicked':
         await mark_permanent_delivery_block(db, user_id, source='my_chat_member')
+        await record_action(db, user_id, 'block', kind='lifecycle',
+                            dedup=f'member:{event_update.update_id}' if event_update is not None else None)
     elif status == 'member':
         await mark_user_unblocked(db, user_id)
+        await record_action(db, user_id, 'unblock', kind='lifecycle',
+                            dedup=f'member:{event_update.update_id}' if event_update is not None else None)
 
 
 @router.chat_join_request()
@@ -270,6 +287,7 @@ async def render_home(target: Message | CallbackQuery, db: Database, config: Con
         await send_section(message, row, kb(archive_buttons, account_buttons, (*reviews_row, info),
                                            (stats,), *extra_rows))
         await record_layout_exposure(db, user.id)
+        await _track_view(db, target, "home")
         return
     if reviews_row:
         extra_rows.insert(0, reviews_row)
@@ -279,6 +297,7 @@ async def render_home(target: Message | CallbackQuery, db: Database, config: Con
         rich_markup=kb(archive_buttons, account_buttons, rich_project_buttons, *extra_rows),
     )
     await record_layout_exposure(db, user.id)
+    await _track_view(db, target, "home")
 
 
 @router.message(Command('menu'))
@@ -388,7 +407,7 @@ async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database
         markup = kb((cb('‹ Главное меню', 'home'),))
     rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
     await send_section(msg, row, markup, fallback='Каталог временно пуст.', rich_markup=rich_markup)
-    await _track_view(db, target, 'catalog', skip=preview_markup is not None)
+    await _track_view(db, target, 'catalog', skip=preview_markup is not None, page=page)
 
 
 @router.message(F.text.in_({MENU_CATALOG, MENU_LEGACY_CATALOG, '◈ Каталог', 'Каталог', '🔐 Доступ к контенту'}))
@@ -407,13 +426,16 @@ async def catalog_callback(call: CallbackQuery, shop: Shop, db: Database):
 # --- Tariff Card & Payment Selection ---
 
 async def _track_view(db: Database, target_or_user, screen_key: str, tariff_id: int = 0, *,
-                      skip: bool = False) -> None:
-    if skip:
+                      skip: bool = False, **metadata) -> None:
+    if skip or not tracking_enabled.get():
         return
     user = getattr(target_or_user, 'from_user', target_or_user)
     uid = getattr(user, 'id', None)
     if uid and not getattr(user, 'is_bot', False):
-        await record_screen_view(db, uid, screen_key, tariff_id)
+        try:
+            await record_screen_view(db, uid, screen_key, tariff_id, **metadata)
+        except Exception as exc:
+            logger.warning('Screen analytics failed: %s', type(exc).__name__)
 
 
 async def _record_tariff_interest(db: Database, user_id: int, tariff_id: int):
@@ -525,7 +547,7 @@ async def _render_tariff_view(call: CallbackQuery, shop: Shop, tid: int, *, is_p
         section['value'] += f'\n\n{note}'
         section['rich_html'] += rich_paragraphs(note)
     await send_section(call.message, section, markup=kb(*rows))
-    await _track_view(shop.db, call, 'preview' if is_preview else 'tariff', tid)
+    await _track_view(shop.db, call, 'preview' if is_preview else 'tariff', tid, rub=rub, stars=stars)
 
 
 @router.callback_query(F.data.regexp(r'^tariff:[0-9]{1,16}$'))
@@ -696,10 +718,16 @@ async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, 
     section['rich_html'] = intro + table + f'<{note_tag}>{esc(note)}</{note_tag}>'
     section['edit_rich'] = not draft_shown
     await send_section(target_msg, section, markup=preview_markup or kb(*rows))
-    if invoice_url and preview_markup is None:
-        await record_invoice_shown(db, order['id'])
-        if order.get('user_id') and order.get('tariff_id'):
-            await record_screen_view(db, order['user_id'], 'checkout', order['tariff_id'])
+    if preview_markup is None:
+        if invoice_url:
+            await record_invoice_shown(db, order['id'])
+        if order.get('user_id') and order.get('tariff_id') and tracking_enabled.get():
+            try:
+                await record_screen_view(db, order['user_id'], 'checkout', order['tariff_id'],
+                                         order_id=order['id'], provider='stars' if invoice_url else '',
+                                         rub=order['amount_rub'], stars=order['amount_stars'])
+            except Exception as exc:
+                logger.warning('Checkout analytics failed: %s', type(exc).__name__)
 
 
 async def _configured_support_url(db: Database) -> str:
@@ -939,7 +967,9 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
         }, markup=markup)
         await record_invoice_shown(db, order['id'])
         if order.get('tariff_id'):
-            await _track_view(db, call, 'checkout', order['tariff_id'])
+            await _track_view(db, call, 'checkout', order['tariff_id'], order_id=order['id'],
+                              provider=order['provider'], rub=order['amount_rub'], stars=order['amount_stars'],
+                              journey_screen='invoice')
     finally:
         await remove_wait_msg()
 
@@ -1097,6 +1127,10 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
         acknowledged = False
     if ok and acknowledged is False:
         await shop.release_stars_checkout(query.invoice_payload, query.id)
+    if hasattr(shop, 'db') and re.fullmatch(r'[a-f0-9]{32}', query.invoice_payload or ''):
+        await record_action(shop.db, query.from_user.id, 'precheckout' if ok and acknowledged else 'precheckout_rejected',
+                            kind='lifecycle', provider='stars', order_id=query.invoice_payload,
+                            dedup=f'precheckout:{bot_id}:{query.id}')
 
 
 @router.pre_checkout_query()
@@ -1310,6 +1344,7 @@ async def _send_profile(target_message: Message, user_obj, shop: Shop, db: Datab
     rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
     await send_section(target_message, {**row, 'value': text, 'rich_html': rich_html, 'edit_rich': True},
                        markup=markup, rich_markup=rich_markup)
+    await _track_view(db, user_obj, 'profile', skip=preview_markup is not None)
 
 
 @router.message(Command('profile'))
@@ -1363,6 +1398,7 @@ async def my_orders(call: CallbackQuery, db: Database):
                      + (f'<footer>Страница {page + 1}</footer>' if page or has_more else ''),
         'edit_rich': True,
     }, markup=kb(*rows))
+    await _track_view(db, call, 'my_orders', page=page)
 
 
 @router.callback_query(F.data == 'notifications')
@@ -1401,12 +1437,15 @@ async def my_accesses(target: Message | CallbackQuery, shop: Shop, page: int = 0
             kb(*empty_rows, (cb('‹ Назад', 'home'),)),
             edit=isinstance(target, CallbackQuery),
         ):
+            await _track_view(shop.db, target, 'accesses', page=page)
             return
-        return await msg.answer(
+        result = await msg.answer(
             '🔓 <b>Мои доступы</b>\n\n'
             'Здесь появятся ссылки на разделы после оплаты.',
             reply_markup=kb(*empty_rows),
         )
+        await _track_view(shop.db, target, 'accesses', page=page)
+        return result
     rows = [(cb(button_tariff_name(p['title'], max_len=40), f"access_card:{p['id']}"),)
             for p in purchases[:page_size]]
     buttons = []
@@ -1422,6 +1461,7 @@ async def my_accesses(target: Message | CallbackQuery, shop: Shop, page: int = 0
         'value': text, 'rich_html': '<h2>Мои доступы</h2><p>Выбери приобретённый раздел.</p>',
         'edit_rich': isinstance(target, CallbackQuery),
     }, markup=kb(*all_rows), rich_markup=kb(*all_rows, (cb('‹ Назад', 'home'),)))
+    await _track_view(shop.db, target, 'accesses', page=page)
 
 
 @router.callback_query(F.data.regexp(r'^access_card:[0-9]{1,18}$'))
@@ -1473,6 +1513,7 @@ async def access_card(call: CallbackQuery, shop: Shop):
         'rich_html': f'<h2>{title}</h2>' + rich_table([('Статус', state), (term_label, expiry)]),
         'edit_rich': False,
     }, markup=kb(*rows))
+    await _track_view(shop.db, call, 'access_card', purchase['tariff_id'], order_id=purchase.get('order_id',''))
 
 
 @router.callback_query(F.data.regexp(r'^refresh:[0-9]{1,16}$'))
