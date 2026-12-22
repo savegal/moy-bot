@@ -17,6 +17,7 @@ from aurora_bot.db import Database
 from aurora_bot.deployment import automatic_deployment_revision, notify_admins_of_deployment
 from aurora_bot.service import Shop
 from aurora_bot.payments import Payments
+from aurora_bot.stars_receivers import StarsReceivers
 from aurora_bot.access import AccessManager
 from aurora_bot.alerts import dispatch_partner_purchase_alerts
 from aurora_bot.workers import (
@@ -88,14 +89,18 @@ async def main():
     await payments.load_bank_selection()
     access=AccessManager(db,shop)
     bot = build_bot(config)
+    stars_receivers = StarsReceivers(config, db, shop)
     welcome_delivery = WelcomeDelivery()
     dp = build_dispatcher(db=db, shop=shop, payments=payments, config=config, access=access,
-                          welcome_delivery=welcome_delivery)
+                          welcome_delivery=welcome_delivery, stars_receivers=stars_receivers)
     runner = None
     workers = []
     try:
         try:
-            runner = await start_server(config, shop, payments)
+            runner = await start_server(
+                config, shop, payments,
+                stars_receivers=stars_receivers, main_bot=bot, access=access,
+            )
         except OSError as exc:
             if exc.errno not in (EADDRINUSE, 10048):
                 raise
@@ -104,6 +109,12 @@ async def main():
                 'Check for an existing bot process before launching another.'
             ) from None
         await bot.delete_webhook(drop_pending_updates=False)
+        try:
+            me = await bot.get_me(request_timeout=8)
+            stars_receivers.set_main_bot_info(me.id, me.username or '')
+        except Exception:
+            logging.getLogger(__name__).warning('Could not fetch main bot username for Stars receivers')
+        await stars_receivers.register_from_env()
         await resume_manual_broadcast(bot, db)
         jobs = [
             ('access', 5, maintain_access, bot, db, access, config),
@@ -111,7 +122,7 @@ async def main():
             ('access_notices', 10, notify_purchase_expiry, bot, access),
             ('payment_support', 15, retry_payment_support, bot, db, config),
             ('marketing', 30, dispatch_marketing, bot, db, shop, payments),
-            ('stars', config.poll_seconds, reconcile_stars, bot, db, shop),
+            ('stars', config.poll_seconds, reconcile_stars, bot, db, shop, stars_receivers),
             ('welcome_approvals', 1, retry_welcome_approvals, bot, db),
             ('external', config.poll_seconds, reconcile_external, config, db, payments),
         ]
@@ -128,6 +139,7 @@ async def main():
         if runner:
             await runner.cleanup()
         await stop_broadcast_tasks()
+        await stars_receivers.close()
         await payments.close()
         await bot.session.close()
 

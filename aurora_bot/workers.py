@@ -32,27 +32,44 @@ from .storefront import selected_layout, storefront_scope
 logger = logging.getLogger(__name__)
 
 
-async def reconcile_star_page(bot: Bot, shop: Shop, offset: int, limit: int = 100) -> int:
+async def reconcile_star_page(bot: Bot, shop: Shop, offset: int, limit: int = 100, *,
+                              payment_bot_id: int = 0, db: Database | None = None) -> int:
     ledger = await bot.get_star_transactions(offset=offset, limit=limit, request_timeout=15)
+    bot_id = int(payment_bot_id)
+    if db is not None:
+        from .stars_analytics import record_star_transactions
+        try:
+            await record_star_transactions(db, bot_id, ledger.transactions)
+        except Exception:
+            logger.debug('Could not log Stars transactions for bot %s', bot_id, exc_info=True)
     # Close refunds before settling receipts from the same batch, so an
     # already-refunded order cannot reach the access worker in between.
     for entry in ledger.transactions:
-        receiver = entry.receiver
-        if (not entry.nanostar_amount and entry.amount and isinstance(receiver, TransactionPartnerUser)
+        receiver = getattr(entry, 'receiver', None)
+        if (not getattr(entry, 'nanostar_amount', 0) and entry.amount
+                and isinstance(receiver, TransactionPartnerUser)
                 and receiver.transaction_type == 'invoice_payment'):
-            await shop.refund_stars(entry.id, abs(entry.amount), user_id=receiver.user.id,
-                                    order_id=receiver.invoice_payload)
+            if bot_id == 0:
+                await shop.refund_stars(entry.id, abs(entry.amount), user_id=receiver.user.id,
+                                        order_id=receiver.invoice_payload)
+            else:
+                await shop.refund_stars(entry.id, abs(entry.amount), user_id=receiver.user.id,
+                                        order_id=receiver.invoice_payload, payment_bot_id=bot_id)
     for entry in reversed(ledger.transactions):
-        if entry.nanostar_amount:
+        if getattr(entry, 'nanostar_amount', 0):
             continue
-        source = entry.source
+        source = getattr(entry, 'source', None)
         if (entry.amount > 0 and isinstance(source, TransactionPartnerUser)
                 and source.transaction_type == 'invoice_payment' and source.invoice_payload):
             try:
-                await shop.settle_stars(source.invoice_payload, source.user.id, entry.amount, entry.id,
-                                        paid_at=entry.date)
+                if bot_id == 0:
+                    await shop.settle_stars(source.invoice_payload, source.user.id, entry.amount, entry.id,
+                                            paid_at=entry.date)
+                else:
+                    await shop.settle_stars(source.invoice_payload, source.user.id, entry.amount, entry.id,
+                                            paid_at=entry.date, payment_bot_id=bot_id)
             except ShopError as exc:
-                logger.warning('Unmatched Stars invoice %r: %s', source.invoice_payload, exc)
+                logger.warning('Unmatched Stars invoice %r (bot=%s): %s', source.invoice_payload, bot_id, exc)
     return len(ledger.transactions)
 
 
@@ -101,8 +118,10 @@ async def _find_star_ledger_end(bot: Bot, known_offset: int, limit: int) -> int 
     return lo
 
 
-async def reconcile_stars(bot: Bot, db: Database, shop: Shop):
-    """Reconcile recent Telegram Stars transactions without re-scanning old pages from 0."""
+async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=None):
+    """Reconcile main bot and connected Stars receivers independently with per-bot cursors."""
+    from .stars_analytics import record_sync_failure, record_sync_success, sync_bot_ledger, sync_star_balance
+
     limit = 100
     overlap = 20
     step = limit - overlap
@@ -112,36 +131,81 @@ async def reconcile_stars(bot: Bot, db: Database, shop: Shop):
     except (TypeError, ValueError):
         saved_offset = 0
 
-    offset = saved_offset
-    count = await reconcile_star_page(bot, shop, offset, limit)
-    if offset > 0 and count == 0:
-        offset = max(0, offset - step)
-        count = await reconcile_star_page(bot, shop, offset, limit)
-        if count == 0 and offset > 0:
-            offset = 0
-            count = await reconcile_star_page(bot, shop, 0, limit)
+    existing_main_state = await db.read('SELECT history_complete FROM stars_sync_state WHERE bot_id=0')
+    started_complete = saved_offset == 0 or bool((existing_main_state or {}).get('history_complete'))
+    main_failed = False
+    try:
+        offset = saved_offset
+        count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
+        if offset > 0 and count == 0:
+            offset = max(0, offset - step)
+            count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
+            if count == 0 and offset > 0:
+                offset = 0
+                started_complete = True
+                count = await reconcile_star_page(bot, shop, 0, limit, payment_bot_id=0, db=db)
 
-    steps = 0
-    while count == limit and steps < 2:
-        steps += 1
-        offset += step
-        count = await reconcile_star_page(bot, shop, offset, limit)
+        steps = 0
+        while count == limit and steps < 2:
+            steps += 1
+            offset += step
+            count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
 
-    # Read the newest tail page separately when there is a backlog so new payments
-    # settle right away while the cursor only advances over contiguously processed pages.
-    if count == limit:
-        total = await _find_star_ledger_end(bot, offset, limit)
-        if total is not None:
-            tail_offset = max(0, total - (limit - 10))
-            if tail_offset > offset:
-                await reconcile_star_page(bot, shop, tail_offset, limit)
+        reached_end = count < limit
+        # Read the newest tail page separately when there is a backlog so new payments
+        # settle right away while the cursor only advances over contiguously processed pages.
+        if not reached_end:
+            total = await _find_star_ledger_end(bot, offset, limit)
+            if total is not None:
+                tail_offset = max(0, total - (limit - 10))
+                if tail_offset > offset:
+                    await reconcile_star_page(bot, shop, tail_offset, limit, payment_bot_id=0, db=db)
 
-    if offset == 0 and count < step:
-        next_offset = 0
-    else:
-        next_offset = offset + max(0, count - overlap)
-    if next_offset != saved_offset:
-        await db.set_setting('stars_ledger_offset', str(next_offset))
+        if offset == 0 and count < step:
+            next_offset = 0
+        else:
+            next_offset = offset + max(0, count - overlap)
+        if next_offset != saved_offset:
+            await db.set_setting('stars_ledger_offset', str(next_offset))
+        bal_stars, bal_nanos, bal_warn = await sync_star_balance(bot, db, 0)
+        await record_sync_success(
+            db, 0, ledger_offset=next_offset, history_complete=started_complete and reached_end,
+            balance_stars=bal_stars, balance_nanos=bal_nanos, balance_warning=bal_warn,
+        )
+    except Exception as exc:
+        main_failed = True
+        await record_sync_failure(db, 0, f'{type(exc).__name__}: {exc}')
+        if stars_receivers is None:
+            raise
+        logger.warning('Main bot Stars reconciliation failed, continuing with receivers: %s', type(exc).__name__)
+
+    if stars_receivers is not None:
+        receivers = await stars_receivers.list_receivers(include_archived=True)
+        sem = asyncio.Semaphore(3)
+
+        async def sync_receiver(rec: dict):
+            bid = int(rec['bot_id'])
+            if not rec['configured']:
+                return
+            if rec['status'] == 'archived':
+                has_open = await db.read(
+                    "SELECT 1 FROM orders WHERE provider='stars' AND payment_bot_id=? AND status IN ('pending','expired','paid') LIMIT 1",
+                    (bid,),
+                )
+                if not has_open:
+                    return
+            async with sem:
+                try:
+                    rec_bot = await stars_receivers.get_bot(bid)
+                except Exception as exc:
+                    await record_sync_failure(db, bid, f'{type(exc).__name__}: {exc}')
+                    return
+                await sync_bot_ledger(rec_bot, db, shop, bot_id=bid)
+
+        await asyncio.gather(*(sync_receiver(rec) for rec in receivers), return_exceptions=True)
+
+    if main_failed and stars_receivers is None:
+        raise RuntimeError('Main bot Stars reconciliation failed')
 
 
 async def recover_crypto_invoices(db: Database, payments: Payments, crypto: CryptoPay):

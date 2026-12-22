@@ -411,11 +411,114 @@ def _resolve_order_partner_con(con: sqlite3.Connection, user_id: int, event_id: 
     return None
 
 
+def _current_stars_mode_con(con: sqlite3.Connection) -> str:
+    row = con.execute("SELECT value FROM settings WHERE key='stars_routing_mode'").fetchone()
+    mode = (row['value'] if row else '') or 'main'
+    return mode if mode in ('main', 'single', 'round_robin') else 'main'
+
+
+def _is_unsent_main_stars_draft(existing, active_mode: str) -> bool:
+    keys = existing.keys() if hasattr(existing, 'keys') else ()
+    bot_id = int(existing['payment_bot_id'] or 0) if 'payment_bot_id' in keys else 0
+    return (
+        bot_id == 0
+        and active_mode != 'main'
+        and not existing['payment_url']
+        and not existing['invoice_sent_at']
+        and not existing['invoice_sending_at']
+        and not existing['checkout_id']
+    )
+
+
+def _receiver_cap_fits_con(con: sqlite3.Connection, receiver, add_stars: int, timestamp: str) -> bool:
+    cap_stars = int(receiver['daily_cap_stars'] or 0)
+    cap_count = int(receiver['daily_cap_count'] or 0)
+    if cap_stars <= 0 and cap_count <= 0:
+        return True
+    day_start = timestamp[:10] + 'T00:00:00+00:00'
+    cap_mode = receiver['daily_cap_mode'] or 'issued'
+    if cap_mode == 'paid':
+        paid_clause = "(status='paid' AND refund_requested_at IS NULL AND paid_at>=?)"
+    else:
+        paid_clause = "(status='paid' AND refund_requested_at IS NULL AND created_at>=?)"
+    row = con.execute(
+        f"""SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_stars), 0) AS stars_sum
+            FROM orders
+            WHERE provider='stars' AND payment_bot_id=?
+              AND (
+                  {paid_clause}
+                  OR (status='pending' AND expires_at>? AND created_at>=?)
+                  OR (status='expired' AND checkout_id!='' AND checkout_until>?)
+              )""",
+        (int(receiver['bot_id']), day_start, timestamp, day_start, timestamp),
+    ).fetchone()
+    used_cnt = int(row['cnt'] or 0)
+    used_stars = int(row['stars_sum'] or 0)
+    if cap_count > 0 and used_cnt + 1 > cap_count:
+        return False
+    if cap_stars > 0 and used_stars + int(add_stars) > cap_stars:
+        return False
+    return True
+
+
+def _select_stars_receiver_con(con: sqlite3.Connection, amount_stars: int, timestamp: str) -> int:
+    rows = con.execute(
+        "SELECT key, value FROM settings WHERE key IN "
+        "('stars_routing_mode', 'stars_selected_bot_id', 'stars_rr_last_bot_id', 'stars_allow_main_fallback')"
+    ).fetchall()
+    cfg = {r['key']: r['value'] for r in rows}
+    mode = cfg.get('stars_routing_mode') or 'main'
+    if mode not in ('main', 'single', 'round_robin'):
+        mode = 'main'
+    if mode == 'main':
+        return 0
+    allow_fallback = cfg.get('stars_allow_main_fallback') == '1'
+    if mode == 'single':
+        try:
+            selected_id = int(cfg.get('stars_selected_bot_id') or 0)
+        except (TypeError, ValueError):
+            selected_id = 0
+        if selected_id > 0:
+            rec = con.execute(
+                "SELECT * FROM stars_receivers WHERE bot_id=? AND status='active' AND configured=1",
+                (selected_id,),
+            ).fetchone()
+            if rec and _receiver_cap_fits_con(con, rec, amount_stars, timestamp):
+                return selected_id
+        if allow_fallback:
+            return 0
+        raise ShopError('Приём Telegram Stars временно недоступен. Попробуй позже или напиши в поддержку.')
+
+    # Round-robin across active, configured receivers opted into the RR pool.
+    candidates = con.execute(
+        "SELECT * FROM stars_receivers WHERE status='active' AND configured=1 AND rr_enabled=1 ORDER BY bot_id ASC"
+    ).fetchall()
+    if candidates:
+        try:
+            last_id = int(cfg.get('stars_rr_last_bot_id') or 0)
+        except (TypeError, ValueError):
+            last_id = 0
+        ordered = [r for r in candidates if r['bot_id'] > last_id] + [r for r in candidates if r['bot_id'] <= last_id]
+        for rec in ordered:
+            if _receiver_cap_fits_con(con, rec, amount_stars, timestamp):
+                chosen = int(rec['bot_id'])
+                con.execute(
+                    "INSERT INTO settings(key,value) VALUES('stars_rr_last_bot_id',?) "
+                    'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                    (str(chosen),),
+                )
+                return chosen
+    if allow_fallback:
+        return 0
+    raise ShopError('Нет доступной кассы Telegram Stars в пределах дневного лимита. Попробуй позже или напиши в поддержку.')
+
+
 def _insert_order_con(con: sqlite3.Connection, *, order_id: str, user_id: int, tariff_id: int | None,
                       title: str, rub: int, stars: int, days: int, channels: list[int], urls: list[str],
                       promo_code: str, provider: str, order_kind: str = 'tariff') -> dict:
     timestamp = now()
     expiry = in_seconds(35 * 60)
+    payment_bot_id = _select_stars_receiver_con(con, stars, timestamp) if provider == 'stars' else 0
     attribution = latest_greeting_touch(con, user_id) if provider != 'admin' else None
     event_id = attribution['id'] if attribution else None
     partner_id = _resolve_order_partner_con(con, user_id, event_id, timestamp) if provider != 'admin' else None
@@ -426,11 +529,13 @@ def _insert_order_con(con: sqlite3.Connection, *, order_id: str, user_id: int, t
     con.execute(
         '''INSERT INTO orders(id,user_id,tariff_id,title,amount_rub,amount_stars,
            duration_days,channels,promo_code,provider,created_at,expires_at,delivery_urls,
-           greeting_event_id,order_kind,partner_id,storefront_layout,storefront_experiment_id)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+           greeting_event_id,order_kind,partner_id,storefront_layout,storefront_experiment_id,
+           payment_bot_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
         (order_id, user_id, tariff_id, title, rub, stars, days, json.dumps(channels), promo_code,
          provider, timestamp, expiry, json.dumps(urls), event_id, order_kind, partner_id, layout,
-         storefront_experiment_for(user_id) if provider != 'admin' and partner_id is None else None),
+         storefront_experiment_for(user_id) if provider != 'admin' and partner_id is None else None,
+         payment_bot_id),
     )
     return dict(con.execute('SELECT * FROM orders WHERE id=?', (order_id,)).fetchone())
 
@@ -610,7 +715,11 @@ class Shop:
                   AND o.refund_requested_at IS NULL AND (o.checkout_id='' OR o.checkout_until>?)
                 ORDER BY o.created_at DESC,o.rowid DESC LIMIT 1""", (touch_id, provider, timestamp, timestamp)).fetchone()
             if existing:
-                return dict(existing)
+                if provider == 'stars' and _is_unsent_main_stars_draft(existing, _current_stars_mode_con(con)):
+                    con.execute("UPDATE orders SET status='expired' WHERE id=? AND status='pending' AND checkout_id=''",
+                                (existing['id'],))
+                else:
+                    return dict(existing)
             order = _insert_order_con(
                 con, order_id=uuid.uuid4().hex, user_id=user_id, tariff_id=offer['tariff_id'], title=tariff['title'],
                 rub=tariff['rub'], stars=tariff['stars'], days=tariff['duration_days'], channels=channels, urls=urls,
@@ -659,6 +768,7 @@ class Shop:
                     promo_code = promo['code']
             rub, stars = price_with_promo(tariff['rub'], tariff['stars'], discount, discount_percent)
             if provider == 'stars':
+                active_mode = _current_stars_mode_con(con)
                 pending = con.execute("""SELECT * FROM orders
                     WHERE provider='stars' AND user_id=? AND tariff_id=? AND order_kind='tariff'
                       AND status='pending' AND expires_at>?
@@ -670,6 +780,8 @@ class Shop:
                             raise ShopError(PAYMENT_IN_PROGRESS)
                         return dict(existing)
                 for existing in pending:
+                    if _is_unsent_main_stars_draft(existing, active_mode):
+                        continue
                     if (not existing['checkout_id'] and matches_delivery(existing, tariff, channels, urls)
                         and existing['amount_stars'] == stars and existing['amount_rub'] == rub
                         and existing['promo_code'] == promo_code
@@ -705,6 +817,7 @@ class Shop:
             rub, stars = offer['rub'], offer['stars']
             timestamp = now()
             if provider == 'stars':
+                active_mode = _current_stars_mode_con(con)
                 pending = con.execute("""SELECT * FROM orders
                     WHERE provider='stars' AND user_id=? AND tariff_id=? AND order_kind='upgrade'
                       AND status='pending' AND expires_at>?
@@ -716,6 +829,8 @@ class Shop:
                             raise ShopError(PAYMENT_IN_PROGRESS)
                         return dict(existing)
                 for existing in pending:
+                    if _is_unsent_main_stars_draft(existing, active_mode):
+                        continue
                     if (not existing['checkout_id'] and matches_delivery(existing, tariff, channels, urls)
                         and existing['amount_rub'] == rub and existing['amount_stars'] == stars
                         and (existing['payment_url'] or existing['invoice_sent_at'] is None)):
@@ -752,15 +867,16 @@ class Shop:
             (timestamp, order_id, timestamp, in_seconds(-30))))
 
     async def authorize_stars(self, order_id: str, user_id: int, amount: int, checkout_id: str,
-                              *, deadline: float | None = None, ignore_repeat: bool = False) -> bool | None:
+                              *, deadline: float | None = None, ignore_repeat: bool = False,
+                              payment_bot_id: int = 0) -> bool | None:
         """Reserve the invoice. Return None when the caller should skip a duplicate query."""
         def txn(con):
             if deadline is not None and monotonic() >= deadline:
                 return False
             timestamp = now()
             order = con.execute("""SELECT * FROM orders WHERE id=? AND user_id=? AND amount_stars=?
-                AND provider='stars' AND status='pending' AND expires_at>?""",
-                (order_id, user_id, amount, timestamp)).fetchone()
+                AND provider='stars' AND payment_bot_id=? AND status='pending' AND expires_at>?""",
+                (order_id, user_id, amount, int(payment_bot_id), timestamp)).fetchone()
             if not order:
                 return False
             if order['checkout_id']:
@@ -812,25 +928,38 @@ class Shop:
             (order_id, checkout_id))
 
     async def settle_stars(self, order_id: str, user_id: int, amount: int, charge_id: str,
-                           *, paid_at: datetime | None = None) -> bool:
+                           *, paid_at: datetime | None = None, payment_bot_id: int = 0) -> bool:
         order = await self.order(order_id)
-        if not order or order['provider'] != 'stars' or order['user_id'] != user_id or order['amount_stars'] != amount:
+        if (not order or order['provider'] != 'stars'
+                or int(order.get('payment_bot_id') or 0) != int(payment_bot_id)
+                or order['user_id'] != user_id or order['amount_stars'] != amount):
             raise ShopError('Платёж Stars не соответствует заказу.')
-        return await self.settle(order_id, 'stars', charge_id=charge_id, paid_at=paid_at)
+        return await self.settle(order_id, 'stars', charge_id=charge_id, paid_at=paid_at,
+                                 payment_bot_id=int(payment_bot_id))
 
     async def refund_stars(self, charge_id: str, amount: int, *, user_id: int | None = None,
                            order_id: str | None = None,
+                           payment_bot_id: int = 0,
                            request_refund: Callable[[], Awaitable[bool]] | None = None) -> bool:
         if not charge_id:
             return False
+        bot_id = int(payment_bot_id)
 
         def txn(con):
-            order = con.execute("SELECT * FROM orders WHERE provider='stars' AND charge_id=?", (charge_id,)).fetchone()
+            order = con.execute(
+                "SELECT * FROM orders WHERE provider='stars' AND payment_bot_id=? AND charge_id=?",
+                (bot_id, charge_id),
+            ).fetchone()
             if not order and order_id:
-                order = con.execute("SELECT * FROM orders WHERE provider='stars' AND id=?", (order_id,)).fetchone()
+                order = con.execute(
+                    "SELECT * FROM orders WHERE provider='stars' AND payment_bot_id=? AND id=?",
+                    (bot_id, order_id),
+                ).fetchone()
             if not order:
-                con.execute('INSERT OR IGNORE INTO stars_refund_inbox VALUES(?,?,?)',
-                            (charge_id, amount, user_id))
+                con.execute(
+                    'INSERT OR IGNORE INTO stars_refund_inbox(bot_id, charge_id, amount, user_id) VALUES(?,?,?,?)',
+                    (bot_id, charge_id, amount, user_id),
+                )
                 return False
             if (order_id and order['id'] != order_id) or (
                 user_id is not None and order['user_id'] != user_id
@@ -845,7 +974,9 @@ class Shop:
             if request_refund:
                 order = await self.order(order_id)
                 if (not order or order['status'] != 'paid'
-                    or order['provider'] != 'stars' or order['charge_id'] != charge_id
+                    or order['provider'] != 'stars'
+                    or int(order.get('payment_bot_id') or 0) != bot_id
+                    or order['charge_id'] != charge_id
                     or order['amount_stars'] != amount or order['user_id'] != user_id):
                     return False
                 previous_pause = order['refund_requested_at']
@@ -1049,9 +1180,12 @@ class Shop:
         return await self.db.atomic(txn)
 
     async def settle(self, order_id: str, provider: str, *, external_id: str = '', charge_id: str = '',
-                     paid_at: datetime | None = None) -> bool:
+                     paid_at: datetime | None = None, payment_bot_id: int = 0) -> bool:
         if provider not in ('stars', 'manual', 'admin') and provider not in self.external_providers:
             raise ShopError('Неизвестный способ оплаты.')
+        bot_id = int(payment_bot_id)
+        if provider != 'stars' and bot_id != 0:
+            raise ShopError('Несоответствие кассы платежа.')
         payment_time = (paid_at.replace(tzinfo=timezone.utc) if paid_at and paid_at.tzinfo is None else paid_at)
         paid_timestamp = payment_time.astimezone(timezone.utc).isoformat(timespec='seconds') if payment_time else now()
         def txn(con):
@@ -1060,6 +1194,9 @@ class Shop:
                 raise ShopError('Заказ не найден.')
             if row['provider'] != provider:
                 raise ShopError('Несоответствие провайдера платежа.')
+            row_bot_id = int(row['payment_bot_id'] or 0) if 'payment_bot_id' in row.keys() else 0
+            if provider == 'stars' and row_bot_id != bot_id:
+                raise ShopError('Несоответствие кассы платежа Stars.')
             if row['status'] in ('paid', 'refunded'):
                 if charge_id and row['charge_id'] and charge_id != row['charge_id']:
                     raise ShopError('Попытка повторного платежа с другим идентификатором.')
@@ -1090,10 +1227,10 @@ class Shop:
             if provider == 'stars' and not charge_id:
                 raise ShopError('Нет telegram_payment_charge_id.')
             if provider == 'stars' and con.execute("""SELECT 1 FROM stars_refund_inbox
-                WHERE charge_id=? AND amount=? AND (user_id IS NULL OR user_id=?)""",
-                (charge_id, row['amount_stars'], row['user_id'])).fetchone():
+                WHERE bot_id=? AND charge_id=? AND amount=? AND (user_id IS NULL OR user_id=?)""",
+                (bot_id, charge_id, row['amount_stars'], row['user_id'])).fetchone():
                 con.execute("UPDATE orders SET status='refunded',charge_id=? WHERE id=?", (charge_id, order_id))
-                con.execute('DELETE FROM stars_refund_inbox WHERE charge_id=?', (charge_id,))
+                con.execute('DELETE FROM stars_refund_inbox WHERE bot_id=? AND charge_id=?', (bot_id, charge_id))
                 return False
             if provider == 'manual' and not row['external_id']:
                 con.execute('UPDATE orders SET external_id=? WHERE id=?', ('admin-verified', order_id))

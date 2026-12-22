@@ -526,7 +526,8 @@ async def tariff_preview(call: CallbackQuery, shop: Shop):
     await _render_tariff_view(call, shop, tid, is_preview=True)
 
 
-async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: dict) -> tuple[str | None, dict]:
+async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: dict, *,
+                                   stars_receivers=None, config: Config | None = None) -> tuple[str | None, dict]:
     """Reuse or create a Telegram Stars invoice link without sending a separate invoice post."""
     if order['payment_url']:
         return order['payment_url'], order
@@ -541,6 +542,25 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
             (now(), now(), order['id']),
         )
         raise
+    payment_bot_id = int(order.get('payment_bot_id') or 0)
+    invoice_bot = bot
+    if payment_bot_id != 0:
+        if stars_receivers is None:
+            raise ShopError('Сервис оплаты временно недоступен. Попробуй позже или открой /paysupport.')
+        try:
+            invoice_bot = await stars_receivers.get_bot(payment_bot_id)
+        except Exception as exc:
+            logger.error('Could not resolve Stars receiver %s for order %s: %s',
+                         payment_bot_id, order['id'], type(exc).__name__)
+            if config is not None:
+                from .alerts import safe_send
+                for admin_id in config.admin_ids:
+                    await safe_send(
+                        bot, admin_id,
+                        f'⚠️ Касса Stars <code>{payment_bot_id}</code> недоступна при создании счёта '
+                        f'<code>{order["id"][:8]}</code>. Проверь раздел «Платежи → Telegram Stars».',
+                    )
+            raise ShopError('Сервис оплаты временно недоступен. Попробуй позже или открой /paysupport.') from None
     if not await shop.claim_invoice(order['id']):
         for _ in range(3):
             await asyncio.sleep(0.15)
@@ -550,7 +570,7 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
         return None, order
     term_label = duration(order['duration_days'])
     try:
-        invoice_url = await bot.create_invoice_link(
+        invoice_url = await invoice_bot.create_invoice_link(
             title=(order['title'][:32].strip() or 'Доступ'),
             description=f"{order['title']} · {term_label}. Разовая оплата."[:255],
             payload=order['id'],
@@ -677,7 +697,7 @@ async def _configured_support_url(db: Database) -> str:
 
 async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Database, tariff_id: int, *,
                             payments: Payments | None = None, config: Config | None = None,
-                            toast: str | None = None):
+                            toast: str | None = None, stars_receivers=None):
     tariff = await shop.get_tariff(tariff_id)
     if not tariff or not tariff['active'] or not (tariff['channel_ids'] or tariff['delivery_urls'] != '[]' or tariff.get('allow_no_channel')):
         return await call.answer('Товар пока недоступен. Напиши в поддержку.', show_alert=True)
@@ -689,8 +709,18 @@ async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Datab
     try:
         order = await shop.create_order(call.from_user.id, tariff_id, 'stars')
         await attribute_campaign_order(db, order['id'])
-        invoice_url, order = await _stars_invoice_for_order(bot, shop, db, order)
+        invoice_url, order = await _stars_invoice_for_order(
+            bot, shop, db, order, stars_receivers=stars_receivers, config=config,
+        )
     except ShopError as exc:
+        if config is not None and 'Приём Telegram Stars временно недоступен' in str(exc):
+            from .alerts import safe_send
+            for admin_id in config.admin_ids:
+                await safe_send(
+                    bot, admin_id,
+                    '⚠️ Покупатель не смог создать счёт Stars: нет доступной активной кассы '
+                    '(проверь статус и дневные лимиты в «Платежи → Telegram Stars»).',
+                )
         return await call.answer(str(exc)[:195], show_alert=True)
     except Exception:
         logger.exception('Invoice link generation failed')
@@ -709,14 +739,17 @@ async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Datab
 
 @router.callback_query(F.data.regexp(r'^pay_options:[0-9]{1,16}$'))
 async def pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
-                      payments: Payments | None = None, config: Config | None = None):
+                      payments: Payments | None = None, config: Config | None = None,
+                      stars_receivers=None):
     tariff_id = int(call.data.split(':')[1])
-    await _open_pay_options(call, bot, shop, db, tariff_id, payments=payments, config=config)
+    await _open_pay_options(call, bot, shop, db, tariff_id, payments=payments, config=config,
+                            stars_receivers=stars_receivers)
 
 
 @router.callback_query(F.data.regexp(r'^up_pay_options:[0-9]{1,16}$'))
 async def upgrade_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
-                              payments: Payments | None = None, config: Config | None = None):
+                              payments: Payments | None = None, config: Config | None = None,
+                              stars_receivers=None):
     tariff_id = int(call.data.split(':')[1])
     await db.register(
         call.from_user.id,
@@ -730,7 +763,9 @@ async def upgrade_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Dat
     try:
         order = await shop.create_upgrade_order(call.from_user.id, tariff_id, 'stars')
         await attribute_campaign_order(db, order['id'])
-        invoice_url, order = await _stars_invoice_for_order(bot, shop, db, order)
+        invoice_url, order = await _stars_invoice_for_order(
+            bot, shop, db, order, stars_receivers=stars_receivers, config=config,
+        )
     except ShopError as exc:
         return await call.answer(str(exc)[:195], show_alert=True)
     except Exception:
@@ -896,7 +931,9 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
 
 
 @router.callback_query(F.data.regexp(r'^micro:(?:buy|crypto):[0-9]{1,19}$'))
-async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database, payments: Payments | None = None):
+async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
+                         payments: Payments | None = None, config: Config | None = None,
+                         stars_receivers=None):
     _, method, raw_touch = call.data.split(':')
     touch = int(raw_touch)
     if not 0 < touch < 2**63:
@@ -916,7 +953,9 @@ async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database
                                                  back_cb=f'micro:buy:{touch}', resolve_order=resolve)
     try:
         order = await shop.create_micro_order(user_id, touch, 'stars')
-        invoice_url, order = await _stars_invoice_for_order(bot, shop, db, order)
+        invoice_url, order = await _stars_invoice_for_order(
+            bot, shop, db, order, stars_receivers=stars_receivers, config=config,
+        )
     except ShopError as exc:
         return await call.answer(str(exc)[:195], show_alert=True)
     except Exception:
@@ -999,19 +1038,28 @@ async def old_checkout(call: CallbackQuery):
     await call.answer('Открой товар заново, чтобы перейти к оплате.', show_alert=True)
 
 
-@router.pre_checkout_query()
-async def before_checkout(query: PreCheckoutQuery, shop: Shop, bot: Bot):
+async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_bot: Bot, *,
+                                     payment_bot_id: int = 0, answer_bot: Bot | None = None) -> None:
+    """Validate and answer a Stars pre_checkout_query scoped strictly to payment_bot_id."""
     deadline = monotonic() + 6.5
+    bot_id = int(payment_bot_id)
+
     async def authorize():
         order = await shop.order(query.invoice_payload)
         if (query.currency != 'XTR' or not order or order['provider'] != 'stars'
-            or order['user_id'] != query.from_user.id or order['amount_stars'] != query.total_amount
-            or order['status'] != 'pending' or order['expires_at'] <= now()):
+                or int(order.get('payment_bot_id') or 0) != bot_id
+                or order['user_id'] != query.from_user.id or order['amount_stars'] != query.total_amount
+                or order['status'] != 'pending' or order['expires_at'] <= now()):
             return False
         if channels := json.loads(order['channels']):
-            await validate_sale_channels(bot, channels)
+            if main_bot is None:
+                return False
+            await validate_sale_channels(main_bot, channels)
+        if bot_id == 0:
+            return await shop.authorize_stars(order['id'], query.from_user.id, query.total_amount, query.id,
+                                              deadline=deadline, ignore_repeat=True)
         return await shop.authorize_stars(order['id'], query.from_user.id, query.total_amount, query.id,
-                                          deadline=deadline, ignore_repeat=True)
+                                          deadline=deadline, ignore_repeat=True, payment_bot_id=bot_id)
 
     try:
         ok = await asyncio.wait_for(authorize(), timeout=7)
@@ -1020,15 +1068,26 @@ async def before_checkout(query: PreCheckoutQuery, shop: Shop, bot: Bot):
         ok = False
     if ok is None:
         return
+    error_message = None if ok else 'Счёт, канал или скидка недоступны. Открой тариф заново или напиши в /paysupport.'
     try:
-        acknowledged = await asyncio.wait_for(query.answer(ok=ok, error_message=None if ok else
-            'Счёт, канал или скидка недоступны. Открой тариф заново или напиши в /paysupport.'), timeout=2.5)
+        if answer_bot is not None:
+            acknowledged = await asyncio.wait_for(
+                answer_bot.answer_pre_checkout_query(query.id, ok=ok, error_message=error_message, request_timeout=2.5),
+                timeout=2.5,
+            )
+        else:
+            acknowledged = await asyncio.wait_for(query.answer(ok=ok, error_message=error_message), timeout=2.5)
     except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter) as exc:
         logger.info('Telegram rejected pre-checkout answer for order %r: %s',
                     query.invoice_payload, type(exc).__name__)
         acknowledged = False
     if ok and acknowledged is False:
         await shop.release_stars_checkout(query.invoice_payload, query.id)
+
+
+@router.pre_checkout_query()
+async def before_checkout(query: PreCheckoutQuery, shop: Shop, bot: Bot):
+    await process_stars_pre_checkout(query, shop, bot, payment_bot_id=0)
 
 
 async def _finalize_paid_tariff(bot: Bot | None, shop: Shop, config: Config | None,
@@ -1045,37 +1104,63 @@ async def _finalize_paid_tariff(bot: Bot | None, shop: Shop, config: Config | No
     return bool(latest and latest['notice_sent'])
 
 
+async def process_stars_successful_payment(payment, user_id: int, paid_at, shop: Shop, *,
+                                           payment_bot_id: int = 0) -> tuple[bool, str | None]:
+    """Atomically validate and settle a Stars successful_payment for payment_bot_id."""
+    bot_id = int(payment_bot_id)
+    try:
+        if payment.currency != 'XTR':
+            raise ShopError('Неверная валюта Stars.')
+        order = await shop.order(payment.invoice_payload)
+        if (not order or order['provider'] != 'stars'
+                or int(order.get('payment_bot_id') or 0) != bot_id
+                or order['user_id'] != user_id
+                or order['amount_stars'] != payment.total_amount):
+            raise ShopError('Платёж Stars не соответствует заказу или кассе.')
+        if bot_id == 0:
+            changed = await shop.settle_stars(
+                payment.invoice_payload, user_id, payment.total_amount,
+                payment.telegram_payment_charge_id, paid_at=paid_at,
+            )
+        else:
+            changed = await shop.settle_stars(
+                payment.invoice_payload, user_id, payment.total_amount,
+                payment.telegram_payment_charge_id, paid_at=paid_at,
+                payment_bot_id=bot_id,
+            )
+    except ShopError as exc:
+        logger.error('Could not settle Stars order %r (bot=%s): %s', payment.invoice_payload, bot_id, exc)
+        return False, str(exc)
+    return changed, None
+
+
 @router.message(F.successful_payment)
 async def successful_stars(message: Message, shop: Shop, config: Config | None = None,
                            access: AccessManager | None = None):
     payment = message.successful_payment
-    try:
-        if payment.currency != 'XTR':
-            raise ShopError('Неверная валюта Stars.')
-        changed = await shop.settle_stars(payment.invoice_payload, message.from_user.id, payment.total_amount,
-                                          payment.telegram_payment_charge_id, paid_at=message.date)
-    except ShopError as exc:
-        logger.error('Could not settle Stars order %r: %s', payment.invoice_payload, exc)
+    changed, mismatch = await process_stars_successful_payment(
+        payment, message.from_user.id, message.date, shop, payment_bot_id=0,
+    )
+    if mismatch is not None:
         await message.answer('Сохрани чек и напиши в /paysupport для сверки платежа.')
-    else:
-        if changed:
-            bot = getattr(message, 'bot', None)
-            delivered = await _finalize_paid_tariff(bot, shop, config, access, payment.invoice_payload)
-            if delivered:
-                return
-            perks = await paying_perk_rows(shop, shop.db, message.from_user.id)
-            rows = [(cb('🔓 Мои доступы', 'accesses', style='success'),), *perks]
-            order = await shop.order(payment.invoice_payload)
-            if order and order['channels'] == '[]' and order['delivery_urls'] == '[]':
-                return await message.answer(
-                    '✅ <b>Покупка подтверждена!</b> Товар добавлен в «🧾 Мои покупки».',
-                    reply_markup=kb((cb('🧾 Мои покупки', 'my_orders', style='success'),), *perks),
-                )
-            await message.answer(
-                '✅ <b>Оплата подтверждена</b>\n\n'
-                'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».',
-                reply_markup=kb(*rows)
+    elif changed:
+        bot = getattr(message, 'bot', None)
+        delivered = await _finalize_paid_tariff(bot, shop, config, access, payment.invoice_payload)
+        if delivered:
+            return
+        perks = await paying_perk_rows(shop, shop.db, message.from_user.id)
+        rows = [(cb('🔓 Мои доступы', 'accesses', style='success'),), *perks]
+        order = await shop.order(payment.invoice_payload)
+        if order and order['channels'] == '[]' and order['delivery_urls'] == '[]':
+            return await message.answer(
+                '✅ <b>Покупка подтверждена!</b> Товар добавлен в «🧾 Мои покупки».',
+                reply_markup=kb((cb('🧾 Мои покупки', 'my_orders', style='success'),), *perks),
             )
+        await message.answer(
+            '✅ <b>Оплата подтверждена</b>\n\n'
+            'Готовим ссылку на вход. Она появится здесь и в разделе «Мои доступы».',
+            reply_markup=kb(*rows)
+        )
 
 
 @router.message(F.refunded_payment)
@@ -1459,7 +1544,8 @@ async def claim_promo_on_tariff(call: CallbackQuery, shop: Shop, db: Database):
 
 @router.callback_query(F.data.regexp(r'^claim_pay:[0-9]{1,16}:[A-Z0-9_]{1,28}$'))
 async def claim_promo_on_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
-                                    payments: Payments | None = None, config: Config | None = None):
+                                    payments: Payments | None = None, config: Config | None = None,
+                                    stars_receivers=None):
     _, raw_tid, code = call.data.split(':')
     await db.register(
         call.from_user.id,
@@ -1474,6 +1560,7 @@ async def claim_promo_on_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db:
         call, bot, shop, db, int(raw_tid),
         payments=payments, config=config,
         toast=f"🔥 Скидка {promo_discount_label(promo)} применена!",
+        stars_receivers=stars_receivers,
     )
 
 

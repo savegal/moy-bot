@@ -201,9 +201,9 @@ CREATE TABLE IF NOT EXISTS orders(
 );
 CREATE INDEX IF NOT EXISTS orders_pending ON orders(status,provider,created_at);
 CREATE INDEX IF NOT EXISTS orders_promo ON orders(promo_code,status);
-CREATE UNIQUE INDEX IF NOT EXISTS orders_charge_unique ON orders(provider,charge_id) WHERE charge_id != '';
 CREATE TABLE IF NOT EXISTS stars_refund_inbox(
- charge_id TEXT PRIMARY KEY, amount INTEGER NOT NULL, user_id INTEGER
+ bot_id INTEGER NOT NULL DEFAULT 0, charge_id TEXT NOT NULL, amount INTEGER NOT NULL, user_id INTEGER,
+ PRIMARY KEY(bot_id, charge_id)
 );
 CREATE TABLE IF NOT EXISTS purchases(
  id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL UNIQUE,
@@ -437,6 +437,10 @@ DEFAULT_SETTINGS = {
     'greeting_auto_new': '0',
     'project_started_at': '',
     'stars_ledger_offset': '0',
+    'stars_routing_mode': 'main',
+    'stars_selected_bot_id': '0',
+    'stars_rr_last_bot_id': '0',
+    'stars_allow_main_fallback': '0',
     'upgrade_enabled': '1',
     'upgrade_fixed_rub': '0',
     'upgrade_credit_pct': '100',
@@ -2148,6 +2152,111 @@ class Database:
                     con.execute("""CREATE INDEX IF NOT EXISTS orders_partner_alert_due ON orders(partner_alert_due_at)
                         WHERE partner_alert_due_at IS NOT NULL AND status='paid' AND refund_requested_at IS NULL""")
                     self._init_paid_order_channels(con, rebuilt_orders=version < 34)
+
+                    # v36: Separate Stars receiver bots, per-bot ledgers, refund inbox isolation, and query indexes.
+                    order_cols_v36 = {row['name'] for row in con.execute('PRAGMA table_info(orders)')}
+                    if 'payment_bot_id' not in order_cols_v36:
+                        con.execute('ALTER TABLE orders ADD COLUMN payment_bot_id INTEGER NOT NULL DEFAULT 0')
+                    ticket_cols_v36 = {row['name'] for row in con.execute('PRAGMA table_info(payment_support_tickets)')}
+                    if 'source_bot_id' not in ticket_cols_v36:
+                        con.execute('ALTER TABLE payment_support_tickets ADD COLUMN source_bot_id INTEGER NOT NULL DEFAULT 0')
+                    inbox_cols_v36 = {row['name'] for row in con.execute('PRAGMA table_info(stars_refund_inbox)')}
+                    if 'bot_id' not in inbox_cols_v36:
+                        con.execute('''CREATE TABLE stars_refund_inbox_v36(
+                            bot_id INTEGER NOT NULL DEFAULT 0,
+                            charge_id TEXT NOT NULL,
+                            amount INTEGER NOT NULL,
+                            user_id INTEGER,
+                            PRIMARY KEY(bot_id, charge_id)
+                        )''')
+                        con.execute('''INSERT OR IGNORE INTO stars_refund_inbox_v36(bot_id, charge_id, amount, user_id)
+                            SELECT 0, charge_id, amount, user_id FROM stars_refund_inbox''')
+                        con.execute('DROP TABLE stars_refund_inbox')
+                        con.execute('ALTER TABLE stars_refund_inbox_v36 RENAME TO stars_refund_inbox')
+                    charge_idx_row = con.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name='orders_charge_unique'"
+                    ).fetchone()
+                    if charge_idx_row and 'payment_bot_id' not in (charge_idx_row['sql'] or ''):
+                        con.execute('DROP INDEX IF EXISTS orders_charge_unique')
+                    con.execute("""CREATE UNIQUE INDEX IF NOT EXISTS orders_charge_unique
+                        ON orders(provider, payment_bot_id, charge_id) WHERE charge_id != ''""")
+                    con.execute('''CREATE TABLE IF NOT EXISTS stars_receivers(
+                        bot_id INTEGER PRIMARY KEY,
+                        username TEXT NOT NULL,
+                        display_name TEXT NOT NULL DEFAULT '',
+                        token_encrypted TEXT NOT NULL,
+                        webhook_secret TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'reserve'
+                            CHECK(status IN ('active','paused','reserve','archived')),
+                        configured INTEGER NOT NULL DEFAULT 0,
+                        rr_enabled INTEGER NOT NULL DEFAULT 1,
+                        daily_cap_stars INTEGER NOT NULL DEFAULT 0 CHECK(daily_cap_stars >= 0),
+                        daily_cap_count INTEGER NOT NULL DEFAULT 0 CHECK(daily_cap_count >= 0),
+                        daily_cap_mode TEXT NOT NULL DEFAULT 'issued' CHECK(daily_cap_mode IN ('issued','paid')),
+                        balance_stars INTEGER,
+                        balance_nanos INTEGER NOT NULL DEFAULT 0,
+                        last_error TEXT NOT NULL DEFAULT '',
+                        last_sync_at TEXT,
+                        created_at TEXT NOT NULL
+                    )''')
+                    con.execute('''CREATE TABLE IF NOT EXISTS stars_sync_state(
+                        bot_id INTEGER PRIMARY KEY,
+                        ledger_offset INTEGER NOT NULL DEFAULT 0,
+                        history_complete INTEGER NOT NULL DEFAULT 0,
+                        balance_stars INTEGER,
+                        balance_nanos INTEGER NOT NULL DEFAULT 0,
+                        last_sync_at TEXT,
+                        last_error TEXT NOT NULL DEFAULT '',
+                        last_error_at TEXT,
+                        last_response_ms INTEGER
+                    )''')
+                    con.execute('''CREATE TABLE IF NOT EXISTS stars_transaction_log(
+                        bot_id INTEGER NOT NULL,
+                        tx_id TEXT NOT NULL,
+                        direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+                        tx_type TEXT NOT NULL DEFAULT '',
+                        partner_type TEXT NOT NULL DEFAULT '',
+                        amount INTEGER NOT NULL,
+                        nanostar_amount INTEGER NOT NULL DEFAULT 0,
+                        tx_date TEXT NOT NULL,
+                        user_id INTEGER,
+                        order_id TEXT NOT NULL DEFAULT '',
+                        raw_summary TEXT NOT NULL DEFAULT '',
+                        synced_at TEXT NOT NULL,
+                        PRIMARY KEY(bot_id, tx_id, direction, tx_type)
+                    )''')
+                    con.execute('''CREATE TABLE IF NOT EXISTS stars_incoming_updates(
+                        bot_id INTEGER NOT NULL,
+                        update_id INTEGER NOT NULL,
+                        kind TEXT NOT NULL DEFAULT '',
+                        state TEXT NOT NULL CHECK(state IN ('processing','done')),
+                        created_at TEXT NOT NULL,
+                        processed_at TEXT,
+                        PRIMARY KEY(bot_id, update_id)
+                    )''')
+                    con.execute('''CREATE TABLE IF NOT EXISTS stars_payment_anomalies(
+                        bot_id INTEGER NOT NULL,
+                        update_id INTEGER NOT NULL,
+                        kind TEXT NOT NULL,
+                        order_id TEXT NOT NULL DEFAULT '',
+                        user_id INTEGER,
+                        amount INTEGER,
+                        reason TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY(bot_id, update_id)
+                    )''')
+                    con.execute('CREATE INDEX IF NOT EXISTS stars_tx_bot_date ON stars_transaction_log(bot_id, tx_date DESC)')
+                    con.execute("CREATE INDEX IF NOT EXISTS stars_tx_order ON stars_transaction_log(order_id) WHERE order_id != ''")
+                    con.execute('CREATE INDEX IF NOT EXISTS stars_updates_state ON stars_incoming_updates(state, created_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS stars_anomalies_bot_time ON stars_payment_anomalies(bot_id, created_at DESC)')
+                    con.execute("""CREATE INDEX IF NOT EXISTS orders_stars_bot_created
+                        ON orders(payment_bot_id, status, created_at) WHERE provider='stars'""")
+                    con.execute("""CREATE INDEX IF NOT EXISTS orders_stars_bot_paid
+                        ON orders(payment_bot_id, status, paid_at) WHERE provider='stars'""")
+                    con.execute('CREATE INDEX IF NOT EXISTS orders_user_status ON orders(user_id, status, paid_at)')
+                    con.execute('CREATE INDEX IF NOT EXISTS users_last_seen ON users(last_seen DESC, user_id DESC)')
+                    con.execute('CREATE INDEX IF NOT EXISTS users_created_at ON users(created_at DESC, user_id DESC)')
+                    con.execute('CREATE INDEX IF NOT EXISTS users_first_start_src ON users(first_start_at, source_kind)')
 
                     if not con.execute('SELECT 1 FROM tariffs LIMIT 1').fetchone():
                         tiers = {5: 'ultra', 6: 'ultra', 7: 'diamond'}
