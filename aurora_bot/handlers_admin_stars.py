@@ -29,7 +29,7 @@ from .stars_receivers import (
     StarsReceivers,
     admin_receiver_label,
 )
-from .stars_security import redact_secrets
+from .stars_security import extract_bot_tokens, mask_bot_token, redact_secrets
 from .ui import cb, esc, fmt_money, fmt_rub, kb, rich_paragraphs, rich_table
 
 log = logging.getLogger(__name__)
@@ -159,22 +159,23 @@ async def _render_stars_hub(
     nav = pager('adm:stars:p', page, len(receivers) > (page + 1) * RECEIVERS_PAGE_SIZE)
     if nav:
         rows.append(tuple(nav))
-    rows.extend([
-        (cb('➕ Добавить кассу', 'adm:stars:add', style='success'),),
-        (cb('📊 Аналитика', 'adm:stars:an:7'), cb('⚙️ Настройки приёма', 'adm:stars:mode')),
-        (cb('📜 Транзакции осн. бота', 'adm:stars:tx:0:0'), cb('🔄 Обновить', f'adm:stars:p:{page}')),
-        (cb('🔁 Синхронизировать все', 'adm:stars:syncall'), cb('‹ Назад', 'adm:payments')),
-    ])
-    # Keep rich_markup within Telegram's 10-row button cap by combining controls cleanly.
-    if len(rows) > 10:
-        rows = rows[:RECEIVERS_PAGE_SIZE]
-        if nav:
-            rows.append(tuple(nav))
-        rows.extend([
-            (cb('➕ Добавить кассу', 'adm:stars:add', style='success'), cb('⚙️ Приём', 'adm:stars:mode')),
-            (cb('📊 Аналитика', 'adm:stars:an:7'), cb('🔄 Обновить', f'adm:stars:p:{page}')),
-            (cb('🔁 Синхр. все', 'adm:stars:syncall'), cb('‹ Назад', 'adm:payments')),
-        ])
+    ready_reserve = sum(1 for r in receivers if r['configured'] and r['status'] == 'reserve')
+    action_row = (
+        (cb('➕ Добавить кассу', 'adm:stars:add', style='success'),
+         cb(f'🟢 Акт. резерв ({ready_reserve})', 'adm:stars:actready', style='primary'))
+        if ready_reserve
+        else (cb('➕ Добавить кассу', 'adm:stars:add', style='success'),
+              cb('⚙️ Приём Stars', 'adm:stars:mode'))
+    )
+    rows.append(action_row)
+    if ready_reserve:
+        rows.append((cb('⚙️ Приём Stars', 'adm:stars:mode'), cb('📊 Аналитика', 'adm:stars:an:7')))
+        rows.append((cb('📜 Транз. осн. бота', 'adm:stars:tx:0:0'), cb('🔄 Обновить', f'adm:stars:p:{page}')))
+        rows.append((cb('🔁 Синхр. все', 'adm:stars:syncall'), cb('‹ Назад', 'adm:payments')))
+    else:
+        rows.append((cb('📊 Аналитика', 'adm:stars:an:7'), cb('📜 Транз. осн. бота', 'adm:stars:tx:0:0')))
+        rows.append((cb('🔁 Синхр. все', 'adm:stars:syncall'), cb('🔄 Обновить', f'adm:stars:p:{page}')))
+        rows.append((cb('‹ Назад', 'adm:payments'),))
 
     rich = '<h2>⭐ Telegram Stars</h2>' + rich_table(summary_rows)
     if not vault.ok:
@@ -261,10 +262,12 @@ async def _render_receiver_card(
         toggle_btn = cb('⚪ В резерве', f'adm:stars:st:{bot_id}:reserve')
     rows.extend([
         (toggle_btn, cb('📊 Транзакции', f'adm:stars:tx:{bot_id}:0')),
-        (cb('📈 Аналитика', f'adm:stars:anb:{bot_id}:7'), cb('✏️ Название', f'adm:stars:ren:{bot_id}')),
-        (cb('🔑 Заменить токен', f'adm:stars:tok:{bot_id}'), cb('🔄 Синхронизировать', f'adm:stars:sync:{bot_id}')),
-        (cb('🩺 Диагностика', f'adm:stars:diag:{bot_id}'), cb('⚙️ Лимит счетов', f'adm:stars:cap:{bot_id}')),
-        (cb('🗄 Архивировать', f'adm:stars:archc:{bot_id}'), cb('‹ Назад', 'adm:stars')),
+        (cb('📈 Аналитика', f'adm:stars:anb:{bot_id}:7'),
+         cb('🔁 RR: Вкл' if rec['rr_enabled'] else '🔁 RR: Выкл', f'adm:stars:rrc:{bot_id}')),
+        (cb('✏️ Название', f'adm:stars:ren:{bot_id}'), cb('🔑 Заменить токен', f'adm:stars:tok:{bot_id}')),
+        (cb('🔄 Синхронизировать', f'adm:stars:sync:{bot_id}'), cb('🩺 Диагностика', f'adm:stars:diag:{bot_id}')),
+        (cb('⚙️ Лимит счетов', f'adm:stars:cap:{bot_id}'), cb('🗄 Архивировать', f'adm:stars:archc:{bot_id}')),
+        (cb('‹ Назад', 'adm:stars'),),
     ])
     rich = (
         f"<h2>⭐ {esc(title)}</h2>"
@@ -313,59 +316,163 @@ async def stars_sync_all(call: CallbackQuery, bot: Bot, db: Database, shop, star
     await _render_stars_hub(call, db, stars_receivers, notice=notice)
 
 
+@stars_admin_router.callback_query(F.data == 'adm:stars:actready')
+async def stars_activate_ready(call: CallbackQuery, db: Database, stars_receivers: StarsReceivers):
+    try:
+        activated, switched_mode = await stars_receivers.activate_ready_receivers(actor_id=call.from_user.id)
+    except StarsReceiverError as exc:
+        return await call.answer(str(exc)[:195], show_alert=True)
+    if not activated:
+        return await call.answer('Нет настроенных касс в резерве.', show_alert=True)
+    await call.answer(f'Активировано касс: {len(activated)}')
+    notice = f'✅ Активировано касс из резерва: <b>{len(activated)}</b>.'
+    if switched_mode:
+        notice += f' Режим приёма переключён на <b>{esc(ROUTING_MODES[switched_mode])}</b>.'
+    await _render_stars_hub(call, db, stars_receivers, notice=notice)
+
+
 @stars_admin_router.callback_query(F.data == 'adm:stars:add')
 async def stars_add_start(call: CallbackQuery, state: FSMContext, stars_receivers: StarsReceivers):
     vault = stars_receivers.vault_status()
-    if not vault.ok:
-        return await call.answer(vault.message[:195], show_alert=True)
-    if not stars_receivers.config.public_https_configured:
-        return await call.answer('Сначала укажи HTTPS PUBLIC_BASE_URL в .env для webhook.', show_alert=True)
-    await state.set_state(AdminStarsState.add_token)
+    https_ok = stars_receivers.config.public_https_configured
+    health_ok, health_note = await stars_receivers.probe_public_health() if https_ok else (False, 'не задан HTTPS PUBLIC_BASE_URL')
     await call.answer()
+    if not vault.ok or not https_ok or not health_ok:
+        crypto_ok = vault.code != 'missing_package'
+        key_ok = vault.ok
+        checks = [
+            ('Пакет cryptography', '✅ установлен' if crypto_ok else '❌ отсутствует'),
+            ('Ключ STARS_BOT_KEY', '✅ настроен' if key_ok else f'❌ {vault.message}'),
+            ('HTTPS PUBLIC_BASE_URL', '✅ задан' if https_ok else '❌ не задан'),
+            ('Доступность /health', f'✅ {health_note}' if health_ok else f'⚠️ {health_note}'),
+        ]
+        setup_lines = [
+            '<b>🛠 Подготовка сервера к кассам Stars</b>',
+            '',
+            'Чтобы принимать Stars через отдельные боты, один раз проверь эти пункты в <code>.env</code>:',
+            '',
+            *[f'{k} · <b>{esc(v)}</b>' for k, v in checks],
+        ]
+        if not key_ok and crypto_ok:
+            setup_lines.extend([
+                '',
+                '<b>Как сгенерировать ключ (один раз):</b>',
+                '<code>python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"</code>',
+                'Добавь строку <code>STARS_BOT_KEY=...</code> в <code>.env</code> и перезапусти бота.',
+                '<i>Не меняй этот ключ после добавления касс — сохрани копию отдельно от БД!</i>',
+            ])
+        if https_ok and not health_ok:
+            setup_lines.extend([
+                '',
+                '<i>Проверь, что Nginx/Caddy проксирует HTTPS-запросы <code>/webhooks/stars/</code> и <code>/health</code> на локальный порт бота.</i>',
+            ])
+        rows = [
+            (cb('🔄 Проверить снова', 'adm:stars:add', style='primary'),),
+            (cb('‹ К кассам', 'adm:stars'),),
+        ]
+        rich_setup = '<h2>🛠 Подготовка к кассам Stars</h2>' + rich_table(checks)
+        if not key_ok and crypto_ok:
+            rich_setup += rich_paragraphs(
+                'Генерация ключа (один раз): '
+                '<code>python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"</code>\n'
+                'Добавь <code>STARS_BOT_KEY=...</code> в <code>.env</code> и перезапусти бота.'
+            )
+        if https_ok and not health_ok:
+            rich_setup += rich_paragraphs(
+                'Проверь, что Nginx/Caddy проксирует HTTPS-запросы /webhooks/stars/ и /health на локальный порт бота.'
+            )
+        return await screen(
+            call,
+            '\n'.join(setup_lines),
+            reply_markup=kb(*rows),
+            rich_html=rich_setup,
+        )
+    await state.set_state(AdminStarsState.add_token)
     await screen(
         call,
-        '<b>➕ Подключение кассы Stars</b>\n\n'
-        'Пришли токен нового бота от @BotFather одним сообщением.\n'
-        'Бот постарается удалить сообщение сразу после получения и сохранит токен в зашифрованном виде.\n\n'
-        '<i>Предпочтительный способ на сервере: задать STARS_BOT_TOKENS в .env и перезапустить бот. '
-        'В любом случае новая касса добавляется в резерв.</i>',
+        '<b>➕ Подключение касс Stars</b>\n\n'
+        'Пришли <b>1 токен или сразу несколько</b> (списком по строкам, через запятую или просто перешли сообщения от @BotFather).\n\n'
+        'Бот сразу:\n'
+        '• удалит сообщение с токеном из чата;\n'
+        '• проверит каждый бот через Telegram API;\n'
+        '• зашифрует токены и настроит защищённый webhook;\n'
+        '• добавит кассы <b>в резерв</b> (включишь в 1 клик после проверки).\n\n'
+        '<i>До 10 токенов за одно сообщение. /health сейчас: ✅ ' + esc(health_note) + '</i>',
         reply_markup=form_nav('◀️ Отменить', 'adm:stars'),
     )
 
 
 @stars_admin_router.message(AdminStarsState.add_token, ~F.text.startswith('/'))
 async def stars_add_finish(message: Message, bot: Bot, state: FSMContext, db: Database, stars_receivers: StarsReceivers):
-    if not message.text or not message.text.strip():
-        return await message.answer('Пришли токен BotFather одним текстовым сообщением.')
-    token = message.text.strip()
+    raw_text = (message.text or '').strip()
+    if not raw_text:
+        return await message.answer('Пришли токен(ы) BotFather текстовым сообщением (можно переслать сообщение от @BotFather).')
+    tokens = extract_bot_tokens(raw_text, limit=10)
     deleted = await _delete_secret_message(bot, message)
     del_note = '' if deleted else '\n⚠️ Telegram не удалил сообщение с токеном — удали его вручную из чата.'
     await state.clear()
-    try:
-        rec = await stars_receivers.connect_receiver(token, actor_id=message.from_user.id)
-    except ForeignWebhookError as exc:
+    if not tokens:
         await screen(
             message,
-            f'⚠️ <b>Обнаружен существующий webhook</b>\n\n'
-            f'Бот ID <code>{exc.bot_id}</code> уже использует webhook:\n<code>{esc(exc.existing_url[:180])}</code>\n\n'
-            f'Он не был перезаписан. Подтверди замену только если этот бот не нужен другому сервису.{del_note}',
-            reply_markup=kb(
-                (cb('⚠️ Перезаписать webhook', f'adm:stars:fw:{exc.bot_id}', style='danger'),),
-                (cb('‹ К кассам', 'adm:stars'),),
-            ),
+            f'❌ Не нашёл ни одного корректного токена BotFather в сообщении.{del_note}',
+            reply_markup=kb((cb('🔁 Попробовать снова', 'adm:stars:add'),), (cb('‹ К кассам', 'adm:stars'),)),
         )
         return
-    except StarsReceiverError as exc:
-        await screen(
-            message,
-            f'❌ {esc(redact_secrets(exc, token))}{del_note}',
-            reply_markup=form_nav('‹ К кассам', 'adm:stars'),
+
+    if len(tokens) == 1:
+        token = tokens[0]
+        try:
+            rec = await stars_receivers.connect_receiver(token, actor_id=message.from_user.id)
+        except ForeignWebhookError as exc:
+            await screen(
+                message,
+                f'⚠️ <b>Обнаружен существующий webhook</b>\n\n'
+                f'Бот ID <code>{exc.bot_id}</code> уже использует webhook:\n<code>{esc(exc.existing_url[:180])}</code>\n\n'
+                f'Он не был перезаписан. Подтверди замену только если этот бот не нужен другому сервису.{del_note}',
+                reply_markup=kb(
+                    (cb('⚠️ Перезаписать webhook', f'adm:stars:fw:{exc.bot_id}', style='danger'),),
+                    (cb('‹ К кассам', 'adm:stars'),),
+                ),
+            )
+            return
+        except StarsReceiverError as exc:
+            await screen(
+                message,
+                f'❌ {esc(redact_secrets(exc, token))}{del_note}',
+                reply_markup=form_nav('‹ К кассам', 'adm:stars'),
+            )
+            return
+        await _render_receiver_card(
+            message, db, stars_receivers, rec['bot_id'],
+            notice=f'✅ Касса добавлена в резерв. Нажми «🟢 Активировать» после проверки.{del_note}',
         )
         return
-    await _render_receiver_card(
-        message, db, stars_receivers, rec['bot_id'],
-        notice=f'✅ Касса добавлена в резерв. Активируй её вручную после проверки.{del_note}',
-    )
+
+    lines = [f'<b>➕ Результат подключения касс ({len(tokens)} шт.)</b>', '']
+    added_ids: list[int] = []
+    foreign_ids: list[int] = []
+    for token in tokens:
+        masked = mask_bot_token(token)
+        try:
+            rec = await stars_receivers.connect_receiver(token, actor_id=message.from_user.id)
+            bal_txt = _fmt_stars(rec['balance_stars'])
+            lines.append(f"✅ @{esc(rec['username'])} — в резерве · webhook OK · баланс {bal_txt}")
+            added_ids.append(int(rec['bot_id']))
+        except ForeignWebhookError as exc:
+            lines.append(f"⚠️ ID <code>{exc.bot_id}</code> — обнаружен чужой webhook")
+            foreign_ids.append(int(exc.bot_id))
+        except StarsReceiverError as exc:
+            lines.append(f"❌ <code>{esc(masked)}</code> — {esc(redact_secrets(exc, token)[:120])}")
+    if del_note:
+        lines.append(del_note)
+
+    rows: list[tuple] = []
+    if added_ids:
+        rows.append((cb(f'🟢 Активировать готовые ({len(added_ids)})', 'adm:stars:actready', style='success'),))
+    for bid in foreign_ids[:3]:
+        rows.append((cb(f'⚠️ Перезаписать webhook {bid}', f'adm:stars:fw:{bid}', style='danger'),))
+    rows.append((cb('⚙️ Режим приёма', 'adm:stars:mode'), cb('‹ К кассам', 'adm:stars')))
+    await screen(message, '\n'.join(lines), reply_markup=kb(*rows))
 
 
 @stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:fw:[0-9]{1,16}$'))
@@ -540,7 +647,9 @@ async def stars_diagnostics(call: CallbackQuery, stars_receivers: StarsReceivers
         ('Бот', f"@{diag['username']} ({bot_id})"),
         ('Расшифровка ключа', '✅ OK' if diag['vault_ok'] else '❌ Ошибка'),
         ('getMe API', '✅ OK' if diag['me_ok'] else '❌ Ошибка'),
+        ('Публичный /health', f"✅ {diag['public_health_note']}" if diag.get('public_health_ok') else f"⚠️ {diag.get('public_health_note') or 'не проверен'}"),
         ('Webhook', '✅ Работает' if diag['webhook_ok'] else '❌ Проблема'),
+        ('Updates (pre_checkout)', '✅ OK' if diag.get('webhook_updates_ok') else '⚠️ Проверить'),
         ('Очередь webhook', diag['webhook_pending']),
         ('Allowed updates', ', '.join(diag['webhook_allowed']) or '—'),
         ('Stars API', '✅ OK' if diag['stars_api_ok'] else '⚠️ Недоступен'),
@@ -548,13 +657,13 @@ async def stars_diagnostics(call: CallbackQuery, stars_receivers: StarsReceivers
         ('Время ответа', f"{diag['response_ms']} мс" if diag['response_ms'] is not None else '—'),
         ('Заказы (откр./опл.)', f"{diag['open_orders']} / {diag['paid_orders']}"),
     ]
+    if diag['webhook_error']:
+        rows_table.append(('Ошибка webhook', diag['webhook_error']))
+    if diag['last_error']:
+        rows_table.append(('Примечание', diag['last_error']))
     text = f"<b>🩺 Диагностика @{esc(diag['username'])}</b>\n\n" + '\n'.join(
         f'{k} · <b>{esc(str(v))}</b>' for k, v in rows_table
     )
-    if diag['webhook_error']:
-        text += f"\n\nОшибка webhook: <code>{esc(diag['webhook_error'])}</code>"
-    if diag['last_error']:
-        text += f"\nПримечание: <code>{esc(diag['last_error'])}</code>"
     await screen(
         call,
         text,
@@ -642,18 +751,25 @@ async def stars_cap_edit_save(message: Message, state: FSMContext, db: Database,
 
 
 @stars_admin_router.callback_query(F.data == 'adm:stars:mode')
+@stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:mode:[0-9]{1,5}$'))
 async def stars_routing_screen(call: CallbackQuery, stars_receivers: StarsReceivers):
     await call.answer()
-    await _render_routing_screen(call, stars_receivers)
+    page = int(call.data.rsplit(':', 1)[1]) if call.data.count(':') == 3 else 0
+    await _render_routing_screen(call, stars_receivers, page=page)
 
 
-async def _render_routing_screen(target: Message | CallbackQuery, stars_receivers: StarsReceivers, *, notice: str = ''):
+async def _render_routing_screen(target: Message | CallbackQuery, stars_receivers: StarsReceivers,
+                                 *, page: int = 0, notice: str = ''):
     routing = await stars_receivers.routing_settings()
     receivers = await stars_receivers.list_receivers(include_archived=False)
     active = [r for r in receivers if r['status'] == 'active' and r['configured']]
     mode = routing['mode']
     selected = routing['selected_bot_id']
     fb = routing['allow_main_fallback']
+    per_page = 4
+    total_pages = max(1, (len(active) + per_page - 1) // per_page)
+    page = min(page, total_pages - 1)
+    page_items = active[page * per_page:(page + 1) * per_page]
 
     lines = [
         '<b>⚙️ Настройки приёма Stars</b>',
@@ -662,6 +778,8 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
         f"Активных касс: <b>{len(active)}</b>",
         f"Возврат на осн. бот при недоступности касс: <b>{'разрешён (явно)' if fb else 'запрещён'}</b>",
     ]
+    if total_pages > 1:
+        lines.append(f'Страница {page + 1} из {total_pages}')
     if notice:
         lines.extend(['', notice])
     rows = [
@@ -669,7 +787,7 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
          cb('Round-robin', 'adm:stars:setm:round_robin', style='primary' if mode == 'round_robin' else None)),
         (cb('Основной бот (истор.)', 'adm:stars:setm:main', style='primary' if mode == 'main' else None),),
     ]
-    for rec in active[:4]:
+    for rec in page_items:
         if mode == 'single':
             mark = '✓ ' if rec['bot_id'] == selected else ''
             rows.append((cb(f"{mark}Выбрать @{rec['username']}", f"adm:stars:sel:{rec['bot_id']}",
@@ -677,6 +795,9 @@ async def _render_routing_screen(target: Message | CallbackQuery, stars_receiver
         elif mode == 'round_robin':
             mark = '✅ ' if rec['rr_enabled'] else '⚪ '
             rows.append((cb(f"{mark}RR: @{rec['username']}", f"adm:stars:rr:{rec['bot_id']}"),))
+    nav = pager('adm:stars:mode', page, (page + 1) * per_page < len(active))
+    if nav and mode in ('single', 'round_robin'):
+        rows.append(tuple(nav))
     rows.append((
         cb('🔴 Откл. автооткат на осн. бот' if fb else '⚪ Разрешить откат на осн. бот',
            f"adm:stars:fb:{0 if fb else 1}"),
@@ -709,6 +830,18 @@ async def stars_select_single(call: CallbackQuery, stars_receivers: StarsReceive
         return await call.answer(str(exc)[:195], show_alert=True)
     await call.answer('Основная касса выбрана.')
     await _render_routing_screen(call, stars_receivers)
+
+
+@stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:rrc:[0-9]{1,16}$'))
+async def stars_toggle_rr_card(call: CallbackQuery, db: Database, stars_receivers: StarsReceivers):
+    bot_id = int(call.data.rsplit(':', 1)[1])
+    rec = await stars_receivers.get_receiver(bot_id)
+    if not rec:
+        return await call.answer('Касса не найдена.', show_alert=True)
+    new_val = not bool(rec['rr_enabled'])
+    await stars_receivers.set_rr_enabled(bot_id, new_val, actor_id=call.from_user.id)
+    await call.answer('Включена в Round-robin' if new_val else 'Исключена из Round-robin')
+    await _render_receiver_card(call, db, stars_receivers, bot_id)
 
 
 @stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:rr:[0-9]{1,16}$'))
@@ -762,9 +895,11 @@ async def stars_transactions_page(call: CallbackQuery, db: Database, stars_recei
     await screen(call, '\n'.join(lines), reply_markup=kb(*rows))
 
 
-@stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:an:(1|7|30|all)$'))
+@stars_admin_router.callback_query(F.data.regexp(r'^adm:stars:an:(1|7|30|all)(?::([0-9]{1,5}))?$'))
 async def stars_analytics_all(call: CallbackQuery, db: Database, stars_receivers: StarsReceivers):
-    period = call.data.rsplit(':', 1)[1]
+    parts = call.data.split(':')
+    period = parts[3]
+    page = int(parts[4]) if len(parts) >= 5 else 0
     await call.answer()
     days = _stars_period_days(period)
     summary, receivers, main_m = await asyncio.gather(
@@ -786,22 +921,32 @@ async def stars_analytics_all(call: CallbackQuery, db: Database, stars_receivers
     lines.extend(['', '<b>По кассам</b>'])
     lines.append(
         f"• Основной бот (истор.): <b>{fmt_rub(main_m['paid_orders'])}</b> опл. · "
-        f"<b>{fmt_rub(main_m['gross_stars'])} ⭐</b>"
+        f"<b>{fmt_rub(main_m['gross_stars'])} ⭐</b> · CR {_fmt_pct(main_m['invoice_conversion'])}"
     )
+    per_page = 5
+    total_pages = max(1, (len(receivers) + per_page - 1) // per_page)
+    page = min(page, total_pages - 1)
+    page_items = receivers[page * per_page:(page + 1) * per_page]
     rec_rows = []
-    for rec in receivers[:5]:
+    for rec in page_items:
         rm = await receiver_metrics(db, rec['bot_id'], days=days)
         lines.append(
             f"• @{esc(rec['username'])}: <b>{fmt_rub(rm['paid_orders'])}</b> опл. · "
             f"<b>{fmt_rub(rm['gross_stars'])} ⭐</b> · CR {_fmt_pct(rm['invoice_conversion'])}"
         )
         rec_rows.append((cb(f"📈 @{rec['username']}", f"adm:stars:anb:{rec['bot_id']}:{period}"),))
+    if len(receivers) > per_page:
+        lines.append(f'\n<i>Страница {page + 1} из {total_pages} (всего касс: {len(receivers)})</i>')
     lines.extend(['', '<i>Конверсия считается по когорте счетов, созданных за выбранный период.</i>'])
     period_btns = tuple(
         cb(lbl, f'adm:stars:an:{key}', style='primary' if key == period else None)
         for key, lbl in STARS_PERIODS.items()
     )
-    rows = [period_btns, *rec_rows, (cb('🔄 Обновить', f'adm:stars:an:{period}'), cb('‹ К кассам', 'adm:stars'))]
+    nav = pager(f'adm:stars:an:{period}', page, (page + 1) * per_page < len(receivers))
+    rows = [period_btns, *rec_rows]
+    if nav:
+        rows.append(tuple(nav))
+    rows.append((cb('🔄 Обновить', f'adm:stars:an:{period}:{page}'), cb('‹ К кассам', 'adm:stars')))
     rich = f'<h2>📊 Аналитика Stars · {STARS_PERIODS[period]}</h2>' + rich_table(table_rows)
     await screen(call, '\n'.join(lines), reply_markup=kb(*rows), rich_html=rich)
 

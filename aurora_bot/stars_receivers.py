@@ -7,6 +7,7 @@ import logging
 import sqlite3
 from time import monotonic
 
+import aiohttp
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -200,6 +201,26 @@ class StarsReceivers:
         old = self._bots.pop(bot_id, None)
         await _safe_close_bot(old)
 
+    async def probe_public_health(self, *, timeout: float = 4.0) -> tuple[bool, str]:
+        """Check whether PUBLIC_BASE_URL/health responds with HTTP 200 ok (no redirects)."""
+        if not self.config.public_https_configured:
+            return False, 'не задан HTTPS PUBLIC_BASE_URL'
+        url = f"{self.config.public_base_url.rstrip('/')}/health"
+        try:
+            client_timeout = aiohttp.ClientTimeout(total=timeout)
+            async with aiohttp.ClientSession(timeout=client_timeout) as session:
+                async with session.get(url, allow_redirects=False) as resp:
+                    if resp.status != 200:
+                        return False, f'HTTP {resp.status}'
+                    body = await resp.text(encoding='utf-8', errors='replace')
+                    if 'ok' in body.lower():
+                        return True, '200 OK'
+                    return False, 'неожиданный ответ /health'
+        except asyncio.TimeoutError:
+            return False, 'таймаут соединения'
+        except (aiohttp.ClientError, OSError) as exc:
+            return False, f'недоступен ({type(exc).__name__})'
+
     async def _check_and_install_webhook(
         self,
         bot: Bot,
@@ -232,10 +253,17 @@ class StarsReceivers:
         verified_url = (getattr(verified, 'url', '') or '').strip()
         if verified_url != expected_url:
             raise StarsReceiverError('Telegram не подтвердил адрес webhook после установки.')
+        allowed = list(getattr(verified, 'allowed_updates', None) or [])
+        updates_ok = not allowed or all(u in allowed for u in STARS_ALLOWED_UPDATES)
+        if not updates_ok:
+            raise StarsReceiverError(
+                'Telegram не включил нужные allowed_updates (pre_checkout_query, message).'
+            )
         return {
             'url': verified_url,
             'pending_update_count': int(getattr(verified, 'pending_update_count', 0) or 0),
-            'allowed_updates': list(getattr(verified, 'allowed_updates', None) or STARS_ALLOWED_UPDATES),
+            'allowed_updates': allowed or list(STARS_ALLOWED_UPDATES),
+            'updates_ok': updates_ok,
         }
 
     async def _check_stars_api(self, bot: Bot) -> tuple[int | None, int, str]:
@@ -502,6 +530,63 @@ class StarsReceivers:
         switched = await self.db.atomic(txn)
         return await self.get_receiver(bot_id), switched
 
+    async def activate_ready_receivers(self, *, actor_id: int) -> tuple[list[int], str]:
+        """Activate all configured reserve receivers and switch off main mode if needed."""
+        candidates = [
+            r for r in await self.list_receivers(include_archived=False)
+            if r['configured'] and r['status'] == 'reserve'
+        ]
+        if not candidates:
+            return [], ''
+        vault = self._vault()
+        valid_ids: list[int] = []
+        for rec in candidates:
+            try:
+                vault.decrypt(rec['token_encrypted'])
+            except VaultDecryptError:
+                continue
+            valid_ids.append(int(rec['bot_id']))
+        if not valid_ids:
+            return [], ''
+
+        def txn(con):
+            stamp = now()
+            for bid in valid_ids:
+                con.execute("UPDATE stars_receivers SET status='active' WHERE bot_id=? AND status='reserve' AND configured=1", (bid,))
+                con.execute(
+                    'INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
+                    (actor_id, 'stars_receiver_status', f'{bid}:reserve->active', stamp),
+                )
+            active_rows = con.execute(
+                "SELECT bot_id FROM stars_receivers WHERE status='active' AND configured=1 ORDER BY created_at ASC, bot_id ASC"
+            ).fetchall()
+            mode_row = con.execute("SELECT value FROM settings WHERE key='stars_routing_mode'").fetchone()
+            current_mode = (mode_row['value'] if mode_row else '') or 'main'
+            new_mode = ''
+            if current_mode == 'main' and active_rows:
+                if len(active_rows) == 1:
+                    new_mode = 'single'
+                    con.execute(
+                        "INSERT INTO settings(key,value) VALUES('stars_selected_bot_id',?) "
+                        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                        (str(active_rows[0]['bot_id']),),
+                    )
+                else:
+                    new_mode = 'round_robin'
+                con.execute(
+                    "INSERT INTO settings(key,value) VALUES('stars_routing_mode',?) "
+                    'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                    (new_mode,),
+                )
+                con.execute(
+                    'INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
+                    (actor_id, 'stars_routing_updated', f'auto:{new_mode}', stamp),
+                )
+            return new_mode
+
+        switched_mode = await self.db.atomic(txn)
+        return valid_ids, switched_mode
+
     async def set_routing_mode(
         self,
         mode: str,
@@ -607,6 +692,9 @@ class StarsReceivers:
             'webhook_pending': 0,
             'webhook_error': '',
             'webhook_allowed': [],
+            'webhook_updates_ok': False,
+            'public_health_ok': None,
+            'public_health_note': '',
             'stars_api_ok': False,
             'balance_stars': row['balance_stars'],
             'response_ms': None,
@@ -649,10 +737,17 @@ class StarsReceivers:
             result['webhook_url'] = url
             result['webhook_pending'] = int(getattr(info, 'pending_update_count', 0) or 0)
             result['webhook_error'] = redact_secrets(getattr(info, 'last_error_message', '') or '')[:200]
-            result['webhook_allowed'] = list(getattr(info, 'allowed_updates', None) or [])
-            result['webhook_ok'] = bool(expected and url == expected)
+            allowed = list(getattr(info, 'allowed_updates', None) or [])
+            result['webhook_allowed'] = allowed
+            updates_ok = not allowed or all(u in allowed for u in STARS_ALLOWED_UPDATES)
+            result['webhook_updates_ok'] = updates_ok
+            result['webhook_ok'] = bool(expected and url == expected and updates_ok)
         except Exception as exc:
             result['webhook_error'] = redact_secrets(f'getWebhookInfo: {type(exc).__name__}')
+
+        health_ok, health_note = await self.probe_public_health()
+        result['public_health_ok'] = health_ok
+        result['public_health_note'] = health_note
 
         bal, _, warn = await self._check_stars_api(bot)
         if bal is not None:
@@ -752,6 +847,11 @@ class StarsReceivers:
             return
 
         key = (bot_id, int(user.id))
+        now_mono = monotonic()
+        if len(self._support_prompts) > 200:
+            expired_keys = [k for k, exp in self._support_prompts.items() if exp <= now_mono]
+            for ek in expired_keys:
+                self._support_prompts.pop(ek, None)
         command = text.split(maxsplit=1)[0].split('@')[0].lower()
         project_name = await self.db.project_name()
 

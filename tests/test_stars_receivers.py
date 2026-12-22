@@ -28,11 +28,16 @@ from aurora_bot.handlers_admin import (
     user_list,
 )
 from aurora_bot.handlers_admin_stars import (
+    stars_activate_ready,
+    stars_add_finish,
+    stars_add_start,
     stars_analytics_all,
     stars_card,
     stars_change_status,
     stars_diagnostics,
     stars_hub,
+    stars_routing_screen,
+    stars_toggle_rr_card,
     stars_transactions_page,
 )
 from aurora_bot.handlers_user import _stars_invoice_for_order, before_checkout, successful_stars
@@ -48,7 +53,7 @@ from aurora_bot.stars_analytics import (
     sync_bot_ledger,
 )
 from aurora_bot.stars_receivers import ForeignWebhookError, StarsReceiverError, StarsReceivers
-from aurora_bot.stars_security import TokenVault, check_vault_status, redact_secrets
+from aurora_bot.stars_security import TokenVault, check_vault_status, extract_bot_tokens, redact_secrets
 from aurora_bot.workers import reconcile_stars
 
 MAIN_ID = 100001
@@ -726,8 +731,11 @@ class StarsAnalyticsReconcileAndAdminTests(StarsReceiversTestBase):
             await stars_card(self._call(f'adm:stars:card:{REC1_ID}'), self.db, self.receivers)
             self.assertIn(str(REC1_ID), st_scr.await_args.args[1])
 
-            await stars_diagnostics(self._call(f'adm:stars:diag:{REC1_ID}'), self.receivers)
+            with patch.object(self.receivers, 'probe_public_health', new=AsyncMock(return_value=(True, '200 OK'))):
+                await stars_diagnostics(self._call(f'adm:stars:diag:{REC1_ID}'), self.receivers)
             self.assertIn('getMe API', st_scr.await_args.args[1])
+            self.assertIn('Публичный /health', st_scr.await_args.args[1])
+            self.assertIn('Updates (pre_checkout)', st_scr.await_args.args[1])
 
             await stars_transactions_page(self._call(f'adm:stars:tx:{REC1_ID}:0'), self.db, self.receivers)
             await stars_analytics_all(self._call('adm:stars:an:7'), self.db, self.receivers)
@@ -812,6 +820,236 @@ class StarsAnalyticsReconcileAndAdminTests(StarsReceiversTestBase):
         self.assertEqual(next(iter(version.values())), 35)
         idx = await migrated.read("SELECT sql FROM sqlite_master WHERE type='index' AND name='orders_charge_unique'")
         self.assertIn('payment_bot_id', idx['sql'])
+
+
+class StarsUpgradeFlowTests(StarsReceiversTestBase):
+    def _extra_token(self, bot_id: int, suffix: str) -> str:
+        return f'{bot_id}:AAHtestToken{suffix}SecretValue1234567890'
+
+    def _msg(self, text: str, uid: int = 99, message_id: int = 777):
+        return NS(
+            text=text,
+            chat=NS(id=uid, type='private'),
+            from_user=NS(id=uid, username='admin', full_name='Admin'),
+            message_id=message_id,
+            answer=AsyncMock(),
+        )
+
+    def test_extract_bot_tokens_lists_forwarded_dedupe_and_limit(self):
+        t1 = self._extra_token(410001, 'One')
+        t2 = self._extra_token(410002, 'Two')
+        t1_dup = self._extra_token(410001, 'OneDup')
+        raw = (
+            'Done! Congratulations on your new bot.\n'
+            f'Use this token to access the HTTP API:\n{t1}\n'
+            f'bad:short, {t2}, {t1_dup}, not_a_token\n'
+        )
+        self.assertEqual(extract_bot_tokens(raw), [t1, t2])
+        self.assertEqual(extract_bot_tokens(t1), [t1])
+        self.assertEqual(extract_bot_tokens('no tokens here 123:abc'), [])
+
+        twelve = '\n'.join(self._extra_token(420000 + i, f'Bot{i:02d}') for i in range(12))
+        capped = extract_bot_tokens(twelve, limit=10)
+        self.assertEqual(len(capped), 10)
+        self.assertTrue(capped[0].startswith('420000:'))
+        self.assertTrue(capped[-1].startswith('420009:'))
+
+    async def test_add_start_renders_setup_checklist_and_ready_prompt(self):
+        state = NS(set_state=AsyncMock(), clear=AsyncMock())
+
+        # Missing STARS_BOT_KEY shows setup checklist with Fernet command (not a vanishing alert).
+        cfg_no_key = Config(MAIN_TOKEN, frozenset({99}), db_path=self.db_path, public_base_url='https://pay.example.com')
+        mgr_no_key = StarsReceivers(cfg_no_key, self.db, self.shop)
+        try:
+            with patch.object(mgr_no_key, 'probe_public_health', new=AsyncMock(return_value=(True, '200 OK'))), \
+                 patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+                call = self._call('adm:stars:add')
+                await stars_add_start(call, state, mgr_no_key)
+                call.answer.assert_awaited_once_with()
+                state.set_state.assert_not_awaited()
+                text = st_scr.await_args.args[1]
+                rich = st_scr.await_args.kwargs['rich_html']
+                self.assertIn('Подготовка сервера', text)
+                self.assertIn('Fernet.generate_key()', text)
+                self.assertIn('Fernet.generate_key()', rich)
+                self.assertIn('adm:stars:add', str(st_scr.await_args.kwargs['reply_markup']))
+        finally:
+            await mgr_no_key.close()
+
+        # Missing PUBLIC_BASE_URL shows checklist without calling probe_public_health.
+        cfg_no_url = Config(MAIN_TOKEN, frozenset({99}), db_path=self.db_path, stars_bot_key=self.key)
+        mgr_no_url = StarsReceivers(cfg_no_url, self.db, self.shop)
+        try:
+            with patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+                await stars_add_start(self._call('adm:stars:add'), state, mgr_no_url)
+                self.assertIn('HTTPS PUBLIC_BASE_URL', st_scr.await_args.args[1])
+                self.assertIn('не задан', st_scr.await_args.args[1])
+        finally:
+            await mgr_no_url.close()
+
+        # Failing /health shows Nginx/Caddy proxy hint.
+        with patch.object(self.receivers, 'probe_public_health', new=AsyncMock(return_value=(False, 'HTTP 502'))), \
+             patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            await stars_add_start(self._call('adm:stars:add'), state, self.receivers)
+            state.set_state.assert_not_awaited()
+            self.assertIn('HTTP 502', st_scr.await_args.args[1])
+            self.assertIn('Nginx/Caddy', st_scr.await_args.kwargs['rich_html'])
+
+        # All checks passing enters FSM add_token with batch/forwarded paste instructions.
+        with patch.object(self.receivers, 'probe_public_health', new=AsyncMock(return_value=(True, '200 OK'))), \
+             patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            await stars_add_start(self._call('adm:stars:add'), state, self.receivers)
+            state.set_state.assert_awaited_once()
+            self.assertIn('1 токен или сразу несколько', st_scr.await_args.args[1])
+            self.assertIn('@BotFather', st_scr.await_args.args[1])
+            self.assertIn('200 OK', st_scr.await_args.args[1])
+
+    async def test_batch_add_activate_ready_and_secret_safety(self):
+        foreign_id = 300003
+        foreign_token = self._extra_token(foreign_id, 'Foreign')
+        self.bots_by_token[foreign_token] = _fake_bot(
+            foreign_id, 'foreign_bot', webhook_url='https://other.example/hook',
+        )
+        self.main_bot.delete_message = AsyncMock(return_value=True)
+        state = NS(set_state=AsyncMock(), clear=AsyncMock())
+
+        raw = (
+            'Forwarded from @BotFather:\n'
+            f'{REC1_TOKEN}\n'
+            f'{REC2_TOKEN}\n'
+            f'{foreign_token}\n'
+            f'{MAIN_TOKEN}\n'
+            f'{REC1_TOKEN}\n'
+            '123:malformed\n'
+        )
+        with patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            await stars_add_finish(self._msg(raw), self.main_bot, state, self.db, self.receivers)
+            self.main_bot.delete_message.assert_awaited_once_with(99, 777, request_timeout=5)
+            state.clear.assert_awaited_once()
+            out_text = st_scr.await_args.args[1]
+            markup_str = str(st_scr.await_args.kwargs['reply_markup'])
+            self.assertIn('✅ @pay_one_bot', out_text)
+            self.assertIn('✅ @pay_two_bot', out_text)
+            self.assertIn(f'⚠️ ID <code>{foreign_id}</code>', out_text)
+            self.assertIn('❌', out_text)
+            self.assertIn('adm:stars:actready', markup_str)
+            self.assertIn(f'adm:stars:fw:{foreign_id}', markup_str)
+            for secret in (REC1_TOKEN, REC2_TOKEN, foreign_token, MAIN_TOKEN):
+                self.assertNotIn(secret, out_text)
+                self.assertNotIn(secret, markup_str)
+
+        # Both connected receivers stay in reserve until explicit 1-click activation.
+        self.assertEqual((await self.receivers.get_receiver(REC1_ID))['status'], 'reserve')
+        self.assertEqual((await self.receivers.get_receiver(REC2_ID))['status'], 'reserve')
+        self.assertEqual((await self.receivers.routing_settings())['mode'], 'main')
+
+        # Activate ready reserves -> activates both and auto-switches main -> round_robin.
+        with patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            call = self._call('adm:stars:actready')
+            await stars_activate_ready(call, self.db, self.receivers)
+            self.assertIn('Активировано касс: 2', call.answer.await_args.args[0])
+            self.assertIn('Равномерное распределение', st_scr.await_args.args[1])
+        self.assertEqual((await self.receivers.get_receiver(REC1_ID))['status'], 'active')
+        self.assertEqual((await self.receivers.get_receiver(REC2_ID))['status'], 'active')
+        self.assertEqual((await self.receivers.routing_settings())['mode'], 'round_robin')
+
+        # Toggle RR directly from receiver card.
+        with patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            await stars_toggle_rr_card(self._call(f'adm:stars:rrc:{REC1_ID}'), self.db, self.receivers)
+            self.assertEqual((await self.receivers.get_receiver(REC1_ID))['rr_enabled'], 0)
+            self.assertIn('🔁 RR: Выкл', str(st_scr.await_args.kwargs['reply_markup']))
+            await stars_toggle_rr_card(self._call(f'adm:stars:rrc:{REC1_ID}'), self.db, self.receivers)
+            self.assertEqual((await self.receivers.get_receiver(REC1_ID))['rr_enabled'], 1)
+            self.assertIn('🔁 RR: Вкл', str(st_scr.await_args.kwargs['reply_markup']))
+
+    async def test_activate_ready_single_switches_to_single_mode(self):
+        await self.receivers.connect_receiver(REC1_TOKEN, actor_id=99)
+        activated, switched = await self.receivers.activate_ready_receivers(actor_id=99)
+        self.assertEqual(activated, [REC1_ID])
+        self.assertEqual(switched, 'single')
+        routing = await self.receivers.routing_settings()
+        self.assertEqual(routing['mode'], 'single')
+        self.assertEqual(routing['selected_bot_id'], REC1_ID)
+
+    async def test_webhook_rejects_missing_pre_checkout_update_and_diagnostics_rich_errors(self):
+        bad_bot = _fake_bot(REC1_ID, 'pay_one_bot', balance=100)
+
+        async def bad_get_webhook_info(**_kw):
+            return NS(
+                url=bad_bot._state['webhook_url'],
+                pending_update_count=0,
+                last_error_message='SSL handshake failed',
+                allowed_updates=['message'],
+            )
+
+        bad_bot.get_webhook_info = AsyncMock(side_effect=bad_get_webhook_info)
+        self.bots_by_token[REC1_TOKEN] = bad_bot
+
+        with self.assertRaises(StarsReceiverError) as ctx:
+            await self.receivers.connect_receiver(REC1_TOKEN, actor_id=99)
+        self.assertIn('allowed_updates', str(ctx.exception))
+
+        # Verify diagnostics flags missing pre_checkout_query, unhealthy /health, and puts errors in rich_html.
+        with patch.object(self.receivers, 'probe_public_health', new=AsyncMock(return_value=(False, 'таймаут соединения'))), \
+             patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            await stars_diagnostics(self._call(f'adm:stars:diag:{REC1_ID}'), self.receivers)
+            diag = await self.receivers.diagnostics(REC1_ID)
+            self.assertFalse(diag['webhook_updates_ok'])
+            self.assertFalse(diag['webhook_ok'])
+            self.assertFalse(diag['public_health_ok'])
+            rich = st_scr.await_args.kwargs['rich_html']
+            self.assertIn('SSL handshake failed', rich)
+            self.assertIn('таймаут соединения', rich)
+            self.assertIn('Updates (pre_checkout)', rich)
+
+    async def test_hub_routing_and_analytics_pagination_with_six_receivers(self):
+        for i in range(6):
+            bid = 500001 + i
+            tok = self._extra_token(bid, f'Pag{i}')
+            self.bots_by_token[tok] = _fake_bot(bid, f'pag_{i}_bot', balance=1000 + i)
+            await self.receivers.connect_receiver(tok, actor_id=99)
+
+        with patch('aurora_bot.handlers_admin_stars.screen', new_callable=AsyncMock) as st_scr:
+            # Hub with 6 ready reserve receivers keeps <= 10 button rows, tx:0:0, and actready.
+            await stars_hub(self._call('adm:stars:p:0'), self.db, self.receivers)
+            hub_kb = st_scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(hub_kb), 10)
+            hub_cbs = {b.callback_data for r in hub_kb for b in r}
+            self.assertIn('adm:stars:tx:0:0', hub_cbs)
+            self.assertIn('adm:stars:actready', hub_cbs)
+
+            # Activate all 6 -> switch to round_robin automatically.
+            await self.receivers.activate_ready_receivers(actor_id=99)
+
+            # Routing screen paginates 4 + 2 across pages 0 and 1.
+            await stars_routing_screen(self._call('adm:stars:mode:0'), self.receivers)
+            mode0_kb = st_scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(mode0_kb), 10)
+            self.assertIn('adm:stars:mode:1', str(mode0_kb))
+            self.assertIn('@pag_0_bot', str(mode0_kb))
+            self.assertNotIn('@pag_5_bot', str(mode0_kb))
+
+            await stars_routing_screen(self._call('adm:stars:mode:1'), self.receivers)
+            mode1_kb = st_scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(mode1_kb), 10)
+            self.assertIn('@pag_4_bot', str(mode1_kb))
+            self.assertIn('@pag_5_bot', str(mode1_kb))
+
+            # Analytics screen paginates 5 + 1 across pages 0 and 1 and shows CR for main bot.
+            await stars_analytics_all(self._call('adm:stars:an:7:0'), self.db, self.receivers)
+            an0_text = st_scr.await_args.args[1]
+            an0_kb = st_scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(an0_kb), 10)
+            self.assertIn('Основной бот (истор.)', an0_text)
+            self.assertIn('CR', an0_text)
+            self.assertIn('adm:stars:an:7:1', str(an0_kb))
+
+            await stars_analytics_all(self._call('adm:stars:an:7:1'), self.db, self.receivers)
+            an1_text = st_scr.await_args.args[1]
+            an1_kb = st_scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(an1_kb), 10)
+            self.assertIn('@pag_5_bot', an1_text)
+            self.assertIn('adm:stars:an:7:1', str(an1_kb))
 
 
 if __name__ == '__main__':

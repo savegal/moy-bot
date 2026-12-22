@@ -63,6 +63,25 @@ def extract_bot_id(token: str) -> int:
     return bot_id
 
 
+def extract_bot_tokens(raw_text: str, *, limit: int = 10) -> list[str]:
+    """Extract unique valid BotFather tokens from pasted lists or forwarded @BotFather messages."""
+    found: list[str] = []
+    seen_ids: set[int] = set()
+    for match in _BOT_TOKEN_RE.finditer(raw_text or ''):
+        candidate = match.group(0).strip()
+        try:
+            bot_id = extract_bot_id(candidate)
+        except ValueError:
+            continue
+        if bot_id in seen_ids:
+            continue
+        seen_ids.add(bot_id)
+        found.append(candidate)
+        if len(found) >= limit:
+            break
+    return found
+
+
 def mask_bot_token(token: str) -> str:
     """Return a non-secret display representation of a bot token."""
     cleaned = (token or '').strip()
