@@ -5,7 +5,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
-from .db_export import full_backup, analysis_export, telegram_parts
+from .db_export import full_backup, analysis_export, file_sha256, telegram_parts
 
 from aiogram import Router, F
 from aiogram.types import CallbackQuery, FSInputFile
@@ -157,11 +157,15 @@ _EXPORT_LOCK = asyncio.Lock()
 async def export_menu(call: CallbackQuery):
     await call.answer()
     text=('<b>📦 Выгрузка базы</b>\n\n'
-          '<b>📊 Для анализа</b> — ZIP с CSV: сеансы, действия, заказ, цены, доступы, когорты. '
-          'Идентификаторы пользователей связаны внутри выгрузки, но заменены псевдонимами.\n\n'
-          '<b>🗃 Полная база</b> — обычный файл SQLite со всеми таблицами и данными. '
-          'Без шифрования и ключей. Только для хранения у администратора. '
-          'Файлы .env и сервера вне SQLite не входят.')
+          '<b>📊 Для анализа (v3, полная)</b> — ZIP со всеми аналитическими таблицами в CSV: '
+          'пользователи, товары, история версий и цен, показы позиций каталога, заказы и сверка CactusPay, '
+          'полная хронология, сеансы, покупки, выдача, кампании, микроофферы, промокоды (хэш), отзывы, '
+          'Stars-транзакции/аномалии, партнёрка, когорты (5м/1ч/24ч/3д/7д/30д), настройки, аудит и '
+          'инвентарь всех таблиц (<code>table_inventory.csv</code>). '
+          'Личные идентификаторы, контакты, сообщения и секреты заменены псевдонимами / исключены.\n\n'
+          '<b>🗃 Полная база</b> — 100% бинарная копия SQLite (<code>PRAGMA integrity_check</code>) '
+          'со всеми таблицами, текстами и WAL-записями. Без шифрования и <code>.env</code>/ключей вне БД. '
+          'Только для личного безопасного хранения.')
     await screen(call,text,reply_markup=kb((cb('📊 Выгрузить аналитику','adm:export:analysis',style='primary'),),
                                           (cb('🗃 Полная база','adm:export:ask'),),
                                           (cb('‹ Назад','adm:home'),)))
@@ -191,10 +195,11 @@ async def export_db(call: CallbackQuery,db,config,bot):
             with tempfile.TemporaryDirectory(prefix='aurora-export-') as tmp:
                 name=datetime.now(timezone.utc).strftime('aurora_%Y%m%d_%H%M%S')
                 path=await asyncio.to_thread(full_backup if full else analysis_export,db.path,Path(tmp),name)
+                digest=(await asyncio.to_thread(file_sha256,path))[:12]
                 files=await asyncio.to_thread(telegram_parts,path)
                 for i,part in enumerate(files,1):
-                    caption=('🗃 Полная SQLite (без шифрования). Не передавайте посторонним.' if full
-                             else '📊 Аналитика CSV + описание. Псевдонимы действуют в рамках этой выгрузки.')
+                    caption=(f'🗃 Полная SQLite (integrity_check OK · SHA256 {digest}…). Без шифрования, не передавайте посторонним.' if full
+                             else f'📊 Полная аналитика v3 CSV (SHA256 {digest}…). Псевдонимы действуют внутри этой выгрузки.')
                     if len(files)>1:
                         caption+=f' Часть {i}/{len(files)}; скачайте и объедините все части по порядку (см. документацию).'
                     await bot.send_document(call.from_user.id,FSInputFile(part),caption=caption,request_timeout=120)

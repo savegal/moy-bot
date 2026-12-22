@@ -106,6 +106,8 @@ class ProductAnalyticsTests(IsolatedAsyncioTestCase):
         opened_row = next(r for r in t1_rows if r['buyers'] == 1)
         self.assertEqual(opened_row['ctr_pct'], 100.0)
         self.assertAlmostEqual(opened_row['est_net_rub'], round(747 * 0.86, 2), places=2)
+        sig_bought = next(s for s in rep['by_order_signature'] if s['buyers'] == 1)
+        self.assertAlmostEqual(sig_bought['est_net_rub'], round(747 * 0.86, 2), places=2)
 
         # Render catalog position screen cleanly.
         with patch('aurora_bot.handlers_admin_analytics.screen', new_callable=AsyncMock) as scr:
@@ -204,15 +206,29 @@ class ProductAnalyticsTests(IsolatedAsyncioTestCase):
         await self.db.register(303, 'u303', 'Fresh', via_start=True)
         await self.db.execute('UPDATE users SET first_start_at=?, is_premium=0 WHERE user_id=303',
                               ((ref - timedelta(minutes=30)).isoformat(timespec='seconds'),))
+        # User 304: 5d old, bought fast (in 5m..3d, NOT eligible for 7d -> must NOT break 7d marginal_buyers!).
+        await self.db.register(304, 'u304', 'Mid', via_start=True)
+        await self.db.execute('UPDATE users SET first_start_at=?, is_premium=0 WHERE user_id=304',
+                              ((ref - timedelta(days=5)).isoformat(timespec='seconds'),))
+        o4 = await self.shop.create_order(304, 1, 'cactuspay')
+        await self.db.execute("UPDATE orders SET status='paid', paid_at=?, amount_rub=500, net_rub=0 WHERE id=?",
+                              ((ref - timedelta(days=5) + timedelta(minutes=1)).isoformat(timespec='seconds'), o4['id']))
+        # User 305: 40d old, delayed buyer in (3d, 7d] -> marginal_buyers for 7d MUST be 1!
+        await self.db.register(305, 'u305', 'WeekDelayed', via_start=True)
+        await self.db.execute('UPDATE users SET first_start_at=?, is_premium=0 WHERE user_id=305',
+                              ((ref - timedelta(days=40)).isoformat(timespec='seconds'),))
+        o5 = await self.shop.create_order(305, 1, 'cactuspay')
+        await self.db.execute("UPDATE orders SET status='paid', paid_at=?, amount_rub=500, net_rub=0 WHERE id=?",
+                              ((ref - timedelta(days=35)).isoformat(timespec='seconds'), o5['id']))
 
         rep = await cohort_horizon_report(self.db, None, now_dt=ref)
         by_k = {h['key']: h for h in rep['horizons']}
-        self.assertEqual((by_k['5m']['eligible'], by_k['5m']['buyers']), (3, 1))
-        self.assertEqual((by_k['1h']['eligible'], by_k['1h']['buyers']), (2, 1))
-        self.assertEqual((by_k['24h']['eligible'], by_k['24h']['buyers']), (2, 1))
-        self.assertEqual((by_k['3d']['eligible'], by_k['3d']['buyers'], by_k['3d']['marginal_buyers']), (2, 2, 1))
-        self.assertEqual((by_k['7d']['eligible'], by_k['7d']['buyers']), (2, 2))
-        self.assertEqual((by_k['30d']['eligible'], by_k['30d']['buyers']), (1, 1))
+        self.assertEqual((by_k['5m']['eligible'], by_k['5m']['buyers']), (5, 2))
+        self.assertEqual((by_k['1h']['eligible'], by_k['1h']['buyers']), (4, 2))
+        self.assertEqual((by_k['24h']['eligible'], by_k['24h']['buyers']), (4, 2))
+        self.assertEqual((by_k['3d']['eligible'], by_k['3d']['buyers'], by_k['3d']['marginal_buyers']), (4, 3, 1))
+        self.assertEqual((by_k['7d']['eligible'], by_k['7d']['buyers'], by_k['7d']['marginal_buyers']), (3, 3, 1))
+        self.assertEqual((by_k['30d']['eligible'], by_k['30d']['buyers'], by_k['30d']['marginal_buyers']), (2, 2, 0))
 
         # Premium filter isolates user 301.
         rep_prem = await cohort_horizon_report(self.db, None, segment='premium', now_dt=ref)
@@ -245,3 +261,77 @@ class ProductAnalyticsTests(IsolatedAsyncioTestCase):
             t_kb = scr.await_args.kwargs['reply_markup'].inline_keyboard
             self.assertIn('adm:tver:1:0', str(t_kb))
             self.assertLessEqual(len(t_kb), 10)
+
+    async def test_versions_list_pagination_and_complete_v3_export(self):
+        from contextlib import closing
+        import csv
+        import io
+        import json
+        import shutil
+        import sqlite3
+        import zipfile
+        from aurora_bot.db_export import analysis_export, file_sha256, full_backup
+
+        # Pagination works cleanly on 8+ tariffs.
+        with patch('aurora_bot.handlers_admin_analytics.screen', new_callable=AsyncMock) as scr:
+            await tariff_versions_list_screen(_call(99, 'adm:tver:list:0'), self.db)
+            kb0 = scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(kb0), 10)
+            self.assertIn('adm:tver:list:1', str(kb0))
+            await tariff_versions_list_screen(_call(99, 'adm:tver:list:1'), self.db)
+            kb1 = scr.await_args.kwargs['reply_markup'].inline_keyboard
+            self.assertLessEqual(len(kb1), 10)
+
+        # Full backup & complete analytical v3 export against real server DB copy (read-only copy).
+        src = Path(__file__).resolve().parents[1] / 'bot_server_copy.sqlite3'
+        if not src.exists():
+            self.skipTest('bot_server_copy.sqlite3 not present')
+        with TemporaryDirectory() as td:
+            td_path = Path(td)
+            working = td_path / 'copy.sqlite3'
+            shutil.copy2(src, working)
+            copy_db = Database(str(working))
+            await copy_db.init()
+
+            full_path = full_backup(str(working), td_path, 'audit_full')
+            digest = file_sha256(full_path)
+            self.assertEqual(len(digest), 64)
+            with closing(sqlite3.connect(working)) as c_src, closing(sqlite3.connect(full_path)) as c_bak:
+                self.assertEqual(c_bak.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+                tbls = [r[0] for r in c_src.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+                for t in tbls:
+                    self.assertEqual(
+                        c_src.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0],
+                        c_bak.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0],
+                    )
+
+            zip_path = analysis_export(str(working), td_path, 'audit_v3')
+            with zipfile.ZipFile(zip_path) as z:
+                names = set(z.namelist())
+                for expected in (
+                    'users.csv', 'products.csv', 'tariff_versions.csv', 'catalog_impressions.csv',
+                    'orders.csv', 'events.csv', 'sessions.csv', 'session_views.csv',
+                    'purchases.csv', 'purchase_expiry_messages.csv', 'delivery.csv', 'access_link_reports.csv',
+                    'campaigns.csv', 'campaign_orders.csv', 'micro_offers.csv',
+                    'promos.csv', 'promo_redemptions.csv', 'reviews_meta.csv', 'review_pushes.csv',
+                    'welcome_channels.csv', 'greetings.csv', 'experiments.csv',
+                    'storefront_events_raw.csv', 'storefront_views.csv',
+                    'stars_receivers.csv', 'stars_sync_state.csv', 'stars_transactions.csv', 'stars_anomalies.csv',
+                    'partners.csv', 'partner_applications_meta.csv', 'partner_payouts.csv', 'partner_payout_requests_meta.csv',
+                    'audit_actions.csv', 'safe_settings.csv', 'accounting_rates.csv',
+                    'cohort_horizons.csv', 'cohort_daily.csv', 'table_inventory.csv',
+                    'README.txt', 'schema.json',
+                ):
+                    self.assertIn(expected, names)
+                schema = json.loads(z.read('schema.json').decode('utf-8'))
+                self.assertEqual(schema['version'], 3)
+                inv = list(csv.DictReader(io.StringIO(z.read('table_inventory.csv').decode('utf-8'))))
+                unclassified = [r for r in inv if r['status'] == 'not_in_allowlist']
+                self.assertEqual(unclassified, [], f'Unclassified tables: {unclassified}')
+                # Check zero private Telegram chat IDs (-100...) leaked in analytical CSVs.
+                blob = b'\n'.join(z.read(n) for n in names if n.endswith('.csv'))
+                self.assertNotIn(b't.me/+', blob)
+                self.assertNotIn(b'token_encrypted', blob)
+                self.assertNotIn(b'webhook_secret', blob)
+                self.assertNotIn(b'PASS_', blob)
+                self.assertNotIn(b'WIN_', blob)

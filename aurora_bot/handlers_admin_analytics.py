@@ -82,8 +82,8 @@ async def catalog_position_screen(call: CallbackQuery, db: Database):
     ]
     sig_rows = [
         (
-            f"Порядок {r['order_signature'][:24]}",
-            f"{fmt_rub(r['users'])} чел. · CTR {_pct_txt(r['ctr_pct'])} · куп. {r['buyers']} ({_pct_txt(r['cr_pct'])})",
+            f"Порядок {r['order_signature'][:22]}",
+            f"{fmt_rub(r['users'])} чел. · CTR {_pct_txt(r['ctr_pct'])} · куп. {r['buyers']} ({_pct_txt(r['cr_pct'])}) · ~{fmt_rub(round(r['est_net_rub']))} ₽",
         )
         for r in rep['by_order_signature']
     ]
@@ -123,15 +123,29 @@ async def catalog_position_screen(call: CallbackQuery, db: Database):
 
 # --- 2. Tariff Version History & Price Comparison ---
 
+_LIST_PAGE_SIZE = 6
+
+
 @analytics_extra_router.callback_query(F.data == 'adm:tver:list')
+@analytics_extra_router.callback_query(F.data.regexp(r'^adm:tver:list:[0-9]{1,5}$'))
 async def tariff_versions_list_screen(call: CallbackQuery, db: Database):
     await call.answer()
+    page = int(call.data.rsplit(':', 1)[1]) if call.data.count(':') == 3 else 0
     items = await tariffs_versions_overview(db)
+    total_pages = max(1, (len(items) + _LIST_PAGE_SIZE - 1) // _LIST_PAGE_SIZE)
+    page = min(page, total_pages - 1)
+    page_items = items[page * _LIST_PAGE_SIZE:(page + 1) * _LIST_PAGE_SIZE]
     heading = '🕘 История версий и цен'
-    lines = [f'<b>{heading}</b>', 'Выбери товар, чтобы сравнить конверсию и выручку по версиям карточек и цен:', '']
+    lines = [
+        f'<b>{heading}</b>',
+        'Выбери товар, чтобы сравнить конверсию и выручку по версиям карточек и цен:',
+    ]
+    if total_pages > 1:
+        lines.append(f'<i>Страница {page + 1} из {total_pages} (товаров: {len(items)})</i>')
+    lines.append('')
     table_rows = []
     buttons = []
-    for t in items[:7]:
+    for t in page_items:
         status = '🟢' if t['active'] else '⚪'
         ver_cnt = int(t['version_count'] or 0)
         when = short_date(t['last_changed_at'])[:10] if t['last_changed_at'] else '—'
@@ -139,6 +153,9 @@ async def tariff_versions_list_screen(call: CallbackQuery, db: Database):
         lines.append(f"{status} <b>#{t['id']} {esc(t['title'][:32])}</b>\n   {esc(summary)}")
         table_rows.append((f"{status} #{t['id']} {t['title'][:24]}", summary))
         buttons.append((cb(f"{status} #{t['id']} {t['title'][:24]} (v{ver_cnt})", f"adm:tver:{t['id']}:0"),))
+    nav = pager('adm:tver:list', page, (page + 1) * _LIST_PAGE_SIZE < len(items))
+    if nav:
+        buttons.append(tuple(nav))
     buttons.append((cb('📐 Позиции каталога', 'adm:catpos:7:all'), cb('‹ Аналитика', 'adm:stats:7:all')))
     note = 'Каждое изменение цены, названия, описания, обложки, публикации или позиции сохраняется новой версией.'
     rich = f'<h2>{heading}</h2>' + rich_table(table_rows) + f'<footer>{note}</footer>'
@@ -173,7 +190,8 @@ async def tariff_versions_detail_screen(call: CallbackQuery, db: Database):
         dt_from = short_date(v['created_at'])
         dt_to = short_date(v['ended_at']) if v['ended_at'] else 'сейчас'
         pos_txt = f"#{v['catalog_global_position']} (стр. {v['catalog_page'] + 1})" if v['catalog_global_position'] else 'скрыт'
-        diff_txt = '; '.join(v['diff_lines'][:3])
+        extra_diffs = len(v['diff_lines']) - 4
+        diff_txt = '; '.join(v['diff_lines'][:4]) + (f' (+{extra_diffs})' if extra_diffs > 0 else '')
         rev_pv = f"~{fmt_money(v['rev_per_visitor'])} ₽" if v['rev_per_visitor'] is not None else '—'
         v_rows = [
             ('Период', f'{dt_from} → {dt_to}'),

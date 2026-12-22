@@ -239,7 +239,7 @@ async def record_catalog_impressions(
     """Persist one catalog_impressions row per product shown on a rendered catalog page."""
     if not page_items or not 0 < int(uid) < 2 ** 52 or not hasattr(db, 'atomic'):
         return
-    stamp = now()
+    stamp = datetime.now(timezone.utc).isoformat(timespec='microseconds')
 
     def write(con):
         user_row = con.execute('SELECT source_kind, is_premium FROM users WHERE user_id=?', (uid,)).fetchone()
@@ -319,7 +319,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                (SELECT COALESCE(MAX(1), 0) FROM orders o
                 WHERE o.user_id=ci.user_id AND o.tariff_id=ci.tariff_id
                   AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-                  AND o.paid_at IS NOT NULL AND o.paid_at >= ci.shown_at
+                  AND o.paid_at IS NOT NULL AND substr(o.paid_at,1,19) >= substr(ci.shown_at,1,19)
                   AND o.paid_at <= strftime('%Y-%m-%dT%H:%M:%S', ci.shown_at, '+24 hours') || '+00:00') AS bought
         FROM catalog_impressions ci
         WHERE ci.shown_at >= :cutoff {src_sql}
@@ -356,7 +356,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                       SELECT 1 FROM imps i2
                       WHERE i2.user_id=o.user_id AND i2.tariff_id=o.tariff_id
                         AND i2.page=i.page AND i2.position=i.position AND i2.global_position=i.global_position
-                        AND o.paid_at >= i2.shown_at
+                        AND substr(o.paid_at,1,19) >= substr(i2.shown_at,1,19)
                         AND o.paid_at <= strftime('%Y-%m-%dT%H:%M:%S', i2.shown_at, '+24 hours') || '+00:00'
                   )
                 GROUP BY i.page, i.position, i.global_position
@@ -394,7 +394,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                       SELECT 1 FROM imps i2
                       WHERE i2.user_id=o.user_id AND i2.tariff_id=o.tariff_id
                         AND i2.page=i.page AND i2.position=i.position AND i2.global_position=i.global_position
-                        AND o.paid_at >= i2.shown_at
+                        AND substr(o.paid_at,1,19) >= substr(i2.shown_at,1,19)
                         AND o.paid_at <= strftime('%Y-%m-%dT%H:%M:%S', i2.shown_at, '+24 hours') || '+00:00'
                   )
                 GROUP BY i.tariff_id, i.page, i.position, i.global_position
@@ -420,10 +420,30 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                 SELECT order_signature, user_id,
                        COUNT(*) AS imps, MAX(opened) AS opened, MAX(bought) AS bought
                 FROM imps WHERE order_signature!='' GROUP BY order_signature, user_id
+            ),
+            sig_rev AS (
+                SELECT i.order_signature, COALESCE(SUM({est_expr}), 0) AS est_net_rub
+                FROM orders o
+                JOIN (
+                    SELECT DISTINCT order_signature, user_id, tariff_id
+                    FROM imps WHERE order_signature!='' AND bought=1
+                ) i ON i.user_id=o.user_id AND i.tariff_id=o.tariff_id
+                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM imps i2
+                      WHERE i2.user_id=o.user_id AND i2.tariff_id=o.tariff_id
+                        AND i2.order_signature=i.order_signature
+                        AND substr(o.paid_at,1,19) >= substr(i2.shown_at,1,19)
+                        AND o.paid_at <= strftime('%Y-%m-%dT%H:%M:%S', i2.shown_at, '+24 hours') || '+00:00'
+                  )
+                GROUP BY i.order_signature
             )
-            SELECT order_signature, SUM(imps) AS impressions, COUNT(*) AS users,
-                   SUM(opened) AS opened_users, SUM(bought) AS buyers
-            FROM sig_users GROUP BY order_signature
+            SELECT s.order_signature, SUM(s.imps) AS impressions, COUNT(*) AS users,
+                   SUM(s.opened) AS opened_users, SUM(s.bought) AS buyers,
+                   COALESCE(r.est_net_rub, 0) AS est_net_rub
+            FROM sig_users s
+            LEFT JOIN sig_rev r ON r.order_signature=s.order_signature
+            GROUP BY s.order_signature
             ORDER BY users DESC, impressions DESC LIMIT 5""",
             params,
             many=True,
@@ -475,6 +495,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                 'ctr_pct': _pct(int(r['opened_users'] or 0), int(r['users'] or 0)),
                 'buyers': int(r['buyers'] or 0),
                 'cr_pct': _pct(int(r['buyers'] or 0), int(r['users'] or 0)),
+                'est_net_rub': round(float(r.get('est_net_rub') or 0.0), 2),
             }
             for r in sig_rows
         ],
@@ -538,80 +559,84 @@ async def tariffs_versions_overview(db: Database) -> list[dict]:
 
 async def tariff_version_comparison(db: Database, tariff_id: int, *, source: str = 'all') -> dict | None:
     """Return full version archive for one tariff with visitors, CR, and revenue per version."""
-    tariff = await db.read('SELECT id, title, rub, stars, active FROM tariffs WHERE id=?', (int(tariff_id),))
-    if not tariff:
-        return None
-    versions_asc = await db.read(
-        'SELECT * FROM tariff_versions WHERE tariff_id=? ORDER BY version_no ASC, id ASC',
-        (int(tariff_id),),
-        many=True,
-    )
     rates = await revenue_rates(db)
     est_expr = _owner_est_rub_expr('o')
     user_src = _source_sql('u', source)
     imp_src = _source_sql('ci', source)
-    items: list[dict] = []
-    prev: dict | None = None
-    for row in versions_asc:
-        cur = dict(row)
-        start_at = cur['created_at']
-        end_at = cur['ended_at'] or _FAR_FUTURE
-        params = {'tid': int(tariff_id), 'vid': int(cur['id']), 'start': start_at, 'end': end_at, **rates}
 
-        imp_row = await db.read(
-            f"""SELECT COUNT(DISTINCT ci.user_id) AS imp_users
-                FROM catalog_impressions ci
-                WHERE ci.tariff_version_id=:vid {imp_src}""",
-            params,
-        ) or {}
-        vis_row = await db.read(
-            f"""SELECT COUNT(DISTINCT user_id) AS visitors FROM (
-                    SELECT j.user_id FROM journey_events j
-                    LEFT JOIN users u ON u.user_id=j.user_id
-                    WHERE j.tariff_id=:tid AND j.kind='view' AND j.event_key='tariff'
-                      AND j.occurred_at >= :start AND j.occurred_at < :end {user_src}
-                    UNION
-                    SELECT se.user_id FROM storefront_events se
-                    LEFT JOIN users u ON u.user_id=se.user_id
-                    WHERE se.tariff_id=:tid AND se.screen_key='tariff'
-                      AND se.viewed_at >= :start AND se.viewed_at < :end {user_src}
-                )""",
-            params,
-        ) or {}
-        pay_row = await db.read(
-            f"""SELECT COUNT(*) AS orders,
-                       COUNT(DISTINCT o.user_id) AS buyers,
-                       COALESCE(SUM(CASE WHEN o.provider!='stars' THEN o.amount_rub ELSE 0 END), 0) AS gross_rub,
-                       COALESCE(SUM(CASE WHEN o.provider='stars' THEN o.amount_stars ELSE 0 END), 0) AS gross_stars,
-                       COALESCE(SUM({est_expr}), 0) AS est_net_rub
-                FROM orders o
-                LEFT JOIN users u ON u.user_id=o.user_id
-                WHERE o.tariff_id=:tid AND o.status='paid' AND o.provider!='admin'
-                  AND o.refund_requested_at IS NULL
-                  AND o.paid_at IS NOT NULL AND o.paid_at >= :start AND o.paid_at < :end
-                  {user_src}""",
-            params,
-        ) or {}
-        visitors = int(vis_row.get('visitors') or 0)
-        buyers = int(pay_row.get('buyers') or 0)
-        est_net = round(float(pay_row.get('est_net_rub') or 0.0), 2)
-        items.append({
-            **cur,
-            'diff_lines': _describe_version_diff(prev, cur),
-            'imp_users': int(imp_row.get('imp_users') or 0),
-            'visitors': visitors,
-            'buyers': buyers,
-            'orders': int(pay_row.get('orders') or 0),
-            'gross_rub': round(float(pay_row.get('gross_rub') or 0.0), 2),
-            'gross_stars': int(pay_row.get('gross_stars') or 0),
-            'est_net_rub': est_net,
-            'cr_pct': _pct(buyers, visitors),
-            'rev_per_visitor': round(est_net / visitors, 2) if visitors else None,
-        })
-        prev = cur
+    def work():
+        with db.connect() as con:
+            con.execute('BEGIN')
+            t_row = con.execute('SELECT id, title, rub, stars, active FROM tariffs WHERE id=?', (int(tariff_id),)).fetchone()
+            if not t_row:
+                return None
+            versions_asc = [
+                dict(r) for r in con.execute(
+                    'SELECT * FROM tariff_versions WHERE tariff_id=? ORDER BY version_no ASC, id ASC',
+                    (int(tariff_id),),
+                ).fetchall()
+            ]
+            items: list[dict] = []
+            prev: dict | None = None
+            for cur in versions_asc:
+                start_at = cur['created_at']
+                end_at = cur['ended_at'] or _FAR_FUTURE
+                params = {'tid': int(tariff_id), 'vid': int(cur['id']), 'start': start_at, 'end': end_at, **rates}
+                imp_row = con.execute(
+                    f"""SELECT COUNT(DISTINCT ci.user_id) AS imp_users
+                        FROM catalog_impressions ci
+                        WHERE ci.tariff_version_id=:vid {imp_src}""",
+                    params,
+                ).fetchone()
+                vis_row = con.execute(
+                    f"""SELECT COUNT(DISTINCT user_id) AS visitors FROM (
+                            SELECT j.user_id FROM journey_events j
+                            LEFT JOIN users u ON u.user_id=j.user_id
+                            WHERE j.tariff_id=:tid AND j.kind='view' AND j.event_key='tariff'
+                              AND j.occurred_at >= :start AND j.occurred_at < :end {user_src}
+                            UNION
+                            SELECT se.user_id FROM storefront_events se
+                            LEFT JOIN users u ON u.user_id=se.user_id
+                            WHERE se.tariff_id=:tid AND se.screen_key='tariff'
+                              AND se.viewed_at >= :start AND se.viewed_at < :end {user_src}
+                        )""",
+                    params,
+                ).fetchone()
+                pay_row = con.execute(
+                    f"""SELECT COUNT(*) AS orders,
+                               COUNT(DISTINCT o.user_id) AS buyers,
+                               COALESCE(SUM(CASE WHEN o.provider!='stars' THEN o.amount_rub ELSE 0 END), 0) AS gross_rub,
+                               COALESCE(SUM(CASE WHEN o.provider='stars' THEN o.amount_stars ELSE 0 END), 0) AS gross_stars,
+                               COALESCE(SUM({est_expr}), 0) AS est_net_rub
+                        FROM orders o
+                        LEFT JOIN users u ON u.user_id=o.user_id
+                        WHERE o.tariff_id=:tid AND o.status='paid' AND o.provider!='admin'
+                          AND o.refund_requested_at IS NULL
+                          AND o.paid_at IS NOT NULL AND o.paid_at >= :start AND o.paid_at < :end
+                          {user_src}""",
+                    params,
+                ).fetchone()
+                visitors = int(vis_row['visitors'] or 0)
+                buyers = int(pay_row['buyers'] or 0)
+                est_net = round(float(pay_row['est_net_rub'] or 0.0), 2)
+                items.append({
+                    **cur,
+                    'diff_lines': _describe_version_diff(prev, cur),
+                    'imp_users': int(imp_row['imp_users'] or 0),
+                    'visitors': visitors,
+                    'buyers': buyers,
+                    'orders': int(pay_row['orders'] or 0),
+                    'gross_rub': round(float(pay_row['gross_rub'] or 0.0), 2),
+                    'gross_stars': int(pay_row['gross_stars'] or 0),
+                    'est_net_rub': est_net,
+                    'cr_pct': _pct(buyers, visitors),
+                    'rev_per_visitor': round(est_net / visitors, 2) if visitors else None,
+                })
+                prev = cur
+            items.reverse()
+            return {'tariff': dict(t_row), 'versions': items}
 
-    items.reverse()
-    return {'tariff': dict(tariff), 'versions': items}
+    return await asyncio.to_thread(work)
 
 
 async def cohort_horizon_report(
@@ -696,10 +721,11 @@ async def cohort_horizon_report(
         parsed.append((str(r['start_day']), age_sec, first_delta, pays))
 
     horizons_out: list[dict] = []
-    prev_buyers = 0
+    prev_sec = -1
     for key, sec, label in COHORT_HORIZONS:
         eligible = 0
         buyers = 0
+        marginal = 0
         rev = 0.0
         for _, age_sec, first_delta, pays in parsed:
             if age_sec < sec:
@@ -707,6 +733,8 @@ async def cohort_horizon_report(
             eligible += 1
             if first_delta is not None and first_delta <= sec:
                 buyers += 1
+                if first_delta > prev_sec:
+                    marginal += 1
             for delta, amt in pays:
                 if delta <= sec:
                     rev += amt
@@ -717,12 +745,12 @@ async def cohort_horizon_report(
             'label': label,
             'eligible': eligible,
             'buyers': buyers,
-            'marginal_buyers': max(0, buyers - prev_buyers) if eligible else 0,
+            'marginal_buyers': marginal,
             'cr_pct': round(buyers / eligible * 100, 2) if eligible else None,
             'est_net_rub': rev,
             'arpu': round(rev / eligible, 2) if eligible else None,
         })
-        prev_buyers = buyers
+        prev_sec = sec
 
     by_day_map: dict[str, list] = {}
     for day_str, age_sec, first_delta, pays in parsed:
