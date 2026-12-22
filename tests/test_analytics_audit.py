@@ -114,12 +114,12 @@ class AnalyticsAndPartnershipAuditTests(IsolatedAsyncioTestCase):
             self.db,
         )
 
-        # User 105: hot abandoner with two expired orders (500 and 1000) -> max_rub counted once!
+        # User 105: hot abandoner with expired Stars (480⭐ -> ~519 ₽) and CactusPay (1000 ₽ -> 860 ₽ net) -> max counted once!
         await self.db.register(105, 'u105', 'Five', via_start=True)
         o1 = await self.shop.create_order(105, 1, 'stars')
-        o2 = await self.shop.create_order(105, 2, 'stars')
-        await self.db.execute("UPDATE orders SET status='expired', amount_rub=500 WHERE id=?", (o1['id'],))
-        await self.db.execute("UPDATE orders SET status='expired', amount_rub=1000 WHERE id=?", (o2['id'],))
+        o2 = await self.shop.create_order(105, 2, 'cactuspay')
+        await self.db.execute("UPDATE orders SET status='expired', amount_rub=747, amount_stars=480 WHERE id=?", (o1['id'],))
+        await self.db.execute("UPDATE orders SET status='expired', amount_rub=1000, net_rub=0 WHERE id=?", (o2['id'],))
 
         # User 106: buyer, reachable.
         await self.db.register(106, 'u106', 'Six', via_start=True)
@@ -136,7 +136,7 @@ class AnalyticsAndPartnershipAuditTests(IsolatedAsyncioTestCase):
         self.assertEqual(health['unblocked_count'], 1)
         self.assertEqual(health['buyers'], 1)
         self.assertEqual(health['abandoners_reachable'], 1)
-        self.assertEqual(health['abandoners_rub'], 1000)
+        self.assertEqual(health['abandoners_rub'], 860)
         self.assertEqual(health['greeting_total'], 1)
         self.assertEqual(health['greeting_blocked'], 0)
         self.assertEqual(health['direct_total'], 5)

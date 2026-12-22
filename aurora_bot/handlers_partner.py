@@ -606,8 +606,8 @@ async def render_partner_home(target: Message | CallbackQuery, db: Database, per
     if not partner or partner['status'] != 'active':
         return
     cfg = await partner_settings(db)
-    star_usd = _usd_from_str(cfg, 'partner_star_usd', 0.013)
-    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', 90.0)
+    star_usd = _usd_from_str(cfg, 'partner_star_usd', float(DEFAULT_SETTINGS['partner_star_usd']))
+    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', float(DEFAULT_SETTINGS['partner_usd_rub']))
     hold_days = cfg['partner_stars_hold_days']
     days = _period_days(period)
     stats = await partner_dashboard_stats(db, uid, days)
@@ -1010,8 +1010,8 @@ async def partner_add_channel_save(message: Message, state: FSMContext, bot: Bot
 def _payout_request_error(bal: dict, cfg: dict) -> str:
     if bal['open_request']:
         return 'У вас уже есть открытый запрос на выплату. Менеджер свяжется с вами.'
-    star_usd = _usd_from_str(cfg, 'partner_star_usd', 0.013)
-    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', 90.0)
+    star_usd = _usd_from_str(cfg, 'partner_star_usd', float(DEFAULT_SETTINGS['partner_star_usd']))
+    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', float(DEFAULT_SETTINGS['partner_usd_rub']))
     min_rub = float(cfg.get('partner_min_payout_rub') or DEFAULT_SETTINGS['partner_min_payout_rub'])
     avail_eq_rub = bal['available_rub'] + bal['available_stars'] * star_usd * usd_rub
     if avail_eq_rub <= 0 or avail_eq_rub + 1e-6 < min_rub:

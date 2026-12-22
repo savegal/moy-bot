@@ -39,6 +39,7 @@ from .stars_receivers import StarsReceiverError, StarsReceivers, admin_receiver_
 from .config import Config
 from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, partner_settings, reviews_visible
 from .experiments import EXPERIMENT_DAYS, VARIANTS, change_experiment
+from .fx import fx_source_label, sync_cbr_usd_rub
 from .media_export import SCREEN_TITLES, export_project_media
 from .micro_offers import MICRO_FIELDS, micro_offer_text, micro_settings
 from .owner_reports import (
@@ -570,8 +571,9 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
     repeat_buyers = payments.get('repeat', {}).get('buyers', 0)
     source_tag = {'all': '', 'owner': ' · Мой трафик', 'partner': ' · Партнёры'}[source]
     heading = f'📊 Аналитика{source_tag} · {REPORT_PERIODS[period]}'
-    note = ('ARPU/ARPPU и воронка считаются строго по когорте пользователей, впервые запустивших бота за период '
-            '(оплата в том же окне). Доход расчётный — до расходов на инфраструктуру, рекламу, привлечение и вывод.')
+    note = (f'ARPU/ARPPU и воронка считаются строго по когорте пользователей, впервые запустивших бота за период '
+            f'(оплата в том же окне). Доход расчётный (1 ⭐ ≈ {fmt_money(pnl["star_usd"] * pnl["usd_rub"])} ₽) — '
+            f'до расходов на инфраструктуру, рекламу, привлечение и вывод.')
 
     star_rub_rate = pnl['star_usd'] * pnl['usd_rub']
     period_owner_rub = (
@@ -653,11 +655,13 @@ async def stats(call: CallbackQuery, db: Database, shop: Shop):
                 ('🧾 Долг партнёрам (всего)', f"{fmt_money(pnl['all_debt_rub'])} ₽ · {fmt_rub(pnl['all_debt_stars'])} ⭐"),
             ]
         else:
+            owner_partner_eq = pnl['owner_from_partners_rub'] + pnl['owner_from_partners_stars'] * star_rub_rate
             pnl_heading = 'Партнёрский расчёт (Net / P&L)'
             pnl_rows = [
                 ('🤝 Оборот партнёров (Net)', f"{fmt_money(pnl['partners_net_rub'])} ₽ · {fmt_rub(pnl['partners_stars'])} ⭐"),
                 ('📤 Доля партнёров', f"{fmt_money(pnl['partner_share_rub'])} ₽ · {fmt_rub(pnl['partner_share_stars'])} ⭐"),
                 ('💰 Твой итог до вывода', f"{fmt_money(pnl['owner_from_partners_rub'])} ₽ · {fmt_rub(pnl['owner_from_partners_stars'])} ⭐"),
+                ('≈ Эквивалент с учётом ⭐', f"~{fmt_rub(round(owner_partner_eq))} ₽"),
                 ('🧾 Долг к выплате (всего)', f"{fmt_money(pnl['all_due_rub'])} ₽ · {fmt_rub(pnl['all_due_stars'])} ⭐"),
             ]
         if pnl['all_hold_stars']:
@@ -766,7 +770,8 @@ async def audience_health_screen(call: CallbackQuery, db: Database):
         for key, label in depth_labels
     ]
     note = ('Блокировки фиксируются мгновенно по событию Telegram (my_chat_member) и при ошибках доставки пушей/рассылок. '
-            'Сумма «Бросили оплату» считается по максимальному неоплаченному заказу каждого доступного пользователя.')
+            'Сумма «Бросили оплату» считается по максимальному неоплаченному заказу каждого доступного пользователя '
+            '(с учётом курса ⭐ и комиссий платёжек).')
 
     def _blk(title: str, rows_data: list[tuple[str, str]]) -> str:
         return f'<b>{title}</b>\n' + '\n'.join(f'{k} · <b>{v}</b>' for k, v in rows_data)
@@ -797,39 +802,69 @@ async def audience_health_screen(call: CallbackQuery, db: Database):
     await screen(call, text, reply_markup=kb(*rows), rich_html=rich)
 
 
-@router.callback_query(F.data.regexp(r'^adm:statsfin:(1|7|30|all):(all|owner|partner)$'))
-async def stats_finance_menu(call: CallbackQuery, db: Database):
-    await call.answer()
-    _, _, period, source = call.data.split(':')
+async def _render_stats_finance(call: CallbackQuery, db: Database, period: str, source: str, *, notice: str = ''):
     days = period_days(period)
-    pnl, unit = await asyncio.gather(
+    pnl, unit, p_cfg = await asyncio.gather(
         owner_pnl_summary(db, days),
         cohort_unit_economics(db, days, source=source),
+        partner_settings(db),
     )
     star_rub = pnl['star_usd'] * pnl['usd_rub']
+    cash_eq = pnl['cash_net_rub'] + pnl['cash_stars'] * star_rub
+    fx_src = fx_source_label(p_cfg['partner_usd_rub_mode'], p_cfg['partner_usd_rub_source'])
+    fx_updated = f" · {short_date(p_cfg['partner_usd_rub_updated_at'])}" if p_cfg['partner_usd_rub_updated_at'] else ''
     pay_report_cb = f'adm:payreport:{period}' if source == 'all' else f'adm:payreport:{period}:{source}'
     rows_data = [
         ('Когорта (старт в период)', fmt_rub(unit['users'])),
         ('Покупатели когорты', fmt_rub(unit['buyers'])),
         ('Доход когорты (расчётный)', _fmt_rub_opt(unit['net_income_rub'])),
         ('ARPU / ARPPU', f"{_fmt_rub_opt(unit['arpu'])} / {_fmt_rub_opt(unit['arppu'])}"),
-        ('Курс Stars в настройках', f"${pnl['star_usd']} × {pnl['usd_rub']} ₽ = {fmt_money(star_rub)} ₽"),
-        ('Вся касса Net (период)', f"{fmt_money(pnl['cash_net_rub'])} ₽ · {fmt_rub(pnl['cash_stars'])} ⭐"),
+        ('Курс Stars', f"${pnl['star_usd']:g} × {pnl['usd_rub']:g} ₽ = {fmt_money(star_rub)} ₽/⭐"),
+        ('Источник курса ₽/$', f"{fx_src}{fx_updated}"),
+        ('Вся касса Net (период)', f"{fmt_money(pnl['cash_net_rub'])} ₽ · {fmt_rub(pnl['cash_stars'])} ⭐ (≈ {fmt_rub(round(cash_eq))} ₽)"),
         ('Долг партнёрам (всего)', f"{fmt_money(pnl['all_debt_rub'])} ₽ · {fmt_rub(pnl['all_debt_stars'])} ⭐"),
     ]
-    text = (f'<b>💰 Финансы · {REPORT_PERIODS[period]}</b>\n\n'
+    note = ('Выплата Stars на Fragment — $0,013/⭐ в TON после 21 дн. холда (без учёта спреда/комиссии при выводе TON→₽). '
+            'Доход показан до расходов на инфраструктуру, рекламу и вывод.')
+    head = f'<b>💰 Финансы · {REPORT_PERIODS[period]}</b>'
+    if notice:
+        head += f'\n\n{notice}'
+    text = (f'{head}\n\n'
             + '\n'.join(f'{k} · <b>{esc(str(v))}</b>' for k, v in rows_data)
-            + '\n\n<i>Доход расчётный (после комиссий и партнёрских долей), до расходов на инфраструктуру, '
-              'рекламу, привлечение и вывод.</i>')
+            + f'\n\n<i>{note}</i>')
     buttons = [
+        (cb('🔄 Обновить курс ЦБ', f'adm:fxsync:{period}:{source}'),
+         cb('✏️ Курс ₽/$', 'adm:prt:cfg:partner_usd_rub')),
         (cb('💳 Первые и повторные оплаты', pay_report_cb),),
         (cb('🤝 Сверка партнёров', f'adm:prt:report:{period}'), cb('⭐ Аналитика Stars', f'adm:stars:an:{period}')),
     ]
     if source in ('all', 'owner'):
         buttons.append((cb('💎 Доход по источникам', f'adm:traffic:{period}:0:-:0'),))
     buttons.append((cb('‹ Аналитика', f'adm:stats:{period}:{source}'),))
+    rich_head = f'<h2>💰 Финансы · {REPORT_PERIODS[period]}</h2>' + (f'<p>{notice}</p>' if notice else '')
     await screen(call, text, reply_markup=kb(*buttons),
-                 rich_html=f'<h2>💰 Финансы · {REPORT_PERIODS[period]}</h2>' + rich_table(rows_data))
+                 rich_html=rich_head + rich_table(rows_data) + f'<footer>{note}</footer>')
+
+
+@router.callback_query(F.data.regexp(r'^adm:statsfin:(1|7|30|all):(all|owner|partner)$'))
+async def stats_finance_menu(call: CallbackQuery, db: Database):
+    await call.answer()
+    _, _, period, source = call.data.split(':')
+    await _render_stats_finance(call, db, period, source)
+
+
+@router.callback_query(F.data.regexp(r'^adm:fxsync:(1|7|30|all):(all|owner|partner)$'))
+async def stats_finance_fx_sync(call: CallbackQuery, db: Database):
+    _, _, period, source = call.data.split(':')
+    ok, rate, reason = await sync_cbr_usd_rub(db, force=True)
+    if ok and rate is not None:
+        rates = await revenue_rates(db)
+        await call.answer(f'Курс обновлён по ЦБ РФ: {rate:.2f} ₽/$')
+        notice = f'✅ Курс обновлён по ЦБ РФ: <b>{fmt_money(rate)} ₽/$</b> (1 ⭐ ≈ {fmt_money(rate * rates["star_usd"])} ₽).'
+    else:
+        await call.answer('ЦБ РФ временно недоступен, оставлен текущий курс.', show_alert=True)
+        notice = f'⚠️ Не удалось получить курс ЦБ РФ ({esc(reason)}), сохранён текущий.'
+    await _render_stats_finance(call, db, period, source, notice=notice)
 
 
 @router.callback_query(F.data.regexp(r'^adm:statsfunnel:(1|7|30|all):(all|owner|partner)$'))
@@ -988,7 +1023,8 @@ async def campaign_report(call: CallbackQuery, db: Database):
         tot_orders = sum(int(r['orders'] or 0) for r in metrics)
         tot_stars = sum(int(r['stars'] or 0) for r in metrics)
         tot_rub = sum(float(r['rub'] or 0) for r in metrics)
-        tot_eq = tot_rub + tot_stars * star_rub
+        tot_rub_net = sum(float(r.get('rub_net') if r.get('rub_net') is not None else r['rub'] or 0) for r in metrics)
+        tot_eq = tot_rub_net + tot_stars * star_rub
         tot_rows = [
             ('Получатели (сумма)', fmt_rub(tot_sent)),
             ('Нажали (CTR)', f'{fmt_rub(tot_clicked)} · {conversion(tot_clicked, tot_sent)}'),
@@ -1004,7 +1040,8 @@ async def campaign_report(call: CallbackQuery, db: Database):
         click_rate = conversion(row['clicked'], row['sent'])
         buyer_rate = conversion(row['buyers'], row['clicked'])
         send_cr = conversion(row['buyers'], row['sent'])
-        eq_rub = float(row['rub'] or 0) + int(row['stars'] or 0) * star_rub
+        row_rub_net = float(row.get('rub_net') if row.get('rub_net') is not None else row['rub'] or 0)
+        eq_rub = row_rub_net + int(row['stars'] or 0) * star_rub
         per_100 = f'~{fmt_money(eq_rub * 100 / row["sent"])} ₽' if row['sent'] else '—'
         revenue = f"{fmt_rub(row['stars'])} ⭐ · {fmt_rub(row['rub'])} ₽"
         text += (f"\n\n<b>{label}</b>\n"

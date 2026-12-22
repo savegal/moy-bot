@@ -62,6 +62,12 @@ def _fmt_stars(val: int | None) -> str:
     return f'{fmt_rub(val)} ⭐' if val is not None else '—'
 
 
+def _fmt_usd(val: float | None) -> str:
+    if val is None:
+        return '—'
+    return f'${val:,.2f}'.replace(',', ' ')
+
+
 def _fmt_pct(val: float | None) -> str:
     return f'{val:.1f}%'.replace('.', ',') if val is not None else '—'
 
@@ -911,7 +917,8 @@ async def stars_analytics_all(call: CallbackQuery, db: Database, stars_receivers
         ('Оплат', fmt_rub(summary['paid_orders'])),
         ('Уник. покупателей', fmt_rub(summary['unique_buyers'])),
         ('Stars (Gross)', f"{fmt_rub(summary['gross_stars'])} ⭐"),
-        ('≈ Эквивалент', f"~{fmt_money(summary['approx_rub'])} ₽"),
+        ('≈ Эквивалент', f"~{fmt_money(summary['approx_rub'])} ₽ ({_fmt_usd(summary['approx_usd'])})"),
+        ('Курс оценки', f"${summary['star_usd']:g} × {summary['usd_rub']:g} ₽ = {fmt_money(summary['star_rub'])} ₽/⭐"),
         ('Ср. чек', f"{fmt_money(summary['avg_check_stars'])} ⭐" if summary['avg_check_stars'] is not None else '—'),
         ('Счетов / конверсия', f"{fmt_rub(summary['issued_invoices'])} · {_fmt_pct(summary['invoice_conversion'])}"),
         ('Возвраты', f"{fmt_rub(summary['refunded_orders'])} · {fmt_rub(summary['refunded_stars'])} ⭐"),
@@ -937,7 +944,11 @@ async def stars_analytics_all(call: CallbackQuery, db: Database, stars_receivers
         rec_rows.append((cb(f"📈 @{rec['username']}", f"adm:stars:anb:{rec['bot_id']}:{period}"),))
     if len(receivers) > per_page:
         lines.append(f'\n<i>Страница {page + 1} из {total_pages} (всего касс: {len(receivers)})</i>')
-    lines.extend(['', '<i>Конверсия считается по когорте счетов, созданных за выбранный период.</i>'])
+    stars_note = (
+        'Конверсия считается по когорте счетов, созданных за период. '
+        'Оценка Stars — по тарифу Fragment ($0,013/⭐ в TON после 21 дн. холда, без учёта спреда при выводе TON→₽).'
+    )
+    lines.extend(['', f'<i>{stars_note}</i>'])
     period_btns = tuple(
         cb(lbl, f'adm:stars:an:{key}', style='primary' if key == period else None)
         for key, lbl in STARS_PERIODS.items()
@@ -946,8 +957,9 @@ async def stars_analytics_all(call: CallbackQuery, db: Database, stars_receivers
     rows = [period_btns, *rec_rows]
     if nav:
         rows.append(tuple(nav))
-    rows.append((cb('🔄 Обновить', f'adm:stars:an:{period}:{page}'), cb('‹ К кассам', 'adm:stars')))
-    rich = f'<h2>📊 Аналитика Stars · {STARS_PERIODS[period]}</h2>' + rich_table(table_rows)
+    rows.append((cb('🔄 Обновить', f'adm:stars:an:{period}:{page}'), cb('💱 Курс в Финансах', f'adm:statsfin:{period}:all')))
+    rows.append((cb('‹ К кассам', 'adm:stars'),))
+    rich = f'<h2>📊 Аналитика Stars · {STARS_PERIODS[period]}</h2>' + rich_table(table_rows) + f'<footer>{stars_note}</footer>'
     await screen(call, '\n'.join(lines), reply_markup=kb(*rows), rich_html=rich)
 
 
@@ -966,7 +978,8 @@ async def stars_analytics_one(call: CallbackQuery, db: Database, stars_receivers
         ('Оплат', fmt_rub(m['paid_orders'])),
         ('Уник. покупателей', fmt_rub(m['unique_buyers'])),
         ('Stars (Gross)', f"{fmt_rub(m['gross_stars'])} ⭐"),
-        ('≈ Эквивалент', f"~{fmt_money(m['approx_rub'])} ₽"),
+        ('≈ Эквивалент', f"~{fmt_money(m['approx_rub'])} ₽ ({_fmt_usd(m['approx_usd'])})"),
+        ('Курс оценки', f"${m['star_usd']:g} × {m['usd_rub']:g} ₽ = {fmt_money(m['star_rub'])} ₽/⭐"),
         ('Ср. чек', f"{fmt_money(m['avg_check_stars'])} ⭐" if m['avg_check_stars'] is not None else '—'),
         ('Счета / конверсия', f"{fmt_rub(m['issued_invoices'])} · {_fmt_pct(m['invoice_conversion'])}"),
         ('Возвраты', f"{fmt_rub(m['refunded_orders'])} · {fmt_rub(m['refunded_stars'])} ⭐"),

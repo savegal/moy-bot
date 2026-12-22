@@ -490,7 +490,10 @@ DEFAULT_SETTINGS = {
     'partner_stars_hold_days': '21',
     'partner_min_payout_rub': '5000',
     'partner_star_usd': '0.013',
-    'partner_usd_rub': '90',
+    'partner_usd_rub': '83.21',
+    'partner_usd_rub_mode': 'auto',
+    'partner_usd_rub_updated_at': '',
+    'partner_usd_rub_source': 'default',
     'purchase_alerts_enabled': '1',
 }
 
@@ -2385,6 +2388,7 @@ async def partner_settings(db: Database) -> dict[str, str]:
         'partners_visible', 'partner_sbp_fee_pct', 'partner_merchant001_fee_pct',
         'partner_merchant001_hold_days', 'partner_crypto_fee_pct', 'partner_stars_hold_days',
         'partner_min_payout_rub', 'partner_star_usd', 'partner_usd_rub',
+        'partner_usd_rub_mode', 'partner_usd_rub_updated_at', 'partner_usd_rub_source',
     )
     slots = ','.join('?' for _ in keys)
     rows = await db.read(f'SELECT key,value FROM settings WHERE key IN ({slots})', keys, many=True)

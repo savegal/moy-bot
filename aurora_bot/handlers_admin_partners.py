@@ -20,6 +20,7 @@ from .analytics import (
     partners_report,
 )
 from .db import DEFAULT_SETTINGS, Database, now, partner_settings, partners_visible
+from .fx import fx_source_label, sync_cbr_usd_rub
 from .handlers_partner import _conversion, _period_days, _stars_usd_text, _usd_from_str, partner_approve_rows
 from .ui import cb, display_date, esc, fmt_money, fmt_rub, kb, link, rich_table
 
@@ -279,7 +280,7 @@ async def _render_partner_card(target: Message | CallbackQuery, db: Database, pa
     if not partner:
         return
     cfg = await partner_settings(db)
-    star_usd = _usd_from_str(cfg, 'partner_star_usd', 0.013)
+    star_usd = _usd_from_str(cfg, 'partner_star_usd', float(DEFAULT_SETTINGS['partner_star_usd']))
     stats = await partner_dashboard_stats(db, partner_id, _period_days(period))
     bal = await partner_balance(db, partner_id)
     channels = await partner_channels_list(db, partner_id)
@@ -532,8 +533,8 @@ async def _commit_payout(target: Message | CallbackQuery, bot: Bot, db: Database
             await target.answer('Проверьте сумму выплаты.', show_alert=True)
         return await screen(target, '❌ Укажите положительную сумму в ₽ и/или ⭐.', reply_markup=back)
     cfg = await partner_settings(db)
-    star_usd = _usd_from_str(cfg, 'partner_star_usd', 0.013)
-    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', 90.0)
+    star_usd = _usd_from_str(cfg, 'partner_star_usd', float(DEFAULT_SETTINGS['partner_star_usd']))
+    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', float(DEFAULT_SETTINGS['partner_usd_rub']))
     usd_eq = round(rub / usd_rub + stars * star_usd, 2)
     timestamp = now()
 
@@ -833,15 +834,12 @@ async def partner_pnl_report_cb(call: CallbackQuery, db: Database):
     await screen(call, text, reply_markup=kb(*buttons), rich_html=rich)
 
 
-@partner_admin_router.callback_query(F.data == 'adm:prt:settings')
-@partner_admin_router.callback_query(F.data.regexp(r'^adm:prt:vis:[01]$'))
-async def partner_settings_screen(call: CallbackQuery, db: Database):
-    if call.data.startswith('adm:prt:vis:'):
-        val = call.data.rsplit(':', 1)[1]
-        await db.set_setting('partners_visible', val)
-        await db.audit(call.from_user.id, 'partner_setting', f'partners_visible={val}')
+async def _render_partner_settings(call: CallbackQuery, db: Database, *, notice: str = ''):
     cfg = await partner_settings(db)
     visible = cfg['partners_visible'] == '1'
+    fx_src = fx_source_label(cfg['partner_usd_rub_mode'], cfg['partner_usd_rub_source'])
+    star_usd = _usd_from_str(cfg, 'partner_star_usd', float(DEFAULT_SETTINGS['partner_star_usd']))
+    usd_rub = _usd_from_str(cfg, 'partner_usd_rub', float(DEFAULT_SETTINGS['partner_usd_rub']))
     facts = [
         ('Кнопка «Сотрудничество»', 'Видна в Профиле и Помощи' if visible else 'Скрыта'),
         ('Расчётная комиссия CactusPay и 2328', f"{cfg['partner_sbp_fee_pct']}%"),
@@ -850,17 +848,46 @@ async def partner_settings_screen(call: CallbackQuery, db: Database):
         ('Комиссия CryptoBot', f"{cfg['partner_crypto_fee_pct']}%"),
         ('Холд Telegram Stars', f"{cfg['partner_stars_hold_days']} дн."),
         ('Мин. запрос выплаты', f"{cfg['partner_min_payout_rub']} ₽"),
-        ('Оценка Stars / USD', f"${cfg['partner_star_usd']} · {cfg['partner_usd_rub']} ₽/$"),
+        ('Оценка Stars / USD', f"${star_usd:g} · {usd_rub:g} ₽/$ = {fmt_money(star_usd * usd_rub)} ₽/⭐ ({fx_src})"),
     ]
     rows = [
         (cb('👁 Скрыть «Сотрудничество»' if visible else '👁 Показать «Сотрудничество»',
             f'adm:prt:vis:{int(not visible)}', style='danger' if visible else 'success'),),
-        *((cb(label, f'adm:prt:cfg:{key}'),) for key, (label, *_) in PRT_SETTING_META.items()),
+        *((cb(label, f'adm:prt:cfg:{key}'),)
+          for key, (label, *_) in PRT_SETTING_META.items()
+          if key not in ('partner_star_usd', 'partner_usd_rub')),
+        (cb('⭐ Курс $/⭐', 'adm:prt:cfg:partner_star_usd'),
+         cb('💵 Курс ₽/$', 'adm:prt:cfg:partner_usd_rub')),
+        (cb('🔄 Обновить курс USD по ЦБ РФ', 'adm:prt:fxsync'),),
         (cb('◀️ Партнёры', 'adm:prt'),),
     ]
+    head = "<b>⚙️ Настройки партнёрки</b>" + (f"\n\n{notice}" if notice else '')
+    text = f"{head}\n\n" + "\n".join(f"{k} · <b>{esc(v)}</b>" for k, v in facts)
+    rich_head = "<h2>⚙️ Настройки партнёрки</h2>" + (f"<p>{notice}</p>" if notice else '')
+    await screen(call, text, reply_markup=kb(*rows), rich_html=rich_head + rich_table(facts))
+
+
+@partner_admin_router.callback_query(F.data == 'adm:prt:settings')
+@partner_admin_router.callback_query(F.data.regexp(r'^adm:prt:vis:[01]$'))
+async def partner_settings_screen(call: CallbackQuery, db: Database):
+    if call.data.startswith('adm:prt:vis:'):
+        val = call.data.rsplit(':', 1)[1]
+        await db.set_setting('partners_visible', val)
+        await db.audit(call.from_user.id, 'partner_setting', f'partners_visible={val}')
     await call.answer()
-    text = "<b>⚙️ Настройки партнёрки</b>\n\n" + "\n".join(f"{k} · <b>{esc(v)}</b>" for k, v in facts)
-    await screen(call, text, reply_markup=kb(*rows), rich_html="<h2>⚙️ Настройки партнёрки</h2>" + rich_table(facts))
+    await _render_partner_settings(call, db)
+
+
+@partner_admin_router.callback_query(F.data == 'adm:prt:fxsync')
+async def partner_fx_sync(call: CallbackQuery, db: Database):
+    ok, rate, reason = await sync_cbr_usd_rub(db, force=True)
+    if ok and rate is not None:
+        await call.answer(f'Курс обновлён по ЦБ РФ: {rate:.2f} ₽/$')
+        notice = f'✅ Курс USD обновлён по ЦБ РФ: <b>{fmt_money(rate)} ₽/$</b>.'
+    else:
+        await call.answer('ЦБ РФ временно недоступен, оставлен текущий курс.', show_alert=True)
+        notice = f'⚠️ Не удалось получить курс ЦБ РФ ({esc(reason)}), сохранён текущий.'
+    await _render_partner_settings(call, db, notice=notice)
 
 
 @partner_admin_router.callback_query(F.data.startswith('adm:prt:cfg:'))
@@ -900,7 +927,19 @@ async def partner_setting_save(message: Message, state: FSMContext, db: Database
             return await message.answer(f'Введите {"число" if is_float else "целое число"} от {low:g} до {high:g}.')
         value = f'{num:g}' if is_float else str(num)
     await db.set_setting(key, value)
+    extra_note = ''
+    if key == 'partner_usd_rub':
+        if raw == '-':
+            await db.set_setting('partner_usd_rub_mode', 'auto')
+            await db.set_setting('partner_usd_rub_source', 'default')
+            await db.set_setting('partner_usd_rub_updated_at', now())
+            extra_note = '\nАвтообновление по ЦБ РФ снова включено.'
+        else:
+            await db.set_setting('partner_usd_rub_mode', 'manual')
+            await db.set_setting('partner_usd_rub_source', 'manual')
+            await db.set_setting('partner_usd_rub_updated_at', now())
+            extra_note = '\nКурс зафиксирован вручную (автообновление ЦБ приостановлено; «-» вернёт авто).'
     await db.audit(message.from_user.id, 'partner_setting', f'{key}={value}')
     await state.clear()
-    await screen(message, f'✅ Сохранено: <b>{esc(label)}</b> = <code>{esc(value)}</code>',
+    await screen(message, f'✅ Сохранено: <b>{esc(label)}</b> = <code>{esc(value)}</code>{extra_note}',
                  reply_markup=form_nav('⚙️ Настройки партнёрки', 'adm:prt:settings'))

@@ -381,9 +381,11 @@ async def attribute_campaign_order(db: Database, order_id: str):
 
 
 async def campaign_summary(db: Database, days: int | None):
-    return await db.read("""WITH touches AS (
-        SELECT *, datetime(sent_at, ?) AS attribution_deadline
-        FROM campaign_touches WHERE sent_at>=?
+    rates = await revenue_rates(db)
+    net_expr = net_revenue_sql('o')
+    return await db.read(f"""WITH touches AS (
+        SELECT *, datetime(sent_at, :window) AS attribution_deadline
+        FROM campaign_touches WHERE sent_at>=:cutoff
     )
         SELECT c.campaign,
         COUNT(DISTINCT c.user_id) AS sent,
@@ -392,7 +394,8 @@ async def campaign_summary(db: Database, days: int | None):
             OR o.id IS NOT NULL) THEN c.user_id END) AS clicked,
         COUNT(DISTINCT o.user_id) AS buyers, COUNT(DISTINCT o.id) AS orders,
         COALESCE(SUM(CASE WHEN o.provider='stars' THEN o.amount_stars END),0) AS stars,
-        COALESCE(SUM(CASE WHEN o.provider!='stars' THEN o.amount_rub END),0) AS rub
+        COALESCE(SUM(CASE WHEN o.provider!='stars' THEN o.amount_rub END),0) AS rub,
+        COALESCE(SUM(CASE WHEN o.provider!='stars' THEN {net_expr} ELSE 0 END),0) AS rub_net
         FROM touches c
         LEFT JOIN campaign_orders a ON a.touch_id=c.id
         LEFT JOIN orders o ON o.id=a.order_id AND o.user_id=c.user_id
@@ -400,7 +403,7 @@ async def campaign_summary(db: Database, days: int | None):
           AND datetime(a.clicked_at) BETWEEN datetime(c.sent_at) AND c.attribution_deadline
           AND datetime(o.paid_at) BETWEEN datetime(a.clicked_at) AND c.attribution_deadline
         GROUP BY c.campaign""",
-        (f'+{CAMPAIGN_WINDOW_DAYS} days', report_cutoff(days)), many=True)
+        {'window': f'+{CAMPAIGN_WINDOW_DAYS} days', 'cutoff': report_cutoff(days), **rates}, many=True)
 
 
 async def checkout_summary(db: Database, days: int | None, *, source: str = 'all'):
@@ -673,11 +676,11 @@ async def partner_channels_list(db: Database, partner_id: int):
 async def revenue_rates(db: Database) -> dict[str, float]:
     cfg = {row['key']: row['value'] for row in await db.read(_partner_rate_settings_sql(), many=True)}
     return {
-        'sbp_fee': _float_cfg(cfg, 'partner_sbp_fee_pct', 14.0),
+        'sbp_fee': _float_cfg(cfg, 'partner_sbp_fee_pct', float(DEFAULT_SETTINGS['partner_sbp_fee_pct'])),
         'merchant001_fee': _float_cfg(cfg, 'partner_merchant001_fee_pct', float(DEFAULT_SETTINGS['partner_merchant001_fee_pct'])),
-        'crypto_fee': _float_cfg(cfg, 'partner_crypto_fee_pct', 3.0),
-        'star_usd': _float_cfg(cfg, 'partner_star_usd', 0.013),
-        'usd_rub': _float_cfg(cfg, 'partner_usd_rub', 90.0),
+        'crypto_fee': _float_cfg(cfg, 'partner_crypto_fee_pct', float(DEFAULT_SETTINGS['partner_crypto_fee_pct'])),
+        'star_usd': _float_cfg(cfg, 'partner_star_usd', float(DEFAULT_SETTINGS['partner_star_usd'])),
+        'usd_rub': _float_cfg(cfg, 'partner_usd_rub', float(DEFAULT_SETTINGS['partner_usd_rub'])),
     }
 
 
@@ -1619,10 +1622,12 @@ def via_greeting_sql(user_alias: str = 'u') -> str:
 async def audience_health_summary(db: Database, days: int | None = None, *, source: str = 'all') -> dict:
     """Summarize reachable vs blocked users, block sources, depth drop-off, and hot abandoners."""
     cutoff = report_cutoff(days)
+    rates = await revenue_rates(db)
+    net_expr = net_revenue_sql('o')
     blocked_expr = is_blocked_sql('u')
     via_expr = via_greeting_sql('u')
     where_parts = []
-    params: dict = {}
+    params: dict = {**rates}
     if days is not None:
         where_parts.append('COALESCE(u.first_start_at, u.created_at) >= :cutoff')
         params['cutoff'] = cutoff
@@ -1685,7 +1690,10 @@ async def audience_health_summary(db: Database, days: int | None = None, *, sour
             COALESCE(SUM(CASE WHEN via_greeting = 0 AND blocked = 1 THEN 1 ELSE 0 END), 0) AS direct_blocked,
             COALESCE((
                 SELECT SUM(max_rub) FROM (
-                    SELECT o.user_id, MAX(o.amount_rub) AS max_rub
+                    SELECT o.user_id,
+                           MAX(CASE WHEN o.provider='stars'
+                                    THEN ROUND(o.amount_stars * :star_usd * :usd_rub, 2)
+                                    ELSE {net_expr} END) AS max_rub
                     FROM orders o JOIN base b ON b.user_id=o.user_id
                     WHERE o.provider!='admin' AND o.status IN ('pending','expired','failed')
                       AND b.blocked = 0 AND b.is_buyer = 0
@@ -1733,7 +1741,7 @@ async def audience_health_summary(db: Database, days: int | None = None, *, sour
         'buyers_blocked': int(row.get('buyers_blocked') or 0),
         'never_bought_reachable': int(row.get('never_bought_reachable') or 0),
         'abandoners_reachable': int(row.get('abandoners_reachable') or 0),
-        'abandoners_rub': int(row.get('abandoners_rub') or 0),
+        'abandoners_rub': int(round(float(row.get('abandoners_rub') or 0))),
         'greeting_total': int(row.get('greeting_total') or 0),
         'greeting_blocked': int(row.get('greeting_blocked') or 0),
         'direct_total': int(row.get('direct_total') or 0),

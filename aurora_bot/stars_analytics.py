@@ -582,6 +582,8 @@ async def receiver_metrics(db: Database, bot_id: int | None = None, *, days: int
         'gross_stars': gross_stars,
         'avg_check_stars': round(gross_stars / paid_orders, 1) if paid_orders else None,
         'approx_rub': round(gross_stars * star_rub, 2),
+        'approx_usd': round(gross_stars * rates['star_usd'], 2),
+        'star_rub': round(star_rub, 4),
         'refunded_orders': int(refund_row.get('refunded_orders') or 0),
         'refunded_stars': int(refund_row.get('refunded_stars') or 0),
         'issued_invoices': issued,

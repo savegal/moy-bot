@@ -15,6 +15,7 @@ from aiogram.types import Update
 from aurora_bot.config import Config
 from aurora_bot.db import Database
 from aurora_bot.deployment import automatic_deployment_revision, notify_admins_of_deployment
+from aurora_bot.fx import sync_cbr_usd_rub
 from aurora_bot.service import Shop
 from aurora_bot.payments import Payments
 from aurora_bot.stars_receivers import StarsReceivers
@@ -123,6 +124,7 @@ async def main():
             ('payment_support', 15, retry_payment_support, bot, db, config),
             ('marketing', 30, dispatch_marketing, bot, db, shop, payments),
             ('stars', config.poll_seconds, reconcile_stars, bot, db, shop, stars_receivers),
+            ('fx_cbr', 12 * 3600, sync_cbr_usd_rub, db),
             ('welcome_approvals', 1, retry_welcome_approvals, bot, db),
             ('external', config.poll_seconds, reconcile_external, config, db, payments),
         ]
