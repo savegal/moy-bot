@@ -963,6 +963,7 @@ class StarsReceivers:
                     main_bot,
                     payment_bot_id=bot_id,
                     answer_bot=receiver_bot,
+                    config=config,
                 )
             except (sqlite3.Error, OSError) as exc:
                 raise RetryablePaymentError(type(exc).__name__) from None

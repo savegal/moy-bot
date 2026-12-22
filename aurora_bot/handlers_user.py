@@ -27,11 +27,11 @@ from .analytics import (
 from .config import Config
 from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, partners_visible, reviews_visible, in_seconds
 from .service import (
-    Shop, ShopError, RENEWAL_WINDOW_SECONDS, available_quick_promo, price_with_promo, promo_discount_label, tariff_delivery,
+    Shop, ShopError, StarsUnavailable, RENEWAL_WINDOW_SECONDS, available_quick_promo, price_with_promo, promo_discount_label, tariff_delivery,
     tariff_is_available, tariff_tier_kind, upgrade_settings,
 )
 from .experiments import record_layout_exposure, user_layout
-from .journey import callback_fields, campaign_tag, record_action, tracking_enabled
+from .journey import callback_fields, campaign_tag, record_action, tracking_enabled, interaction_ref, stamp
 from .payments import GatewayError, GatewayUnavailable, Payments
 from .access import AccessManager, validate_sale_channels
 from .greetings import WELCOME_CHAT_TYPES, WelcomeDelivery, greet_request, membership_changed
@@ -93,18 +93,28 @@ async def track_shop_interaction(handler, event, data):
             await state.clear()
     eligible = bool(user and not user.is_bot and user.id not in getattr(data.get('config'), 'admin_ids', ()))
     token = tracking_enabled.set(eligible)
+    ref = (f'callback:{user.id}:{event.id}' if user and isinstance(event, CallbackQuery)
+           else f'message:{user.id}:{event.message_id}' if user and getattr(event,'message_id',None) is not None else '')
+    ref_token = interaction_ref.set(ref)
+    # Stamp the intent before dispatch; write after the handler to avoid adding
+    # a SQLite write lock to the path before Telegram receives its screen/answer.
+    fields = callback_fields(event.data) if eligible and isinstance(event, CallbackQuery) else None
+    clicked_at = stamp()
     try:
-        if eligible and isinstance(event, CallbackQuery) and (fields := callback_fields(event.data)):
-            key, tid, provider, page, order_id = fields
-            await record_action(db, user.id, key, tariff_id=tid, provider=provider, page=page,
-                                order_id=order_id, dedup=f'callback:{event.id}')
         if user and not user.is_bot and not is_start:
             layout, experiment_id = await user_layout(db, user.id, eligible=eligible)
             with storefront_scope(layout, user.id, experiment_id=experiment_id):
                 return await handler(event, data)
         return await handler(event, data)
     finally:
-        tracking_enabled.reset(token)
+        try:
+            if fields:
+                key, tid, provider, page, order_id = fields
+                await record_action(db,user.id,key,tariff_id=tid,provider=provider,page=page,order_id=order_id,
+                                    dedup=f'{ref}:{key}:{tid}:{page}:{provider}',occurred_at=clicked_at)
+        finally:
+            interaction_ref.reset(ref_token)
+            tracking_enabled.reset(token)
 
 
 class UserInput(StatesGroup):
@@ -180,9 +190,11 @@ async def _finish_welcome(message: Message, db: Database, shop: Shop, config: Co
         project_name = await db.project_name()
         if deep_arg in ('agreement', 'terms', 'tos'):
             await send_text(message.answer, await terms_for_bot(db, project_name), await _help_back_markup(db))
+            await _track_view(db, message, 'agreement')
             return
         elif deep_arg in ('privacy', 'policy'):
             await send_text(message.answer, get_privacy_policy(project_name), await _help_back_markup(db))
+            await _track_view(db, message, 'privacy')
             return
     if existing:
         await refresh_project_menu(message, db, message.from_user.id, force=not deep_arg)
@@ -195,7 +207,7 @@ async def discover_channel(event, db: Database):
 
 
 @router.my_chat_member(F.chat.type == 'private')
-async def private_chat_member_changed(event, db: Database, event_update: Update | None = None):
+async def private_chat_member_changed(event, db: Database, event_update: Update | None = None, config: Config | None = None):
     chat = getattr(event, 'chat', None)
     user_id = getattr(chat, 'id', 0)
     if not user_id or isinstance(user_id, bool) or user_id <= 0:
@@ -203,12 +215,14 @@ async def private_chat_member_changed(event, db: Database, event_update: Update 
     status = getattr(getattr(event, 'new_chat_member', None), 'status', '')
     if status == 'kicked':
         await mark_permanent_delivery_block(db, user_id, source='my_chat_member')
-        await record_action(db, user_id, 'block', kind='lifecycle',
-                            dedup=f'member:{event_update.update_id}' if event_update is not None else None)
+        if config is None or user_id not in config.admin_ids:
+            await record_action(db, user_id, 'block', kind='lifecycle',
+                                dedup=f'member:{event_update.update_id}' if event_update is not None else None)
     elif status == 'member':
         await mark_user_unblocked(db, user_id)
-        await record_action(db, user_id, 'unblock', kind='lifecycle',
-                            dedup=f'member:{event_update.update_id}' if event_update is not None else None)
+        if config is None or user_id not in config.admin_ids:
+            await record_action(db, user_id, 'unblock', kind='lifecycle',
+                                dedup=f'member:{event_update.update_id}' if event_update is not None else None)
 
 
 @router.chat_join_request()
@@ -547,7 +561,9 @@ async def _render_tariff_view(call: CallbackQuery, shop: Shop, tid: int, *, is_p
         section['value'] += f'\n\n{note}'
         section['rich_html'] += rich_paragraphs(note)
     await send_section(call.message, section, markup=kb(*rows))
-    await _track_view(shop.db, call, 'preview' if is_preview else 'tariff', tid, rub=rub, stars=stars)
+    await _track_view(shop.db, call, 'preview' if is_preview else 'tariff', tid,
+                      rub=effective_upgrade['rub'] if effective_upgrade else rub,
+                      stars=effective_upgrade['stars'] if effective_upgrade else stars)
 
 
 @router.callback_query(F.data.regexp(r'^tariff:[0-9]{1,16}$'))
@@ -671,9 +687,9 @@ async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, 
     bank_provider = (payments.bank_checkout_provider
                      if payments and not is_micro and rub >= min_bank_rub
                      and (max_bank_rub is None or rub <= max_bank_rub) else None)
-    price = f'{fmt_rub(stars)} Stars'
+    price = f'{fmt_rub(stars)} Stars' if invoice_url or preview_markup is not None else ''
     if bank_provider or has_crypto:
-        price += f' или {fmt_rub(rub)} ₽'
+        price += (' или ' if price else '') + f'{fmt_rub(rub)} ₽'
     facts = [('Срок доступа', duration_phrase(order['duration_days'])), ('К оплате', price)]
     if credit_rub:
         facts.append(('Скидка после покупки' if fixed_upgrade else 'Зачтено', f'{fmt_rub(credit_rub)} ₽'))
@@ -703,7 +719,7 @@ async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, 
             disc_rub, disc_stars = price_with_promo(
                 rub, stars, quick_promo['discount'], int(quick_promo.get('discount_percent') or 0),
             )
-            if disc_stars < stars or ((bank_provider or has_crypto) and disc_rub < rub):
+            if (invoice_url and disc_stars < stars) or ((bank_provider or has_crypto) and disc_rub < rub):
                 rows.append((cb(
                     f"🎁 Применить скидку {promo_discount_label(quick_promo)}",
                     f"claim_pay:{order['tariff_id']}:{quick_promo['code']}",
@@ -724,8 +740,9 @@ async def _send_checkout_screen(target_msg: Message, db: Database, order: dict, 
         if order.get('user_id') and order.get('tariff_id') and tracking_enabled.get():
             try:
                 await record_screen_view(db, order['user_id'], 'checkout', order['tariff_id'],
-                                         order_id=order['id'], provider='stars' if invoice_url else '',
-                                         rub=order['amount_rub'], stars=order['amount_stars'])
+                                         order_id=order.get('id',''), provider='stars' if invoice_url else '',
+                                         rub=order['amount_rub'] if bank_provider or has_crypto else None,
+                                         stars=order['amount_stars'] if invoice_url else None, journey_only=not bool(invoice_url))
             except Exception as exc:
                 logger.warning('Checkout analytics failed: %s', type(exc).__name__)
 
@@ -735,6 +752,22 @@ async def _configured_support_url(db: Database) -> str:
         return ''
     support_url = (await db.setting('support_url') or {}).get('value', '').strip()
     return support_url if is_https_url(support_url) else ''
+
+
+def _has_external_checkout(payments, rub: int) -> bool:
+    if not payments or rub <= 0:
+        return False
+    return bool(payments.crypto_enabled or (payments.bank_checkout_provider
+        and rub>=getattr(payments,'bank_min_rub',1)
+        and (getattr(payments,'bank_max_rub',None) is None or rub<=payments.bank_max_rub)))
+
+
+def _checkout_quote(uid,tariff,rub,stars,code,*,kind='tariff'):
+    # Display only: no phantom external order is created until a provider is chosen.
+    channels,urls=tariff_delivery(tariff)
+    return dict(id='',user_id=uid,tariff_id=tariff['id'],title=tariff['title'],amount_rub=rub,
+                amount_stars=stars,promo_code=code,duration_days=tariff['duration_days'] if kind=='tariff' else 0,
+                channels=json.dumps(channels),delivery_urls=json.dumps(urls),order_kind=kind)
 
 
 async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Database, tariff_id: int, *,
@@ -754,20 +787,26 @@ async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Datab
         invoice_url, order = await _stars_invoice_for_order(
             bot, shop, db, order, stars_receivers=stars_receivers, config=config,
         )
-    except ShopError as exc:
+    except StarsUnavailable as exc:
+        # Retain the existing owner alert and still keep independent payment methods reachable.
         if config is not None and 'Приём Telegram Stars временно недоступен' in str(exc):
             from .alerts import safe_send
             for admin_id in config.admin_ids:
-                await safe_send(
-                    bot, admin_id,
-                    '⚠️ Покупатель не смог создать счёт Stars: нет доступной активной кассы '
-                    '(проверь статус и дневные лимиты в «Платежи → Telegram Stars»).',
-                )
+                await safe_send(bot,admin_id,'⚠️ Покупатель не смог создать счёт Stars: нет доступной активной кассы '
+                                '(проверь статус и дневные лимиты в «Платежи → Telegram Stars»).')
+        rub,stars,code=await shop.user_price(call.from_user.id,tariff)
+        if not _has_external_checkout(payments,rub):
+            await record_action(db,call.from_user.id,'checkout_unavailable',kind='lifecycle',tariff_id=tariff_id,provider='stars')
+            return await call.answer(str(exc)[:195],show_alert=True)
+        order=_checkout_quote(call.from_user.id,tariff,rub,stars,code)
+        invoice_url=''
+        await record_action(db,call.from_user.id,'checkout_unavailable',kind='lifecycle',tariff_id=tariff_id,provider='stars')
+    except ShopError as exc:
         return await call.answer(str(exc)[:195], show_alert=True)
     except Exception:
         logger.exception('Invoice link generation failed')
         return await call.answer('Сервис временно недоступен. Попробуй позже или открой /paysupport.', show_alert=True)
-    if not invoice_url:
+    if not invoice_url and not _has_external_checkout(payments,order['amount_rub']):
         return await call.answer('Счёт уже формируется. Попробуй ещё раз через секунду.', show_alert=True)
 
     await _record_tariff_interest(db, call.from_user.id, tariff_id)
@@ -808,12 +847,19 @@ async def upgrade_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Dat
         invoice_url, order = await _stars_invoice_for_order(
             bot, shop, db, order, stars_receivers=stars_receivers, config=config,
         )
+    except StarsUnavailable as exc:
+        rub,stars=offer['rub'],offer['stars']
+        if not _has_external_checkout(payments,rub):
+            return await call.answer(str(exc)[:195],show_alert=True)
+        order=_checkout_quote(call.from_user.id,offer['tariff'],rub,stars,'',kind='upgrade')
+        invoice_url=''
+        await record_action(db,call.from_user.id,'checkout_unavailable',kind='lifecycle',tariff_id=tariff_id,provider='stars')
     except ShopError as exc:
         return await call.answer(str(exc)[:195], show_alert=True)
     except Exception:
         logger.exception('Upgrade invoice generation failed')
         return await call.answer('Сервис временно недоступен. Попробуй позже или открой /paysupport.', show_alert=True)
-    if not invoice_url:
+    if not invoice_url and not _has_external_checkout(payments,order['amount_rub']):
         return await call.answer('Счёт уже формируется. Попробуй ещё раз через секунду.', show_alert=True)
 
     await call.answer()
@@ -968,7 +1014,7 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
         await record_invoice_shown(db, order['id'])
         if order.get('tariff_id'):
             await _track_view(db, call, 'checkout', order['tariff_id'], order_id=order['id'],
-                              provider=order['provider'], rub=order['amount_rub'], stars=order['amount_stars'],
+                              provider=order['provider'], rub=order['amount_rub'], stars=None,
                               journey_screen='invoice')
     finally:
         await remove_wait_msg()
@@ -1083,7 +1129,7 @@ async def old_checkout(call: CallbackQuery):
 
 
 async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_bot: Bot, *,
-                                     payment_bot_id: int = 0, answer_bot: Bot | None = None) -> None:
+                                     payment_bot_id: int = 0, answer_bot: Bot | None = None, config: Config | None = None) -> None:
     """Validate and answer a Stars pre_checkout_query scoped strictly to payment_bot_id."""
     deadline = monotonic() + 6.5
     bot_id = int(payment_bot_id)
@@ -1127,15 +1173,19 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
         acknowledged = False
     if ok and acknowledged is False:
         await shop.release_stars_checkout(query.invoice_payload, query.id)
-    if hasattr(shop, 'db') and re.fullmatch(r'[a-f0-9]{32}', query.invoice_payload or ''):
+    if (hasattr(shop, 'db') and (config is None or query.from_user.id not in config.admin_ids)
+            and re.fullmatch(r'[a-f0-9]{32}', query.invoice_payload or '')):
         await record_action(shop.db, query.from_user.id, 'precheckout' if ok and acknowledged else 'precheckout_rejected',
                             kind='lifecycle', provider='stars', order_id=query.invoice_payload,
                             dedup=f'precheckout:{bot_id}:{query.id}')
 
 
 @router.pre_checkout_query()
-async def before_checkout(query: PreCheckoutQuery, shop: Shop, bot: Bot):
-    await process_stars_pre_checkout(query, shop, bot, payment_bot_id=0)
+async def before_checkout(query: PreCheckoutQuery, shop: Shop, bot: Bot, config: Config | None = None):
+    if config is None:
+        await process_stars_pre_checkout(query, shop, bot, payment_bot_id=0)
+    else:
+        await process_stars_pre_checkout(query, shop, bot, payment_bot_id=0, config=config)
 
 
 async def _finalize_paid_tariff(bot: Bot | None, shop: Shop, config: Config | None,
@@ -1552,7 +1602,7 @@ async def refresh_invite(call: CallbackQuery, access: AccessManager, bot: Bot):
 
 @router.message(Command('promo'))
 @router.callback_query(F.data == 'promo')
-async def promo_start(target: Message | CallbackQuery, state: FSMContext):
+async def promo_start(target: Message | CallbackQuery, state: FSMContext, db: Database | None = None):
     await state.set_state(UserInput.promo)
     msg = target.message if hasattr(target, 'message') else target
     await msg.answer(
@@ -1562,6 +1612,8 @@ async def promo_start(target: Message | CallbackQuery, state: FSMContext):
     )
     if msg is not target:
         await target.answer()
+    if db is not None:
+        await _track_view(db, target, 'promo_form')
 
 
 @router.callback_query(F.data == 'claim_promo')
@@ -1708,6 +1760,7 @@ async def support_fallback(call: CallbackQuery, db: Database):
             'rich_html': '<h2>Служба поддержки</h2><p>Нажми кнопку ниже, чтобы написать администратору:</p>',
             'edit_rich': True,
         }, markup=kb(support_row), rich_markup=kb(support_row, (cb('‹ Назад', 'home'),)))
+        await _track_view(db, call, 'support')
     else:
         await call.answer('Контакт поддержки недоступен.', show_alert=True)
 
@@ -1812,7 +1865,7 @@ async def send_review_gallery(call: CallbackQuery, db: Database, index: int = 0,
                 await call.message.answer('Это фото сейчас недоступно. Можно открыть следующий отзыв.', reply_markup=markup)
                 delivered = True
     if delivered and not admin_preview:
-        await _track_view(db, call, 'reviews')
+        await _track_view(db, call, 'reviews', page=pos // REVIEW_PAGE_SIZE if gallery else pos)
     return delivered
 
 
@@ -1871,6 +1924,7 @@ async def partnership_handler(call: CallbackQuery, db: Database):
         rows.append([cb('◀️ Назад в Помощь', 'help_menu')])
         await call.answer()
         await call.message.answer(text, reply_markup=kb(*rows))
+        await _track_view(db, call, 'partnership')
         return
 
     await call.answer()
@@ -1880,6 +1934,7 @@ async def partnership_handler(call: CallbackQuery, db: Database):
         markup=kb(*rows) if rows else None,
         rich_markup=kb(*rows, (cb('‹ Назад', 'home'),)),
     )
+    await _track_view(db, call, 'partnership')
 
 
 # Legal Documents Handlers
@@ -1888,6 +1943,7 @@ async def agreement_callback(call: CallbackQuery, db: Database):
     project_name = await db.project_name()
     await call.answer()
     await send_text(call.message.answer, await terms_for_bot(db, project_name), await _help_back_markup(db))
+    await _track_view(db, call, 'agreement')
 
 
 @router.callback_query(F.data == 'doc:privacy')
@@ -1895,6 +1951,7 @@ async def privacy_callback(call: CallbackQuery, db: Database):
     project_name = await db.project_name()
     await call.answer()
     await send_text(call.message.answer, get_privacy_policy(project_name), await _help_back_markup(db))
+    await _track_view(db, call, 'privacy')
 
 
 @router.message(Command('agreement'))
@@ -1902,12 +1959,14 @@ async def privacy_callback(call: CallbackQuery, db: Database):
 async def agreement_cmd(message: Message, db: Database):
     project_name = await db.project_name()
     await send_text(message.answer, await terms_for_bot(db, project_name), await _help_back_markup(db))
+    await _track_view(db, message, 'agreement')
 
 
 @router.message(Command('privacy'))
 async def privacy_cmd(message: Message, db: Database):
     project_name = await db.project_name()
     await send_text(message.answer, get_privacy_policy(project_name), await _help_back_markup(db))
+    await _track_view(db, message, 'privacy')
 
 
 # --- Info ---
@@ -1993,9 +2052,11 @@ async def refresh_stats_callback(call: CallbackQuery, shop: Shop, db: Database):
 
 
 @router.message(Command('paysupport'))
-async def payment_support(message: Message, state: FSMContext):
+async def payment_support(message: Message, state: FSMContext, db: Database | None = None):
     await state.set_state(UserInput.payment_support)
     await message.answer('🛟 Опиши вопрос об оплате одним сообщением. Чтобы выйти, отправь /cancel.')
+    if db is not None:
+        await _track_view(db, message, 'payment_support')
 
 
 @router.message(UserInput.payment_support)
@@ -2013,6 +2074,7 @@ async def submit_payment_support(message: Message, db: Database, config: Config,
 
     ticket = await db.atomic(save)
     await state.clear()
+    await record_action(db, user.id, 'support_submitted', kind='lifecycle')
     if await deliver_support_ticket(bot, db, config, ticket):
         await message.answer(f'Обращение №{ticket} отправлено администратору.')
     else:
@@ -2067,8 +2129,10 @@ async def promo_finish(message: Message, state: FSMContext, shop: Shop, db: Data
             f"Код <code>{esc(promo['code'])}</code>. Итоговая цена указана в карточках товаров.",
             reply_markup=kb((cb('✨ Каталог со скидкой', 'catalog', style='primary'),))
         )
+        await record_action(db, message.from_user.id, 'promo_applied', kind='lifecycle')
     except ShopError as exc:
         await message.answer(esc(exc) + '\nПопробуй другой код или введи /cancel.')
+        await record_action(db, message.from_user.id, 'promo_rejected', kind='lifecycle')
 
 
 @router.chat_member()

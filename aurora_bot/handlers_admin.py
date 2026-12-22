@@ -4795,7 +4795,8 @@ async def _grant_access(db,shop,bot,uid,tariff_id,days,actor):
     ids, _ = tariff_delivery(tariff)
     if ids:
         await validate_sale_channels(bot,ids)
-    await db.register(uid)
+    if not await db.read('SELECT 1 FROM users WHERE user_id=?',(uid,)):
+        await db.register(uid)
     order=await shop.create_order(uid,tariff_id,'admin',duration_days=days)
     await shop.settle(order['id'],'admin')
     await db.audit(actor,'grant_access',f"{order['id']}:{days}")

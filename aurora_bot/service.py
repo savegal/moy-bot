@@ -28,6 +28,10 @@ class ShopError(ValueError):
     pass
 
 
+class StarsUnavailable(ShopError):
+    """No eligible Stars receiver for a new invoice; other providers may still work."""
+
+
 def channels_of(value: str) -> list[int]:
     result: list[int] = []
     for part in value.replace('\n', ',').split(','):
@@ -425,16 +429,24 @@ def _current_stars_mode_con(con: sqlite3.Connection) -> str:
     return mode if mode in ('single', 'round_robin') else 'single'
 
 
-def _is_unsent_main_stars_draft(existing, active_mode: str) -> bool:
-    keys = existing.keys() if hasattr(existing, 'keys') else ()
-    bot_id = int(existing['payment_bot_id'] or 0) if 'payment_bot_id' in keys else 0
-    return (
-        ((bot_id == 0 and active_mode != 'main') or (bot_id > 0 and active_mode == 'main'))
-        and not existing['payment_url']
-        and not existing['invoice_sent_at']
-        and not existing['invoice_sending_at']
-        and not existing['checkout_id']
-    )
+def _is_unroutable_stars_draft(con, existing, active_mode: str) -> bool:
+    """Re-route only unused drafts; do not migrate issued or uncertain invoices."""
+    keys=existing.keys()
+    bot_id=int(existing['payment_bot_id'] or 0) if 'payment_bot_id' in keys else 0
+    if (existing['payment_url'] or existing['invoice_sent_at'] or existing['invoice_sending_at']
+            or existing['checkout_id'] or existing['invoice_failure_kind']=='uncertain'):
+        return False
+    if bot_id==0:
+        return active_mode!='main'
+    if active_mode=='main':
+        return True
+    rec=con.execute("SELECT status,configured,rr_enabled FROM stars_receivers WHERE bot_id=?",(bot_id,)).fetchone()
+    if not rec or rec['status']!='active' or not rec['configured']:
+        return True
+    if active_mode=='round_robin':
+        return not rec['rr_enabled']
+    selected=con.execute("SELECT value FROM settings WHERE key='stars_selected_bot_id'").fetchone()
+    return not selected or selected['value']!=str(bot_id)
 
 
 def _receiver_cap_fits_con(con: sqlite3.Connection, receiver, add_stars: int, timestamp: str) -> bool:
@@ -489,7 +501,7 @@ def _select_stars_receiver_con(con: sqlite3.Connection, amount_stars: int, times
             ).fetchone()
             if rec and _receiver_cap_fits_con(con, rec, amount_stars, timestamp):
                 return selected_id
-        raise ShopError('Приём Telegram Stars временно недоступен. Попробуй позже или напиши в поддержку.')
+        raise StarsUnavailable('Приём Telegram Stars временно недоступен. Попробуй позже или напиши в поддержку.')
 
     # Round-robin across active, configured receivers opted into the RR pool.
     candidates = con.execute(
@@ -510,7 +522,7 @@ def _select_stars_receiver_con(con: sqlite3.Connection, amount_stars: int, times
                     (str(chosen),),
                 )
                 return chosen
-    raise ShopError('Нет доступной кассы Telegram Stars в пределах дневного лимита. Попробуй позже или напиши в поддержку.')
+    raise StarsUnavailable('Нет доступной кассы Telegram Stars в пределах дневного лимита. Попробуй позже или напиши в поддержку.')
 
 
 def _insert_order_con(con: sqlite3.Connection, *, order_id: str, user_id: int, tariff_id: int | None,
@@ -715,7 +727,7 @@ class Shop:
                   AND o.refund_requested_at IS NULL AND (o.checkout_id='' OR o.checkout_until>?)
                 ORDER BY o.created_at DESC,o.rowid DESC LIMIT 1""", (touch_id, provider, timestamp, timestamp)).fetchone()
             if existing:
-                if provider == 'stars' and _is_unsent_main_stars_draft(existing, _current_stars_mode_con(con)):
+                if provider == 'stars' and _is_unroutable_stars_draft(con, existing, _current_stars_mode_con(con)):
                     con.execute("UPDATE orders SET status='expired' WHERE id=? AND status='pending' AND checkout_id=''",
                                 (existing['id'],))
                 else:
@@ -780,7 +792,7 @@ class Shop:
                             raise ShopError(PAYMENT_IN_PROGRESS)
                         return dict(existing)
                 for existing in pending:
-                    if _is_unsent_main_stars_draft(existing, active_mode):
+                    if _is_unroutable_stars_draft(con, existing, active_mode):
                         continue
                     if (not existing['checkout_id'] and matches_delivery(existing, tariff, channels, urls)
                         and existing['amount_stars'] == stars and existing['amount_rub'] == rub
@@ -829,7 +841,7 @@ class Shop:
                             raise ShopError(PAYMENT_IN_PROGRESS)
                         return dict(existing)
                 for existing in pending:
-                    if _is_unsent_main_stars_draft(existing, active_mode):
+                    if _is_unroutable_stars_draft(con, existing, active_mode):
                         continue
                     if (not existing['checkout_id'] and matches_delivery(existing, tariff, channels, urls)
                         and existing['amount_rub'] == rub and existing['amount_stars'] == stars

@@ -40,7 +40,7 @@ from aurora_bot.handlers_admin_stars import (
     stars_toggle_rr_card,
     stars_transactions_page,
 )
-from aurora_bot.handlers_user import _stars_invoice_for_order, before_checkout, successful_stars
+from aurora_bot.handlers_user import _stars_invoice_for_order, before_checkout, successful_stars, _open_pay_options
 from aurora_bot.payments import Payments
 from aurora_bot.server import make_app
 from aurora_bot.service import Shop, ShopError
@@ -206,6 +206,34 @@ class StarsReceiverLifecycleTests(StarsReceiversTestBase):
             await self.shop.create_order(303, 1, 'stars')
         await self.receivers.set_status(REC1_ID, 'archived', actor_id=99)
         self.assertEqual((await self.shop.create_order(303, 1, 'stars'))['payment_bot_id'], 0)
+
+    async def test_unissued_draft_reassigned_when_receiver_paused(self):
+        await self.receivers.connect_receiver(REC1_TOKEN,actor_id=99)
+        await self.receivers.set_status(REC1_ID,'active',actor_id=99)
+        draft=await self.shop.create_order(101,1,'stars')
+        await self.receivers.connect_receiver(REC2_TOKEN,actor_id=99)
+        await self.receivers.set_status(REC2_ID,'active',actor_id=99)
+        await self.receivers.set_status(REC1_ID,'paused',actor_id=99)
+        await self.receivers.set_routing_mode('single',selected_bot_id=REC2_ID,actor_id=99)
+        fresh=await self.shop.create_order(101,1,'stars')
+        self.assertNotEqual(fresh['id'],draft['id'])
+        self.assertEqual(fresh['payment_bot_id'],REC2_ID)
+        self.assertEqual((await self.shop.order(draft['id']))['status'],'expired')
+
+    async def test_external_methods_remain_reachable_without_stars_receiver(self):
+        await self.receivers.connect_receiver(REC1_TOKEN,actor_id=99)  # reserve
+        pay=NS(crypto_enabled=True,bank_checkout_provider=None,bank_min_rub=1,bank_max_rub=None)
+        call=self._call('pay_options:1',uid=101)
+        with patch('aurora_bot.handlers_user.send_section',new_callable=AsyncMock) as send:
+            await _open_pay_options(call,self.main_bot,self.shop,self.db,1,payments=pay,stars_receivers=self.receivers)
+        send.assert_awaited_once()
+        markup=send.await_args.kwargs['markup']
+        self.assertTrue(any(b.callback_data=='ext_pay:cryptopay:1' for row in markup.inline_keyboard for b in row))
+        self.assertFalse(any(b.url and 't.me/$' in b.url for row in markup.inline_keyboard for b in row))
+        self.assertEqual((await self.db.read("SELECT COUNT(*) AS n FROM orders WHERE user_id=101",()))['n'],0)
+        event=await self.db.read("SELECT * FROM journey_events WHERE event_key='checkout' AND user_id=101")
+        self.assertIsNotNone(event)
+        self.assertIsNone(event['amount_stars'])
 
     async def test_connect_reserve_activate_pause_archive_and_secret_safety(self):
         log_buf: list[str] = []
