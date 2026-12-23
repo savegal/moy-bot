@@ -37,7 +37,10 @@ from .analytics import (
 from .stars_analytics import cohort_unit_economics
 from .stars_receivers import StarsReceiverError, StarsReceivers, admin_receiver_label
 from .config import Config
-from .db import DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, contacts_visible, help_visible, now, partner_settings, reviews_visible
+from .db import (
+    DEFAULT_PROJECT_NAME, DEFAULT_SETTINGS, Database, commercial_order_sql,
+    contacts_visible, help_visible, non_test_user_sql, now, partner_settings, reviews_visible,
+)
 from .experiments import EXPERIMENT_DAYS, VARIANTS, change_experiment
 from .fx import fx_source_label, sync_cbr_usd_rub
 from .media_export import SCREEN_TITLES, export_project_media
@@ -308,8 +311,8 @@ async def sales_summary(db: Database, days: int | None, *, source: str = 'all'):
         COUNT(DISTINCT user_id) AS buyers,
         COALESCE(SUM(CASE WHEN provider='stars' THEN amount_stars ELSE 0 END),0) AS stars,
         COALESCE(SUM(CASE WHEN provider!='stars' THEN amount_rub ELSE 0 END),0) AS rub,
-        (SELECT COUNT(*) FROM users WHERE created_at>=? {user_filter}) AS new_users
-        FROM orders WHERE status='paid' AND provider!='admin' AND refund_requested_at IS NULL AND paid_at>=? {source_filter}""",
+        (SELECT COUNT(*) FROM users u WHERE u.created_at>=? AND {non_test_user_sql('u')} {user_filter}) AS new_users
+        FROM orders o WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL AND o.paid_at>=? {source_filter}""",
         (cutoff, cutoff))
 
 
@@ -2118,6 +2121,8 @@ async def views_payments_report(call: CallbackQuery, db: Database):
 
 
 AUDIT_ACTIONS = {
+    'user_test_flag': 'Пометка тестового аккаунта',
+    'order_test_flag': 'Пометка тестового заказа',
     'tariff_delivery_replaced': 'Замена канала или ссылки в товаре',
     'cactus_credit_recorded': 'Сверено зачисление CactusPay',
     'traffic_invite_created': 'Создана именная ссылка',
@@ -4025,8 +4030,26 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
     if order['provider'] not in ('admin', 'manual', 'stars') and order['status'] in ('pending', 'expired', 'paid'):
         if order['external_id'] and (order['status'] != 'paid' or order['refund_requested_at']):
             rows.append((cb('🔄 Сверить платёж', f'adm:recheck:{order_id}', style='primary'),))
+    if order.get('is_test'):
+        text = f"<b>🧪 ТЕСТОВЫЙ ЗАКАЗ</b>\n" + text
+    rows.append((cb('✅ Снять «тестовый»', f'adm:otest:{order_id}:0') if order.get('is_test')
+                 else cb('🧪 Пометить тестовым', f'adm:otest:{order_id}:1'),))
     rows.extend((links, (cb('◀️ Заказы', 'adm:orders'), cb('⚠️ Что проверить', 'adm:issues'))))
     await screen(target, text, reply_markup=kb(*rows))
+
+
+@router.callback_query(F.data.regexp(r'^adm:otest:[a-f0-9]{32}:[01]$'))
+async def toggle_order_test_flag(call: CallbackQuery, shop: Shop, db: Database):
+    _, _, order_id, raw_flag = call.data.split(':')
+    flag = int(raw_flag)
+    order = await shop.order(order_id)
+    if not order:
+        return await call.answer('Заказ не найден.', show_alert=True)
+    await db.execute('UPDATE orders SET is_test=? WHERE id=?', (flag, order_id))
+    await db.audit(call.from_user.id, 'order_test_flag', f'{order_id}:{flag}')
+    await call.answer('Помечен как тестовый.' if flag else 'Пометка теста снята.')
+    updated = await shop.order(order_id)
+    await order_details(call, db, updated or {**order, 'is_test': flag})
 
 
 @router.callback_query(F.data.regexp(r'^adm:order:[a-f0-9]{32}$'))
@@ -4503,7 +4526,8 @@ async def user_details(target: Message | CallbackQuery, db: Database, user: dict
     else:
         delivery_status = '🟢 Доступен'
 
-    text = (f"👤 <b>{esc(user['name'][:100]) or 'Пользователь'}</b>\n"
+    test_badge = '\n🧪 <b>ТЕСТОВЫЙ АККАУНТ</b> (исключён из аналитики)' if user.get('is_test') else ''
+    text = (f"👤 <b>{esc(user['name'][:100]) or 'Пользователь'}</b>{test_badge}\n"
             f"ID <code>{uid}</code> · {username}\n"
             f"Доставка · <b>{delivery_status}</b>\n"
             f"Регистрация {short_date(user['created_at'])}\n"
@@ -4517,12 +4541,42 @@ async def user_details(target: Message | CallbackQuery, db: Database, user: dict
             f"LTV по рублёвому прайсу <b>{fmt_rub(counts['ltv'])} ₽</b>{last_order_line}")
     rows = [(cb(f"#{purchase['id']} · {purchase['title'][:38]}", f"adm:purchase:{purchase['id']}"),)
             for purchase in purchases]
+    test_row = (
+        (cb('✅ Снять «тестовый»', f'adm:utest:{uid}:0'),)
+        if user.get('is_test')
+        else (cb('🧪 Тестовый аккаунт', f'adm:utest:{uid}:1'), cb('🧪 + прошлые заказы', f'adm:utest:{uid}:all'))
+    )
     rows.extend((*partner_row_btn,
+                 test_row,
                  (cb('💳 Все заказы', f'adm:uorders:{uid}:0'),
                   cb('➕ Выдать доступ', f'adm:give:{uid}', style='success')),
                  (cb('🧭 История действий', f'adm:juser:{uid}:0'), cb('🔑 Все доступы', f'adm:uaccess:{uid}:0')),
                  (cb('🔄 Обновить', f'adm:user:{uid}'), cb('◀️ Пользователи', back_cb))))
     await screen(target, text, reply_markup=kb(*rows))
+
+
+@router.callback_query(F.data.regexp(r'^adm:utest:[0-9]{1,16}:(?:0|1|all)$'))
+async def toggle_user_test_flag(call: CallbackQuery, db: Database):
+    _, _, raw_uid, mode = call.data.split(':')
+    uid = int(raw_uid)
+    user = await db.read('SELECT * FROM users WHERE user_id=?', (uid,))
+    if not user:
+        return await call.answer('Пользователь не найден.', show_alert=True)
+    if mode == 'all':
+        def mark_all(con):
+            con.execute('UPDATE users SET is_test=1 WHERE user_id=?', (uid,))
+            cnt = con.execute('UPDATE orders SET is_test=1 WHERE user_id=? AND is_test=0', (uid,)).rowcount
+            return cnt
+        changed_orders = await db.atomic(mark_all)
+        await db.audit(call.from_user.id, 'user_test_flag', f'{uid}:all:{changed_orders}')
+        await call.answer(f'Аккаунт и заказы ({changed_orders}) помечены тестовыми.')
+    else:
+        flag = int(mode)
+        await db.execute('UPDATE users SET is_test=? WHERE user_id=?', (flag, uid))
+        await db.audit(call.from_user.id, 'user_test_flag', f'{uid}:{flag}')
+        await call.answer('Аккаунт помечен тестовым (новые заказы тоже).' if flag else 'Пометка теста снята.')
+    updated = await db.read('SELECT * FROM users WHERE user_id=?', (uid,))
+    await user_details(call, db, updated or user)
 
 
 @router.callback_query(F.data.regexp(r'^adm:user:[0-9]{1,16}$'))
@@ -5611,7 +5665,15 @@ async def micro_admin_toggle(call: CallbackQuery, db: Database, bot: Bot):
     value = '0' if enabled else '1'
     await db.set_setting('micro_offer_enabled', value)
     await db.audit(call.from_user.id, 'micro_offer_enabled', value)
-    await call.answer()
+    if value == '1':
+        from .micro_offers import _title_duration_warning
+        warn = _title_duration_warning(tariff)
+        if warn:
+            await call.answer(f'Включено, но проверьте: {warn}'[:195], show_alert=True)
+        else:
+            await call.answer()
+    else:
+        await call.answer()
     await _render_micro_admin(call, db)
 
 

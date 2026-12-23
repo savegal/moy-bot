@@ -7,14 +7,44 @@ import re
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 
-from .alerts import _lock_for
+from .alerts import _lock_for, fire_ops_alert, resolve_ops_alert
 from .analytics import campaign_delivered, is_permanent_delivery_error, mark_permanent_delivery_block, marketing_ready_sql
 from .db import DEFAULT_SETTINGS, Database, in_seconds, now
 from .pushes import _is_permanent_delivery_error, _retry_at, _send_push_media, _send_push_text
-from .service import MICRO_NO_PURCHASE, tariff_delivery
+from .service import MAX_DURATION_DAYS, MICRO_NO_PURCHASE, tariff_delivery
 from .ui import cb, esc, fmt_rub, kb
 
 log = logging.getLogger(__name__)
+
+_TITLE_DAYS_RE = re.compile(r'(?<!\d)(\d{1,3})\s*(?:дн(?:я|ей|\.)?|день|сут(?:ок|\.)?)(?![а-яa-z0-9])', re.IGNORECASE)
+
+
+def micro_offer_duration_issue(tariff: dict, terms: dict) -> str | None:
+    """Return an error message if tariff and micro-offer terms disagree on duration_days."""
+    try:
+        tariff_days = int(tariff.get('duration_days'))
+        terms_days = int(terms.get('duration_days'))
+    except (TypeError, ValueError):
+        return 'Некорректное значение duration_days в тарифе или terms микрооффера.'
+    if not 0 <= tariff_days <= MAX_DURATION_DAYS or not 0 <= terms_days <= MAX_DURATION_DAYS:
+        return f'duration_days вне допустимого диапазона 0..{MAX_DURATION_DAYS}.'
+    if tariff_days != terms_days:
+        return f'Расхождение срока микрооффера: тариф={tariff_days} дн., terms={terms_days} дн.'
+    return None
+
+
+def _title_duration_warning(tariff: dict) -> str | None:
+    try:
+        days = int(tariff.get('duration_days') or 0)
+    except (TypeError, ValueError):
+        return None
+    title = str(tariff.get('title') or '')
+    match = _TITLE_DAYS_RE.search(title)
+    if match:
+        promised = int(match.group(1))
+        if promised != days:
+            return f'В названии указано {promised} дн., а в duration_days тарифа стоит {days} дн.'
+    return None
 
 MICRO_FIELDS = {
     'delay_days': ('Отправлять через', 'дн.', 1, 30),
@@ -55,7 +85,7 @@ _ELIGIBLE = f"""
 """
 
 
-async def dispatch_micro_offers(bot, db: Database, *, payments=None, limit: int = 30) -> int:
+async def dispatch_micro_offers(bot, db: Database, *, payments=None, config=None, limit: int = 30) -> int:
     async with _lock_for(db):
         settings = await micro_settings(db)
         if settings.get('enabled') != '1' or getattr(db, '_micro_offer_retry_at', '') > now():
@@ -87,10 +117,13 @@ async def dispatch_micro_offers(bot, db: Database, *, payments=None, limit: int 
                     tariff_delivery(tariff)
                 except ValueError:
                     return None
-                touch = con.execute("INSERT INTO campaign_touches(user_id,campaign,prepared_at) VALUES(?,'micro_offer',?)",
-                                    (uid, timestamp)).lastrowid
                 terms = {key: tariff[key] for key in ('title', 'rub', 'stars', 'duration_days',
                                                        'channel_ids', 'delivery_urls', 'allow_no_channel')}
+                issue = micro_offer_duration_issue(tariff, terms)
+                if issue:
+                    return ('mismatch', tariff['id'], issue)
+                touch = con.execute("INSERT INTO campaign_touches(user_id,campaign,prepared_at) VALUES(?,'micro_offer',?)",
+                                    (uid, timestamp)).lastrowid
                 con.execute('INSERT INTO micro_offers(user_id,touch_id,tariff_id,terms,expires_at) VALUES(?,?,?,?,?)',
                             (uid, touch, tariff['id'], json.dumps(terms, ensure_ascii=False), in_seconds(ttl * 3600)))
                 return touch, tariff
@@ -98,7 +131,24 @@ async def dispatch_micro_offers(bot, db: Database, *, payments=None, limit: int 
             claimed = await db.atomic(claim)
             if claimed is None:
                 continue
+            if claimed[0] == 'mismatch':
+                _, bad_tid, issue = claimed
+                log.warning('Micro-offer dispatch blocked for tariff %s: %s', bad_tid, issue)
+                await fire_ops_alert(
+                    bot, db, config, f'micro_offer:duration:{bad_tid}',
+                    f'⚠️ <b>Микрооффер остановлен</b>\nТариф #{bad_tid}: {esc(issue)}',
+                )
+                break
             touch, tariff = claimed
+            title_warn = _title_duration_warning(tariff)
+            if title_warn:
+                await fire_ops_alert(
+                    bot, db, config, f'micro_offer:title_duration:{tariff["id"]}',
+                    f'⚠️ <b>Проверьте срок микрооффера</b>\nТариф #{tariff["id"]}: {esc(title_warn)}',
+                )
+            else:
+                await resolve_ops_alert(db, f'micro_offer:title_duration:{tariff["id"]}')
+            await resolve_ops_alert(db, f'micro_offer:duration:{tariff["id"]}')
             text = micro_offer_text(settings, tariff, name=lead['name'], project=project,
                                     crypto=bool(payments and payments.crypto_enabled))
             markup = kb((cb('⭐ Открыть предложение', f'micro:buy:{touch}', style='success'),))

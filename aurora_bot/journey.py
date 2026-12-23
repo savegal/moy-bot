@@ -7,7 +7,7 @@ import logging
 from contextvars import ContextVar
 from datetime import datetime, timezone
 
-from .db import Database
+from .db import Database, commercial_order_sql, non_test_user_sql
 
 log = logging.getLogger(__name__)
 tracking_enabled = ContextVar("journey_tracking_enabled", default=True)
@@ -169,7 +169,7 @@ def _filter(source: str) -> str:
 
 
 def _cohort(segment: str, alias='j') -> str:
-    paid = f"EXISTS(SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id AND o.provider!='admin' AND o.status='paid' AND o.refund_requested_at IS NULL)"
+    paid = f"EXISTS(SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id AND {commercial_order_sql('o')} AND o.status='paid' AND o.refund_requested_at IS NULL)"
     if segment == 'buyers':
         return 'AND ' + paid
     if segment == 'nonbuyers':
@@ -207,7 +207,7 @@ def _read_summary(con, cutoff, source, segment):
     def rows(sql, many=True):
         cur=con.execute(sql,{'cutoff':cutoff})
         return [dict(r) for r in cur] if many else dict(cur.fetchone())
-    where=f"j.kind='view' AND j.occurred_at>=:cutoff {_filter(source)} {_cohort(segment)}"
+    where=f"j.kind='view' AND j.occurred_at>=:cutoff AND {non_test_user_sql('u')} {_filter(source)} {_cohort(segment)}"
     base=f"""SELECT j.*,COALESCE(t.title,'') AS title FROM journey_events j
         LEFT JOIN users u ON u.user_id=j.user_id LEFT JOIN tariffs t ON t.id=j.tariff_id WHERE {where}"""
     totals=rows(f"""WITH v AS ({base}) SELECT COUNT(*) AS views,COUNT(DISTINCT user_id) AS users,
@@ -232,7 +232,7 @@ def _read_summary(con, cutoff, source, segment):
           SUM(CASE WHEN o.provider='stars' THEN o.amount_stars ELSE 0 END) AS paid_stars,
           SUM(CASE WHEN o.provider!='stars' THEN o.amount_rub ELSE 0 END) AS paid_rub
         FROM orders o LEFT JOIN users u ON u.user_id=o.user_id
-        WHERE o.provider!='admin' AND o.status='paid' AND o.refund_requested_at IS NULL
+        WHERE {commercial_order_sql('o')} AND {non_test_user_sql('u')} AND o.status='paid' AND o.refund_requested_at IS NULL
           AND o.paid_at>=:cutoff {_filter(source)} {_cohort(segment,'o')}
           AND EXISTS(SELECT 1 FROM journey_events j WHERE j.user_id=o.user_id
             AND j.tariff_id=o.tariff_id AND j.kind='view' AND j.event_key='tariff'
@@ -264,7 +264,7 @@ def _read_summary(con, cutoff, source, segment):
         COALESCE(ROUND(AVG(n),2),0) AS avg_screens,COALESCE(ROUND(AVG(span)),0) AS avg_span,
         (SELECT COUNT(*) FROM participants WHERE n>1) AS returning_users FROM grouped""",False)
     paid_base=f"""SELECT o.id,o.user_id,o.paid_at FROM orders o LEFT JOIN users u ON u.user_id=o.user_id
-        WHERE o.provider!='admin' AND o.status='paid' AND o.refund_requested_at IS NULL
+        WHERE {commercial_order_sql('o')} AND {non_test_user_sql('u')} AND o.status='paid' AND o.refund_requested_at IS NULL
         AND o.paid_at>=:cutoff {_filter(source)} {_cohort(segment,'o')}"""
     # Nearest observations within 30 min; use the user/time index, no cross-user join explosion.
     payment_neighbors=rows(f"""WITH paid AS ({paid_base}),neighbors AS (
@@ -289,9 +289,9 @@ def _read_summary(con, cutoff, source, segment):
         SELECT j.user_id,j.campaign_tag,j.occurred_at,u.first_start_at,
           ROW_NUMBER() OVER(PARTITION BY j.user_id ORDER BY j.occurred_at,j.id) AS rn
         FROM journey_events j LEFT JOIN users u ON u.user_id=j.user_id
-        WHERE j.event_key='start' AND j.campaign_tag!='' AND j.occurred_at>=:cutoff {_filter(source)} {_cohort(segment)}
+        WHERE j.event_key='start' AND j.campaign_tag!='' AND j.occurred_at>=:cutoff AND {non_test_user_sql('u')} {_filter(source)} {_cohort(segment)}
     ) SELECT campaign_tag,COUNT(*) AS users,COALESCE(SUM(first_start_at>=:cutoff),0) AS new_in_period,
-        SUM(EXISTS(SELECT 1 FROM orders o WHERE o.user_id=s.user_id AND o.provider!='admin'
+        SUM(EXISTS(SELECT 1 FROM orders o WHERE o.user_id=s.user_id AND {commercial_order_sql('o')}
           AND o.status='paid' AND o.refund_requested_at IS NULL
           AND substr(o.paid_at,1,19)>substr(s.occurred_at,1,19)
           AND julianday(o.paid_at)<=julianday(s.occurred_at)+7)) AS buyers
@@ -315,9 +315,9 @@ async def product_viewers(db, tid: int, cutoff: str, page: int, size: int = 10, 
         SUM(j.event_key='tariff') AS cards,SUM(j.event_key='preview') AS previews,
         SUM(j.event_key='checkout') AS checkouts,SUM(j.event_key='invoice' OR (j.event_key='checkout' AND j.provider='stars')) AS invoices,
         EXISTS(SELECT 1 FROM orders o WHERE o.user_id=j.user_id AND o.tariff_id=j.tariff_id
-            AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL) AS bought
+            AND o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL) AS bought
         FROM journey_events j LEFT JOIN users u ON u.user_id=j.user_id
-        WHERE j.kind='view' AND j.tariff_id=? AND j.occurred_at>=?
+        WHERE j.kind='view' AND j.tariff_id=? AND j.occurred_at>=? AND {non_test_user_sql('u')}
         AND j.event_key IN ('tariff','preview','checkout','invoice') {_filter(source)} {_cohort(segment)}
         GROUP BY j.user_id ORDER BY latest DESC,j.user_id LIMIT ? OFFSET ?""",
         (tid,cutoff,size+1,page*size), many=True)
@@ -327,7 +327,7 @@ async def product_journey_details(db,tid:int,cutoff:str,source='all',segment='al
     """Chronological in-session stages for one product, independent of aggregate views."""
     return await db.read(f"""WITH v AS (
         SELECT j.* FROM journey_events j LEFT JOIN users u ON u.user_id=j.user_id
-        WHERE j.kind='view' AND j.occurred_at>=:cutoff {_filter(source)} {_cohort(segment)}
+        WHERE j.kind='view' AND j.occurred_at>=:cutoff AND {non_test_user_sql('u')} {_filter(source)} {_cohort(segment)}
             AND EXISTS(SELECT 1 FROM journey_events t WHERE t.user_id=j.user_id AND t.tariff_id=:tid
                 AND t.kind='view' AND t.event_key='tariff' AND t.occurred_at>=:cutoff)
     ), {SESSION_CTES}, first_cards AS (

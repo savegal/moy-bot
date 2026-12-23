@@ -4,7 +4,7 @@ from __future__ import annotations
 from time import time
 
 from .analytics import net_revenue_sql, request_cutoff, revenue_rates
-from .db import Database, in_seconds, now, owner_acquisition_sql
+from .db import Database, commercial_order_sql, in_seconds, non_test_user_exists_sql, now, owner_acquisition_sql
 from .experiments import EXPERIMENT_DAYS
 
 TRAFFIC_DAYS = 7
@@ -19,6 +19,7 @@ def _traffic_cohort() -> str:
                     THEN e.bot_started_at END AS started_at
         FROM greeting_events e
         WHERE e.requested_at BETWEEN :cutoff AND :today AND {owner_acquisition_sql('e')}
+          AND {non_test_user_exists_sql('e.user_id')}
           AND (:chat IS NULL OR e.chat_id=:chat)
           AND (:invite IS NULL OR COALESCE(e.invite_source,'unknown')=:invite)
     )"""
@@ -48,7 +49,7 @@ async def traffic_revenue(db: Database, days: int | None, *, chat_id: int | None
                SUM(CASE WHEN o.provider='stars' THEN o.amount_stars ELSE 0 END) AS stars
         FROM requests r JOIN orders o ON o.greeting_event_id=r.id AND o.user_id=r.user_id
         WHERE r.started_at IS NOT NULL AND o.created_at>=r.started_at
-          AND o.status='paid' AND o.refund_requested_at IS NULL AND o.provider!='admin' AND o.partner_id IS NULL
+          AND o.status='paid' AND o.refund_requested_at IS NULL AND {commercial_order_sql('o')} AND o.partner_id IS NULL
           AND o.paid_at>=o.created_at AND CAST(strftime('%s',o.paid_at) AS INTEGER)<=r.deadline
         GROUP BY r.id
     )
@@ -73,7 +74,7 @@ async def owner_sales_funnel(db: Database, days: int | None) -> dict:
         SELECT c.user_id,c.deadline,o.id,o.status,o.paid_at,o.refund_requested_at,o.notice_sent_at,
                COALESCE(o.invoice_shown_at,o.checkout_shown_at) AS shown_at
         FROM cards c JOIN orders o ON o.greeting_event_id=c.id AND o.user_id=c.user_id AND o.tariff_id=c.tariff_id
-        WHERE o.created_at>=c.viewed_at AND o.provider!='admin' AND o.partner_id IS NULL
+        WHERE o.created_at>=c.viewed_at AND {commercial_order_sql('o')} AND o.partner_id IS NULL
           AND COALESCE(o.invoice_shown_at,o.checkout_shown_at)>=o.created_at
           AND CAST(strftime('%s',COALESCE(o.invoice_shown_at,o.checkout_shown_at)) AS INTEGER)<=c.deadline
     ), payments AS (
@@ -149,13 +150,13 @@ async def experiment_results(db: Database, experiment: dict) -> list[dict]:
         SELECT m.*, {anchor} AS start_at, {exposed} AS reached_at,
                strftime('%Y-%m-%dT%H:%M:%S+00:00',{anchor},:window) AS finish_at
         FROM sales_experiment_members m JOIN sales_experiments x ON x.id=m.experiment_id
-        WHERE m.experiment_id=:id
+        WHERE m.experiment_id=:id AND {non_test_user_exists_sql('m.user_id')}
     ), orders_by_member AS (
         SELECT m.user_id, COUNT(*) AS orders,
                SUM({net_revenue_sql('o')} + CASE WHEN o.provider='stars' THEN o.amount_stars*:star_usd*:usd_rub ELSE 0 END) AS net
         FROM members m JOIN orders o ON o.user_id=m.user_id
         WHERE m.finish_at<=:now AND o.paid_at BETWEEN m.start_at AND m.finish_at
-          AND o.provider!='admin' AND o.partner_id IS NULL AND o.refund_requested_at IS NULL AND o.status='paid'
+          AND {commercial_order_sql('o')} AND o.partner_id IS NULL AND o.refund_requested_at IS NULL AND o.status='paid'
           {order_filter}
         GROUP BY m.user_id
     )

@@ -54,6 +54,117 @@ async def safe_send(bot, chat_id: int, text: str, markup=None) -> bool:
         return False
 
 
+async def fire_ops_alert(
+    bot,
+    db: Database,
+    config: Config | None,
+    alert_key: str,
+    text: str,
+    *,
+    cooldown_seconds: int = 3600,
+) -> bool:
+    """Send a deduplicated operational alert to admins and persist cooldown across restarts."""
+    if bot is None or db is None or config is None or not config.admin_ids:
+        return False
+    clean_key = str(alert_key)[:160]
+    detail = str(text)[:300]
+
+    def claim(con):
+        timestamp = now()
+        cutoff = in_seconds(-max(0, int(cooldown_seconds)))
+        row = con.execute(
+            'SELECT last_sent_at, resolved_at, detail FROM ops_alerts WHERE alert_key=?',
+            (clean_key,),
+        ).fetchone()
+        if row and row['resolved_at'] is None and row['last_sent_at'] > cutoff:
+            return None
+        prev = (row['last_sent_at'], row['resolved_at'], row['detail']) if row else None
+        con.execute(
+            """INSERT INTO ops_alerts(alert_key, last_sent_at, resolved_at, detail)
+               VALUES(?, ?, NULL, ?)
+               ON CONFLICT(alert_key) DO UPDATE SET
+                   last_sent_at=excluded.last_sent_at,
+                   resolved_at=NULL,
+                   detail=excluded.detail""",
+            (clean_key, timestamp, detail),
+        )
+        return (timestamp, prev)
+
+    claimed = await db.atomic(claim)
+    if claimed is None:
+        return False
+    sent_ts, prev = claimed
+    delivered = False
+    for admin_id in config.admin_ids:
+        if await safe_send(bot, admin_id, text):
+            delivered = True
+    if not delivered:
+        def rollback(con):
+            if prev is None:
+                con.execute('DELETE FROM ops_alerts WHERE alert_key=? AND last_sent_at=?', (clean_key, sent_ts))
+            else:
+                con.execute(
+                    'UPDATE ops_alerts SET last_sent_at=?, resolved_at=?, detail=? WHERE alert_key=? AND last_sent_at=?',
+                    (prev[0], prev[1], prev[2], clean_key, sent_ts),
+                )
+        await db.atomic(rollback)
+    return delivered
+
+
+async def resolve_ops_alert(db: Database, alert_key: str) -> None:
+    """Mark an active operational alert resolved so a future recurrence notifies immediately."""
+    if db is None:
+        return
+    await db.execute(
+        'UPDATE ops_alerts SET resolved_at=? WHERE alert_key=? AND resolved_at IS NULL',
+        (now(), str(alert_key)[:160]),
+    )
+
+
+async def check_sale_channels_health(bot, db: Database, config: Config | None) -> int:
+    """Verify bot admin/invite/restrict rights on all active sale channels and alert once per outage."""
+    if bot is None or db is None or config is None or not config.admin_ids:
+        return 0
+    from .access import validate_sale_channels
+    from .service import ShopError, tariff_delivery
+
+    rows = await db.read(
+        """SELECT id, title, channel_ids, delivery_urls, allow_no_channel
+           FROM tariffs
+           WHERE active=1
+              OR (micro_offer=1 AND id=CAST((SELECT value FROM settings WHERE key='micro_offer_tariff_id') AS INTEGER)
+                  AND EXISTS(SELECT 1 FROM settings WHERE key='micro_offer_enabled' AND value='1'))""",
+        many=True,
+    )
+    channels_map: dict[int, list[str]] = {}
+    for row in rows:
+        try:
+            channels, _ = tariff_delivery(dict(row))
+        except ValueError:
+            continue
+        for cid in channels:
+            channels_map.setdefault(int(cid), []).append(str(row['title'] or f'#{row["id"]}'))
+
+    problems = 0
+    for chat_id, titles in channels_map.items():
+        alert_key = f'channel:{chat_id}'
+        try:
+            await validate_sale_channels(bot, [chat_id], force=True)
+        except ShopError as exc:
+            problems += 1
+            affected = ', '.join(esc(t[:40]) for t in titles[:5])
+            await fire_ops_alert(
+                bot, db, config, alert_key,
+                f'⚠️ <b>Проблема с каналом продаж</b>\n'
+                f'Канал: <code>{chat_id}</code>\n'
+                f'Затронутые товары: {affected}\n'
+                f'Причина: {esc(str(exc)[:220])}',
+            )
+        else:
+            await resolve_ops_alert(db, alert_key)
+    return problems
+
+
 async def send_campaign(bot, db: Database, user_id: int, touch_id: int, text: str, markup) -> bool:
     tracked_markup = tracked_campaign_markup(touch_id, markup)
     try:

@@ -424,6 +424,7 @@ async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database
             page=page,
             order_signature=order_signature,
             layout=storefront_layout_for(target.from_user.id),
+            price_displayed=False,
         )
 
 
@@ -589,12 +590,20 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
     try:
         if channels := json.loads(order['channels']):
             await validate_sale_channels(bot, channels)
-    except ShopError:
+    except ShopError as exc:
         await db.execute(
             """UPDATE orders SET status='failed',invoice_failure_at=?,invoice_rejected_at=?,invoice_failure_kind='rejected'
                WHERE id=? AND status='pending'
                AND checkout_id='' AND invoice_sending_at IS NULL AND invoice_sent_at IS NULL""",
             (now(), now(), order['id']),
+        )
+        from .alerts import fire_ops_alert
+        await fire_ops_alert(
+            bot, db, config, f"channel_check:{order.get('tariff_id') or 0}:{order['provider']}",
+            f'⚠️ <b>Отклонён счёт (проблема с каналом)</b>\n'
+            f'Тариф: {esc(str(order.get("title") or "")[:60])} (#{order.get("tariff_id")})\n'
+            f'Заказ: <code>{order["id"][:8]}</code> · {order["provider"]}\n'
+            f'Причина: {esc(str(exc)[:220])}',
         )
         raise
     payment_bot_id = int(order.get('payment_bot_id') or 0)
@@ -607,14 +616,14 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
         except Exception as exc:
             logger.error('Could not resolve Stars receiver %s for order %s: %s',
                          payment_bot_id, order['id'], type(exc).__name__)
-            if config is not None:
-                from .alerts import safe_send
-                for admin_id in config.admin_ids:
-                    await safe_send(
-                        bot, admin_id,
-                        f'⚠️ Касса Stars <code>{payment_bot_id}</code> недоступна при создании счёта '
-                        f'<code>{order["id"][:8]}</code>. Проверь раздел «Платежи → Telegram Stars».',
-                    )
+            from .alerts import fire_ops_alert
+            await fire_ops_alert(
+                bot, db, config, f'stars:receiver:{payment_bot_id}',
+                f'⚠️ <b>Касса Stars недоступна</b>\n'
+                f'Касса: <code>{payment_bot_id}</code>\n'
+                f'Заказ: <code>{order["id"][:8]}</code>\n'
+                f'Проверь раздел «Платежи → Telegram Stars».',
+            )
             raise ShopError('Сервис оплаты временно недоступен. Попробуй позже или открой /paysupport.') from None
     if not await shop.claim_invoice(order['id']):
         for _ in range(3):
@@ -636,7 +645,16 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
         )
     except Exception as exc:
         await shop.release_invoice_claim(order['id'])
-        await record_invoice_failure(db, order['id'], 'rejected' if isinstance(exc, TelegramBadRequest) else 'uncertain')
+        failure_kind = 'rejected' if isinstance(exc, TelegramBadRequest) else 'uncertain'
+        await record_invoice_failure(db, order['id'], failure_kind)
+        from .alerts import fire_ops_alert
+        await fire_ops_alert(
+            bot, db, config, f"invoice_{failure_kind}:stars:{order.get('tariff_id') or 0}",
+            f'⚠️ <b>Сбой создания счёта Stars ({failure_kind})</b>\n'
+            f'Тариф: {esc(str(order.get("title") or "")[:60])} (#{order.get("tariff_id")})\n'
+            f'Заказ: <code>{order["id"][:8]}</code>\n'
+            f'Ошибка: {esc(type(exc).__name__)}: {esc(str(exc)[:180])}',
+        )
         raise
     await shop.mark_invoice_sent(order['id'], invoice_url)
     return invoice_url, order
@@ -791,12 +809,14 @@ async def _open_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Datab
             bot, shop, db, order, stars_receivers=stars_receivers, config=config,
         )
     except StarsUnavailable as exc:
-        # Retain the existing owner alert and still keep independent payment methods reachable.
+        # Retain the owner alert (deduplicated) and still keep independent payment methods reachable.
         if config is not None and 'Приём Telegram Stars временно недоступен' in str(exc):
-            from .alerts import safe_send
-            for admin_id in config.admin_ids:
-                await safe_send(bot,admin_id,'⚠️ Покупатель не смог создать счёт Stars: нет доступной активной кассы '
-                                '(проверь статус и дневные лимиты в «Платежи → Telegram Stars»).')
+            from .alerts import fire_ops_alert
+            await fire_ops_alert(
+                bot, db, config, 'stars:no_receiver',
+                '⚠️ <b>Нет доступной кассы Telegram Stars</b>\n'
+                'Покупатель не смог создать счёт Stars. Проверь статус и дневные лимиты в «Платежи → Telegram Stars».',
+            )
         rub,stars,code=await shop.user_price(call.from_user.id,tariff)
         if not _has_external_checkout(payments,rub):
             await record_action(db,call.from_user.id,'checkout_unavailable',kind='lifecycle',tariff_id=tariff_id,provider='stars')
@@ -851,6 +871,13 @@ async def upgrade_pay_options(call: CallbackQuery, bot: Bot, shop: Shop, db: Dat
             bot, shop, db, order, stars_receivers=stars_receivers, config=config,
         )
     except StarsUnavailable as exc:
+        if config is not None:
+            from .alerts import fire_ops_alert
+            await fire_ops_alert(
+                bot, db, config, 'stars:no_receiver',
+                '⚠️ <b>Нет доступной кассы Telegram Stars</b>\n'
+                'Покупатель не смог создать счёт апгрейда Stars. Проверь статус и лимиты в «Платежи → Telegram Stars».',
+            )
         rub,stars=offer['rub'],offer['stars']
         if not _has_external_checkout(payments,rub):
             return await call.answer(str(exc)[:195],show_alert=True)
@@ -897,7 +924,8 @@ async def _reusable_external_invoice(db: Database, user_id: int, *, provider: st
     return None
 
 
-async def _issue_external_order(payments: Payments, order: dict, *, notify_creating=None) -> tuple[dict, str]:
+async def _issue_external_order(payments: Payments, order: dict, *, notify_creating=None,
+                                bot: Bot | None = None, config: Config | None = None) -> tuple[dict, str]:
     await attribute_campaign_order(payments.shop.db, order['id'])
     if notify_creating is not None and not (order.get('external_id') and order.get('payment_url')):
         await notify_creating()
@@ -907,7 +935,17 @@ async def _issue_external_order(payments: Payments, order: dict, *, notify_creat
         raise
     except Exception as exc:
         rejected = isinstance(exc, GatewayError) and not isinstance(exc, GatewayUnavailable)
-        await record_invoice_failure(payments.shop.db, order['id'], 'rejected' if rejected else 'uncertain')
+        failure_kind = 'rejected' if rejected else 'uncertain'
+        await record_invoice_failure(payments.shop.db, order['id'], failure_kind)
+        if bot is not None and config is not None:
+            from .alerts import fire_ops_alert
+            await fire_ops_alert(
+                bot, payments.shop.db, config, f"invoice_{failure_kind}:{order['provider']}",
+                f"⚠️ <b>Сбой создания счёта ({order['provider']} · {failure_kind})</b>\n"
+                f"Тариф: {esc(str(order.get('title') or '')[:60])} (#{order.get('tariff_id')})\n"
+                f"Заказ: <code>{order['id'][:8]}</code>\n"
+                f"Ошибка: {esc(type(exc).__name__)}: {esc(str(exc)[:180])}",
+            )
         raise
     return await payments.shop.order(order['id']) or order, pay_url
 
@@ -1023,6 +1061,28 @@ async def _send_external_invoice_card(call: CallbackQuery, db: Database, payment
         await remove_wait_msg()
 
 
+async def _check_micro_offer_duration_drift(bot: Bot, db: Database, config: Config | None, order: dict) -> None:
+    tid = order.get('tariff_id')
+    if not tid or config is None:
+        return
+    tariff = await db.read('SELECT id, duration_days FROM tariffs WHERE id=?', (tid,))
+    if not tariff:
+        return
+    try:
+        t_days = int(tariff['duration_days'])
+        o_days = int(order['duration_days'])
+    except (TypeError, ValueError):
+        return
+    if t_days != o_days:
+        from .alerts import fire_ops_alert
+        await fire_ops_alert(
+            bot, db, config, f'micro_offer:duration_drift:{tid}',
+            f'⚠️ <b>Расхождение срока микрооффера</b>\n'
+            f'Тариф #{tid}: в тарифе {t_days} дн., а в ранее отправленном terms {o_days} дн.\n'
+            f'Заказ: <code>{order["id"][:8]}</code> (сохранены условия отправки).',
+        )
+
+
 @router.callback_query(F.data.regexp(r'^micro:(?:buy|crypto):[0-9]{1,19}$'))
 async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database,
                          payments: Payments | None = None, config: Config | None = None,
@@ -1038,17 +1098,36 @@ async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database
 
         async def resolve(notify_creating=None):
             order = await shop.create_micro_order(user_id, touch, 'cryptopay')
+            await _check_micro_offer_duration_drift(bot, db, config, order)
             if channels := json.loads(order['channels']):
-                await validate_sale_channels(bot, channels)
-            return await _issue_external_order(payments, order, notify_creating=notify_creating)
+                try:
+                    await validate_sale_channels(bot, channels)
+                except ShopError as exc:
+                    from .alerts import fire_ops_alert
+                    await fire_ops_alert(
+                        bot, db, config, f"channel_check:{order.get('tariff_id') or 0}:cryptopay",
+                        f'⚠️ <b>Проблема с каналом микрооффера</b>\nЗаказ: <code>{order["id"][:8]}</code>\nПричина: {esc(str(exc)[:220])}',
+                    )
+                    raise
+            return await _issue_external_order(payments, order, notify_creating=notify_creating, bot=bot, config=config)
 
         return await _send_external_invoice_card(call, db, payments, provider='cryptopay',
                                                  back_cb=f'micro:buy:{touch}', resolve_order=resolve)
     try:
         order = await shop.create_micro_order(user_id, touch, 'stars')
+        await _check_micro_offer_duration_drift(bot, db, config, order)
         invoice_url, order = await _stars_invoice_for_order(
             bot, shop, db, order, stars_receivers=stars_receivers, config=config,
         )
+    except StarsUnavailable as exc:
+        if config is not None:
+            from .alerts import fire_ops_alert
+            await fire_ops_alert(
+                bot, db, config, 'stars:no_receiver',
+                '⚠️ <b>Нет доступной кассы Telegram Stars</b>\n'
+                'Покупатель не смог открыть микрооффер Stars. Проверь статус и лимиты в «Платежи → Telegram Stars».',
+            )
+        return await call.answer(str(exc)[:195], show_alert=True)
     except ShopError as exc:
         return await call.answer(str(exc)[:195], show_alert=True)
     except Exception:
@@ -1075,7 +1154,17 @@ async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Da
             raise ShopError(blocked)
         channels, urls = tariff_delivery(tariff)
         if channels:
-            await validate_sale_channels(bot, channels)
+            try:
+                await validate_sale_channels(bot, channels)
+            except ShopError as exc:
+                from .alerts import fire_ops_alert
+                await fire_ops_alert(
+                    bot, db, config, f'channel_check:{tariff_id}:{provider}',
+                    f'⚠️ <b>Проблема с каналом при оплате</b>\n'
+                    f'Тариф: {esc(str(tariff.get("title") or "")[:60])} (#{tariff_id}) · {provider}\n'
+                    f'Причина: {esc(str(exc)[:220])}',
+                )
+                raise
         rub, _, promo_code = await shop.user_price(call.from_user.id, tariff)
         _ensure_bank_amount(payments, provider, rub)
         reused = await _reusable_external_invoice(
@@ -1084,7 +1173,7 @@ async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Da
             retry_creation=provider in shop.retryable_invoice_providers,
         )
         order = reused or await shop.create_order(call.from_user.id, tariff_id, provider)
-        return await _issue_external_order(payments, order, notify_creating=notify_creating)
+        return await _issue_external_order(payments, order, notify_creating=notify_creating, bot=bot, config=config)
 
     await _send_external_invoice_card(
         call, db, payments, provider=provider,
@@ -1106,7 +1195,17 @@ async def upgrade_external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop
         tariff = offer['tariff']
         channels, urls = tariff_delivery(tariff)
         if channels:
-            await validate_sale_channels(bot, channels)
+            try:
+                await validate_sale_channels(bot, channels)
+            except ShopError as exc:
+                from .alerts import fire_ops_alert
+                await fire_ops_alert(
+                    bot, db, config, f'channel_check:{tariff_id}:{provider}',
+                    f'⚠️ <b>Проблема с каналом при апгрейде</b>\n'
+                    f'Тариф: {esc(str(tariff.get("title") or "")[:60])} (#{tariff_id}) · {provider}\n'
+                    f'Причина: {esc(str(exc)[:220])}',
+                )
+                raise
         _ensure_bank_amount(payments, provider, offer['rub'])
         reused = await _reusable_external_invoice(
             db, call.from_user.id, provider=provider, rub=offer['rub'], channels=channels, urls=urls,
@@ -1114,7 +1213,7 @@ async def upgrade_external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop
             retry_creation=provider in shop.retryable_invoice_providers,
         )
         order = reused or await shop.create_upgrade_order(call.from_user.id, tariff_id, provider)
-        return await _issue_external_order(payments, order, notify_creating=notify_creating)
+        return await _issue_external_order(payments, order, notify_creating=notify_creating, bot=bot, config=config)
 
     await _send_external_invoice_card(
         call, db, payments, provider=provider,
@@ -1136,8 +1235,10 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
     """Validate and answer a Stars pre_checkout_query scoped strictly to payment_bot_id."""
     deadline = monotonic() + 6.5
     bot_id = int(payment_bot_id)
+    deferred_alert: tuple[str, str] | None = None
 
     async def authorize():
+        nonlocal deferred_alert
         order = await shop.order(query.invoice_payload)
         if (query.currency != 'XTR' or not order or order['provider'] != 'stars'
                 or int(order.get('payment_bot_id') or 0) != bot_id
@@ -1147,7 +1248,17 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
         if channels := json.loads(order['channels']):
             if main_bot is None:
                 return False
-            await validate_sale_channels(main_bot, channels)
+            try:
+                await validate_sale_channels(main_bot, channels)
+            except ShopError as exc:
+                deferred_alert = (
+                    f"channel_check:{order.get('tariff_id') or 0}:precheckout",
+                    f'⚠️ <b>Отклонён pre-checkout Stars (канал)</b>\n'
+                    f'Тариф: {esc(str(order.get("title") or "")[:60])} (#{order.get("tariff_id")})\n'
+                    f'Заказ: <code>{order["id"][:8]}</code>\n'
+                    f'Причина: {esc(str(exc)[:220])}',
+                )
+                raise
         if bot_id == 0:
             return await shop.authorize_stars(order['id'], query.from_user.id, query.total_amount, query.id,
                                               deadline=deadline, ignore_repeat=True)
@@ -1174,6 +1285,9 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
         logger.info('Telegram rejected pre-checkout answer for order %r: %s',
                     query.invoice_payload, type(exc).__name__)
         acknowledged = False
+    if deferred_alert is not None and main_bot is not None and hasattr(shop, 'db'):
+        from .alerts import fire_ops_alert
+        await fire_ops_alert(main_bot, shop.db, config, deferred_alert[0], deferred_alert[1])
     if ok and acknowledged is False:
         await shop.release_stars_checkout(query.invoice_payload, query.id)
     if (hasattr(shop, 'db') and (config is None or query.from_user.id not in config.admin_ids)

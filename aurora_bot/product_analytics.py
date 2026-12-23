@@ -7,7 +7,7 @@ import logging
 import re
 
 from .analytics import net_revenue_sql, report_cutoff, revenue_rates
-from .db import Database, now
+from .db import Database, commercial_order_sql, non_test_user_exists_sql, non_test_user_sql, now
 from .service import tariff_tier_kind
 
 log = logging.getLogger(__name__)
@@ -235,11 +235,13 @@ async def record_catalog_impressions(
     page: int,
     order_signature: str,
     layout: str = '',
+    price_displayed: bool = False,
 ) -> None:
     """Persist one catalog_impressions row per product shown on a rendered catalog page."""
     if not page_items or not 0 < int(uid) < 2 ** 52 or not hasattr(db, 'atomic'):
         return
     stamp = datetime.now(timezone.utc).isoformat(timespec='microseconds')
+    price_flag = int(bool(price_displayed))
 
     def write(con):
         user_row = con.execute('SELECT source_kind, is_premium FROM users WHERE user_id=?', (uid,)).fetchone()
@@ -256,14 +258,14 @@ async def record_catalog_impressions(
             global_pos = page * CATALOG_PAGE_SIZE + idx
             payload.append((
                 uid, tid, ver_id, page, idx, global_pos,
-                int(tariff.get('rub') or 0), int(tariff.get('stars') or 0),
+                int(tariff.get('rub') or 0), int(tariff.get('stars') or 0), price_flag,
                 str(layout or ''), str(order_signature or ''), source_kind, premium, stamp,
             ))
         con.executemany(
             """INSERT INTO catalog_impressions(
                    user_id, tariff_id, tariff_version_id, page, position, global_position,
-                   shown_rub, shown_stars, layout, order_signature, source_kind, premium, shown_at
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   shown_rub, shown_stars, price_displayed, layout, order_signature, source_kind, premium, shown_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             payload,
         )
 
@@ -318,11 +320,11 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                ) THEN 1 ELSE 0 END AS opened,
                (SELECT COALESCE(MAX(1), 0) FROM orders o
                 WHERE o.user_id=ci.user_id AND o.tariff_id=ci.tariff_id
-                  AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                  AND o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND o.paid_at IS NOT NULL AND substr(o.paid_at,1,19) >= substr(ci.shown_at,1,19)
                   AND o.paid_at <= strftime('%Y-%m-%dT%H:%M:%S', ci.shown_at, '+24 hours') || '+00:00') AS bought
         FROM catalog_impressions ci
-        WHERE ci.shown_at >= :cutoff {src_sql}
+        WHERE ci.shown_at >= :cutoff AND {non_test_user_exists_sql('ci.user_id')} {src_sql}
     )"""
     params = {'cutoff': cutoff, **rates}
 
@@ -351,7 +353,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                     SELECT DISTINCT page, position, global_position, user_id, tariff_id
                     FROM imps WHERE bought=1
                 ) i ON i.user_id=o.user_id AND i.tariff_id=o.tariff_id
-                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND EXISTS (
                       SELECT 1 FROM imps i2
                       WHERE i2.user_id=o.user_id AND i2.tariff_id=o.tariff_id
@@ -389,7 +391,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                     SELECT DISTINCT tariff_id, page, position, global_position, user_id
                     FROM imps WHERE bought=1
                 ) i ON i.user_id=o.user_id AND i.tariff_id=o.tariff_id
-                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND EXISTS (
                       SELECT 1 FROM imps i2
                       WHERE i2.user_id=o.user_id AND i2.tariff_id=o.tariff_id
@@ -428,7 +430,7 @@ async def catalog_position_report(db: Database, days: int | None, *, source: str
                     SELECT DISTINCT order_signature, user_id, tariff_id
                     FROM imps WHERE order_signature!='' AND bought=1
                 ) i ON i.user_id=o.user_id AND i.tariff_id=o.tariff_id
-                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND EXISTS (
                       SELECT 1 FROM imps i2
                       WHERE i2.user_id=o.user_id AND i2.tariff_id=o.tariff_id
@@ -585,7 +587,7 @@ async def tariff_version_comparison(db: Database, tariff_id: int, *, source: str
                 imp_row = con.execute(
                     f"""SELECT COUNT(DISTINCT ci.user_id) AS imp_users
                         FROM catalog_impressions ci
-                        WHERE ci.tariff_version_id=:vid {imp_src}""",
+                        WHERE ci.tariff_version_id=:vid AND {non_test_user_exists_sql('ci.user_id')} {imp_src}""",
                     params,
                 ).fetchone()
                 vis_row = con.execute(
@@ -593,12 +595,14 @@ async def tariff_version_comparison(db: Database, tariff_id: int, *, source: str
                             SELECT j.user_id FROM journey_events j
                             LEFT JOIN users u ON u.user_id=j.user_id
                             WHERE j.tariff_id=:tid AND j.kind='view' AND j.event_key='tariff'
-                              AND j.occurred_at >= :start AND j.occurred_at < :end {user_src}
+                              AND j.occurred_at >= :start AND j.occurred_at < :end
+                              AND {non_test_user_sql('u')} {user_src}
                             UNION
                             SELECT se.user_id FROM storefront_events se
                             LEFT JOIN users u ON u.user_id=se.user_id
                             WHERE se.tariff_id=:tid AND se.screen_key='tariff'
-                              AND se.viewed_at >= :start AND se.viewed_at < :end {user_src}
+                              AND se.viewed_at >= :start AND se.viewed_at < :end
+                              AND {non_test_user_sql('u')} {user_src}
                         )""",
                     params,
                 ).fetchone()
@@ -610,10 +614,10 @@ async def tariff_version_comparison(db: Database, tariff_id: int, *, source: str
                                COALESCE(SUM({est_expr}), 0) AS est_net_rub
                         FROM orders o
                         LEFT JOIN users u ON u.user_id=o.user_id
-                        WHERE o.tariff_id=:tid AND o.status='paid' AND o.provider!='admin'
+                        WHERE o.tariff_id=:tid AND o.status='paid' AND {commercial_order_sql('o')}
                           AND o.refund_requested_at IS NULL
                           AND o.paid_at IS NOT NULL AND o.paid_at >= :start AND o.paid_at < :end
-                          {user_src}""",
+                          AND {non_test_user_sql('u')} {user_src}""",
                     params,
                 ).fetchone()
                 visitors = int(vis_row['visitors'] or 0)
@@ -657,7 +661,7 @@ async def cohort_horizon_report(
     rates = await revenue_rates(db)
     est_expr = _owner_est_rub_expr('o')
 
-    where_parts = ['COALESCE(u.first_start_at, u.created_at) IS NOT NULL']
+    where_parts = ['COALESCE(u.first_start_at, u.created_at) IS NOT NULL', non_test_user_sql('u')]
     if days is not None:
         where_parts.append('COALESCE(u.first_start_at, u.created_at) >= :cutoff')
     if source == 'owner':
@@ -685,7 +689,7 @@ async def cohort_horizon_report(
                        ({est_expr}) AS est_net_rub
                 FROM orders o
                 JOIN cohort c ON c.user_id=o.user_id
-                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND o.paid_at IS NOT NULL
                   AND CAST(strftime('%s', o.paid_at) AS INTEGER) >= c.start_unix
             )

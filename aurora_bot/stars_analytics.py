@@ -12,7 +12,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import TransactionPartnerUser
 
 from .analytics import net_revenue_sql, report_cutoff, revenue_rates
-from .db import Database, now
+from .db import Database, commercial_order_sql, non_test_user_sql, now
 from .stars_security import redact_secrets
 
 log = logging.getLogger(__name__)
@@ -727,7 +727,8 @@ async def cohort_unit_economics(db: Database, days: int | None, *, source: str =
         f"""WITH cohort AS (
                 SELECT u.user_id, u.first_start_at
                 FROM users u
-                WHERE u.first_start_at IS NOT NULL AND u.first_start_at >= :cutoff {user_filter}
+                WHERE u.first_start_at IS NOT NULL AND u.first_start_at >= :cutoff
+                  AND {non_test_user_sql('u')} {user_filter}
             ),
             cohort_orders AS (
                 SELECT o.user_id,
@@ -736,7 +737,7 @@ async def cohort_unit_economics(db: Database, days: int | None, *, source: str =
                        ({owner_rub_expr}) AS owner_income_rub
                 FROM orders o
                 JOIN cohort c ON c.user_id = o.user_id
-                WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+                WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff AND o.paid_at >= c.first_start_at
                   {order_filter}
             )

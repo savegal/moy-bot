@@ -14,6 +14,8 @@ from .alerts import (
     dispatch_tariff_view_reminders,
     dispatch_trial_upsell_touchpoints,
     dispatch_whale_alerts,
+    fire_ops_alert,
+    resolve_ops_alert,
 )
 from .pushes import (
     dispatch_promo_expiry_reminders,
@@ -26,6 +28,7 @@ from .db import Database, in_seconds, now
 from .service import Shop, ShopError
 from .access import AccessManager
 from .payments import CryptoPay, GatewayError, Payments, invoice_identifier
+from .ui import esc
 from .micro_offers import dispatch_micro_offers
 from .storefront import selected_layout, storefront_scope
 
@@ -118,7 +121,7 @@ async def _find_star_ledger_end(bot: Bot, known_offset: int, limit: int) -> int 
     return lo
 
 
-async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=None):
+async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=None, config: Config | None = None):
     """Reconcile main bot and connected Stars receivers independently with per-bot cursors."""
     from .stars_analytics import record_sync_failure, record_sync_success, sync_bot_ledger, sync_star_balance
 
@@ -172,9 +175,15 @@ async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=No
             db, 0, ledger_offset=next_offset, history_complete=started_complete and reached_end,
             balance_stars=bal_stars, balance_nanos=bal_nanos, balance_warning=bal_warn,
         )
+        await resolve_ops_alert(db, 'reconcile:stars:0')
     except Exception as exc:
         main_failed = True
         await record_sync_failure(db, 0, f'{type(exc).__name__}: {exc}')
+        await fire_ops_alert(
+            bot, db, config, 'reconcile:stars:0',
+            f'⚠️ <b>Падает сверка Stars (основной бот)</b>\n'
+            f'Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(str(exc)[:180])}',
+        )
         if stars_receivers is None:
             raise
         logger.warning('Main bot Stars reconciliation failed, continuing with receivers: %s', type(exc).__name__)
@@ -199,8 +208,23 @@ async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=No
                     rec_bot = await stars_receivers.get_bot(bid)
                 except Exception as exc:
                     await record_sync_failure(db, bid, f'{type(exc).__name__}: {exc}')
+                    await fire_ops_alert(
+                        bot, db, config, f'reconcile:stars:{bid}',
+                        f'⚠️ <b>Падает сверка кассы Stars</b>\n'
+                        f'Касса: <code>{bid}</code>\n'
+                        f'Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(str(exc)[:180])}',
+                    )
                     return
-                await sync_bot_ledger(rec_bot, db, shop, bot_id=bid)
+                result = await sync_bot_ledger(rec_bot, db, shop, bot_id=bid)
+                if isinstance(result, dict) and result.get('ok'):
+                    await resolve_ops_alert(db, f'reconcile:stars:{bid}')
+                elif isinstance(result, dict) and not result.get('skipped'):
+                    await fire_ops_alert(
+                        bot, db, config, f'reconcile:stars:{bid}',
+                        f'⚠️ <b>Падает сверка кассы Stars</b>\n'
+                        f'Касса: <code>{bid}</code>\n'
+                        f'Ошибка: {esc(str(result.get("error") or result.get("reason") or "unknown")[:180])}',
+                    )
 
         await asyncio.gather(*(sync_receiver(rec) for rec in receivers), return_exceptions=True)
 
@@ -262,7 +286,7 @@ async def recover_crypto_invoices(db: Database, payments: Payments, crypto: Cryp
             )
 
 
-async def reconcile_external(config: Config, db: Database, payments: Payments):
+async def reconcile_external(config: Config, db: Database, payments: Payments, bot: Bot | None = None):
     # Disabling checkout must not interrupt reconciliation of already issued invoices.
     crypto = payments.crypto if payments.crypto.token else None
     banks = tuple(payments.bank_adapters) or (None,)
@@ -306,8 +330,17 @@ async def reconcile_external(config: Config, db: Database, payments: Payments):
         try:
             await payments.reconcile(order, refund_only=paid or awaiting_refund,
                                      crypto=crypto if order['provider'] == 'cryptopay' else None)
-        except Exception:
+            if order.get('reconcile_failure_at'):
+                await resolve_ops_alert(db, f"reconcile:{order['provider']}")
+        except Exception as exc:
             logger.warning('External reconciliation failed for order %s', order['id'], exc_info=True)
+            if order.get('external_id') and bot is not None:
+                await fire_ops_alert(
+                    bot, db, config, f"reconcile:{order['provider']}",
+                    f"⚠️ <b>Падает сверка платежей ({esc(str(order['provider']))})</b>\n"
+                    f"Заказ: <code>{esc(order['id'][:8])}</code>\n"
+                    f"Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(str(exc)[:180])}",
+                )
         finally:
             current = await db.read('SELECT * FROM orders WHERE id=?', (order['id'],))
             if not current or current['status'] == 'failed' or (
@@ -348,7 +381,8 @@ async def notify_purchase_expiry(bot: Bot, access: AccessManager):
     await access.notify_expiry(bot, before=False)
 
 
-async def dispatch_marketing(bot: Bot, db: Database, shop: Shop, payments: Payments | None = None):
+async def dispatch_marketing(bot: Bot, db: Database, shop: Shop, payments: Payments | None = None,
+                             config: Config | None = None):
     for dispatch in (
         dispatch_abandoned_cart_reminders,
         dispatch_promo_expiry_reminders,
@@ -365,7 +399,7 @@ async def dispatch_marketing(bot: Bot, db: Database, shop: Shop, payments: Payme
                 if dispatch is dispatch_trial_upsell_touchpoints:
                     await dispatch(bot, db, shop, include_pre_expiry=False)
                 elif dispatch is dispatch_micro_offers:
-                    await dispatch(bot, db, payments=payments)
+                    await dispatch(bot, db, payments=payments, config=config)
                 else:
                     await dispatch(bot, db, shop)
         except Exception:

@@ -542,12 +542,13 @@ def _insert_order_con(con: sqlite3.Connection, *, order_id: str, user_id: int, t
         '''INSERT INTO orders(id,user_id,tariff_id,title,amount_rub,amount_stars,
            duration_days,channels,promo_code,provider,created_at,expires_at,delivery_urls,
            greeting_event_id,order_kind,partner_id,storefront_layout,storefront_experiment_id,
-           payment_bot_id)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+           payment_bot_id,is_test)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                  COALESCE((SELECT is_test FROM users WHERE user_id=?), 0))''',
         (order_id, user_id, tariff_id, title, rub, stars, days, json.dumps(channels), promo_code,
          provider, timestamp, expiry, json.dumps(urls), event_id, order_kind, partner_id, layout,
          storefront_experiment_for(user_id) if provider != 'admin' and partner_id is None else None,
-         payment_bot_id),
+         payment_bot_id, user_id),
     )
     return dict(con.execute('SELECT * FROM orders WHERE id=?', (order_id,)).fetchone())
 

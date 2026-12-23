@@ -10,7 +10,10 @@ from time import time
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import InlineKeyboardMarkup
 
-from .db import DEFAULT_SETTINGS, Database, in_seconds, now
+from .db import (
+    DEFAULT_SETTINGS, Database, commercial_order_sql, in_seconds,
+    non_test_user_exists_sql, non_test_user_sql, now,
+)
 from .experiments import exposure_con
 from .storefront import LAYOUT_LABELS, POST_LAYOUT, storefront_experiment_for, storefront_layout_for
 
@@ -50,9 +53,9 @@ def hot_abandoners_sql(alias: str = 'u') -> str:
     return (
         f"NOT {is_blocked_sql(alias)} "
         f"AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id "
-        "AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL) "
+        f"AND o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL) "
         f"AND (EXISTS (SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id "
-        "AND o.provider!='admin' AND o.status IN ('pending','expired','failed')) "
+        f"AND {commercial_order_sql('o')} AND o.status IN ('pending','expired','failed')) "
         f"OR EXISTS (SELECT 1 FROM screen_views sv WHERE sv.user_id={alias}.user_id "
         "AND sv.screen_key='checkout'))"
     )
@@ -234,15 +237,16 @@ async def record_engagement(db: Database, user_id: int, payload: str = '', *, st
 
 async def funnel_summary(db: Database, days: int | None, chat_id: int | None = None):
     cutoff = request_cutoff(days)
-    return await db.read("""WITH cohort AS (
+    return await db.read(f"""WITH cohort AS (
         SELECT e.user_id,MAX(e.sent_at IS NOT NULL) AS delivered,MAX(e.engaged_at IS NOT NULL) AS engaged,
             MAX(e.sent_at IS NOT NULL AND EXISTS (
                 SELECT 1 FROM orders o WHERE o.greeting_event_id=e.id AND o.status='paid'
-                    AND o.provider!='admin' AND o.refund_requested_at IS NULL)) AS bought,
+                    AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL)) AS bought,
             MAX(e.engaged_at IS NOT NULL AND EXISTS (
                 SELECT 1 FROM orders o WHERE o.greeting_event_id=e.id AND o.status='paid'
-                    AND o.provider!='admin' AND o.refund_requested_at IS NULL AND o.created_at>=e.engaged_at)) AS engaged_bought
+                    AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL AND o.created_at>=e.engaged_at)) AS engaged_bought
         FROM greeting_events e WHERE requested_at>=? AND (? IS NULL OR chat_id=?)
+          AND {non_test_user_exists_sql('e.user_id')}
         GROUP BY e.user_id
     )
     SELECT COUNT(*) AS requested,COALESCE(SUM(delivered),0) AS delivered,
@@ -263,7 +267,7 @@ async def product_sales(db: Database, days: int | None, limit: int, offset: int,
             SUM(CASE WHEN o.provider='stars' THEN o.amount_stars ELSE 0 END) AS stars,
             SUM(CASE WHEN o.provider!='stars' THEN o.amount_rub ELSE 0 END) AS rub
         FROM orders o LEFT JOIN tariffs t ON t.id=o.tariff_id
-        WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff
+        WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL AND o.paid_at>=:cutoff
           {source_filter}
           AND (:chat_id IS NULL OR EXISTS (
             SELECT 1 FROM greeting_events e WHERE e.id=o.greeting_event_id AND e.user_id=o.user_id AND e.chat_id=:chat_id
@@ -385,7 +389,7 @@ async def campaign_summary(db: Database, days: int | None):
     net_expr = net_revenue_sql('o')
     return await db.read(f"""WITH touches AS (
         SELECT *, datetime(sent_at, :window) AS attribution_deadline
-        FROM campaign_touches WHERE sent_at>=:cutoff
+        FROM campaign_touches WHERE sent_at>=:cutoff AND {non_test_user_exists_sql('user_id')}
     )
         SELECT c.campaign,
         COUNT(DISTINCT c.user_id) AS sent,
@@ -399,7 +403,7 @@ async def campaign_summary(db: Database, days: int | None):
         FROM touches c
         LEFT JOIN campaign_orders a ON a.touch_id=c.id
         LEFT JOIN orders o ON o.id=a.order_id AND o.user_id=c.user_id
-          AND o.status='paid' AND o.refund_requested_at IS NULL AND o.provider!='admin'
+          AND o.status='paid' AND o.refund_requested_at IS NULL AND {commercial_order_sql('o')}
           AND datetime(a.clicked_at) BETWEEN datetime(c.sent_at) AND c.attribution_deadline
           AND datetime(o.paid_at) BETWEEN datetime(a.clicked_at) AND c.attribution_deadline
         GROUP BY c.campaign""",
@@ -419,11 +423,11 @@ async def checkout_summary(db: Database, days: int | None, *, source: str = 'all
         else ''
     )
     return await db.read(f"""WITH started AS (
-        SELECT user_id, first_start_at, last_viewed_at FROM users WHERE first_start_at>=? {user_filter}
+        SELECT user_id, first_start_at, last_viewed_at FROM users WHERE first_start_at>=? AND COALESCE(is_test, 0)=0 {user_filter}
     ), checkout AS (
         SELECT o.user_id, MAX(o.status='paid' AND o.refund_requested_at IS NULL) AS bought
         FROM orders o JOIN started u ON u.user_id=o.user_id
-        WHERE o.created_at>=u.first_start_at AND o.provider!='admin' {order_filter}
+        WHERE o.created_at>=u.first_start_at AND {commercial_order_sql('o')} {order_filter}
           AND (o.invoice_sent_at IS NOT NULL OR o.payment_url!='' OR o.external_id!=''
             OR o.checkout_id!='' OR o.paid_at IS NOT NULL OR o.status='review')
         GROUP BY o.user_id
@@ -435,12 +439,12 @@ async def checkout_summary(db: Database, days: int | None, *, source: str = 'all
 
 # Include historically settled refunds when finding the first payment, but
 # exclude them from the reported counts and amounts.
-_PAYMENT_NUMBERS = """SELECT o.user_id,o.tariff_id,o.title,o.greeting_event_id,o.created_at,o.paid_at,
-    o.status,o.refund_requested_at,o.provider,o.amount_stars,o.amount_rub,o.partner_id,
+_PAYMENT_NUMBERS = f"""SELECT o.user_id,o.tariff_id,o.title,o.greeting_event_id,o.created_at,o.paid_at,
+    o.status,o.refund_requested_at,o.provider,o.amount_stars,o.amount_rub,o.partner_id,o.is_test,
     ROW_NUMBER() OVER (
     PARTITION BY o.user_id ORDER BY o.paid_at,o.created_at,o.rowid
 ) AS payment_number FROM orders o
-WHERE o.provider!='admin' AND o.status IN ('paid','refunded') AND o.paid_at IS NOT NULL"""
+WHERE {commercial_order_sql('o')} AND o.status IN ('paid','refunded') AND o.paid_at IS NOT NULL"""
 
 
 async def payment_breakdown(db: Database, days: int | None, *, source: str = 'all', partner_id: int | None = None):
@@ -469,14 +473,14 @@ async def acquisition_summary(db: Database, days: int | None, chat_id: int | Non
     )
     return await db.read(f"""WITH requests AS (
         SELECT e.id,e.user_id,e.sent_at,e.bot_started_at FROM greeting_events e
-        WHERE e.requested_at>=:cutoff AND (:chat_id IS NULL OR e.chat_id=:chat_id) {source_filter}
+        WHERE e.requested_at>=:cutoff AND (:chat_id IS NULL OR e.chat_id=:chat_id) AND {non_test_user_exists_sql('e.user_id')} {source_filter}
     ), numbered AS ({_PAYMENT_NUMBERS}), cohort AS (
         SELECT user_id, MAX(sent_at IS NOT NULL) AS delivered, MAX(bot_started_at IS NOT NULL) AS started
         FROM requests GROUP BY user_id
     ), issued AS (
         SELECT COUNT(DISTINCT r.user_id) AS buyers
         FROM requests r JOIN orders o ON o.greeting_event_id=r.id AND o.user_id=r.user_id
-        WHERE r.bot_started_at IS NOT NULL AND o.created_at>=r.bot_started_at AND o.provider!='admin'
+        WHERE r.bot_started_at IS NOT NULL AND o.created_at>=r.bot_started_at AND {commercial_order_sql('o')}
           AND (o.invoice_sent_at IS NOT NULL OR o.payment_url!='' OR o.external_id!=''
             OR o.checkout_id!='' OR o.paid_at IS NOT NULL OR o.status='review')
     ), paid AS (
@@ -709,7 +713,7 @@ async def owner_pnl_summary(db: Database, days: int | None) -> dict:
             AS own_cactus_pending,
         COUNT(CASE WHEN provider='cactuspay' AND cactus_fee_minor IS NULL AND partner_id IS NOT NULL THEN 1 END)
             AS partner_cactus_pending
-        FROM orders WHERE status='paid' AND provider!='admin' AND refund_requested_at IS NULL AND paid_at>=:cutoff""",
+        FROM orders WHERE status='paid' AND provider!='admin' AND COALESCE(is_test, 0)=0 AND refund_requested_at IS NULL AND paid_at>=:cutoff""",
         {'cutoff': report_cutoff(days), **rates})
     timestamp = now()
     liabilities = await db.read("""WITH earnings AS (
@@ -824,19 +828,21 @@ _GENERAL_SCREENS = ('catalog', 'stats', 'help', 'reviews', 'info')
 
 
 def _user_source_sql(alias: str, source: str) -> str:
+    base = f'AND {non_test_user_sql(alias)}'
     if source == 'owner':
-        return f"AND COALESCE({alias}.source_kind, '') != 'partner'"
+        return f"{base} AND COALESCE({alias}.source_kind, '') != 'partner'"
     if source == 'partner':
-        return f"AND {alias}.source_kind = 'partner'"
-    return ''
+        return f"{base} AND {alias}.source_kind = 'partner'"
+    return base
 
 
 def _order_source_sql(alias: str, source: str) -> str:
+    base = f'AND COALESCE({alias}.is_test, 0)=0'
     if source == 'owner':
-        return f'AND {alias}.partner_id IS NULL'
+        return f'{base} AND {alias}.partner_id IS NULL'
     if source == 'partner':
-        return f'AND {alias}.partner_id IS NOT NULL'
-    return ''
+        return f'{base} AND {alias}.partner_id IS NOT NULL'
+    return base
 
 
 def _base_users_cte(source: str) -> str:
@@ -850,7 +856,7 @@ def _base_users_cte(source: str) -> str:
       {_user_source_sql('u', source)}
     UNION
     SELECT o.user_id FROM orders o
-    WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+    WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
       AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff
       {_order_source_sql('o', source)}"""
 
@@ -945,7 +951,7 @@ async def storefront_conversion_summary(db: Database, days: int | None, *, sourc
         ), paid AS (
             SELECT o.storefront_layout, o.user_id, COUNT(*) AS orders
             FROM orders o
-            WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+            WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
               AND o.paid_at>=:cutoff {_order_source_sql('o', source)}
             GROUP BY o.storefront_layout, o.user_id
         ), audience AS (
@@ -986,7 +992,7 @@ async def screen_views_summary(db: Database, days: int | None, *, source: str = 
         SELECT
             (SELECT COUNT(*) FROM base_users) AS base_users,
             (SELECT COUNT(DISTINCT o.user_id) FROM orders o
-             WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+             WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff
                {_order_source_sql('o', source)}) AS buyers,
             COUNT(DISTINCT CASE WHEN screen_key = 'catalog' THEN user_id END) AS catalog_users,
@@ -1042,7 +1048,7 @@ async def _tariff_views_rows(db: Database, days: int | None, *, source: str = 'a
         f"""WITH period_paid AS (
             SELECT o.user_id, o.tariff_id
             FROM orders o
-            WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+            WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
               AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff AND o.tariff_id IS NOT NULL
               {_order_source_sql('o', source)}
         ),
@@ -1095,12 +1101,12 @@ async def _tariff_views_rows(db: Database, days: int | None, *, source: str = 'a
                    COALESCE(SUM(CASE WHEN o.provider != 'stars' THEN o.amount_rub ELSE 0 END), 0) AS rub,
                    COALESCE(SUM(CASE WHEN o.provider = 'stars' THEN o.amount_stars ELSE 0 END), 0) AS stars,
                    (SELECT o2.title FROM orders o2
-                    WHERE o2.tariff_id = o.tariff_id AND o2.status = 'paid' AND o2.provider != 'admin'
+                    WHERE o2.tariff_id = o.tariff_id AND o2.status = 'paid' AND {commercial_order_sql('o2')}
                       AND o2.refund_requested_at IS NULL AND o2.paid_at IS NOT NULL AND o2.paid_at >= :cutoff
                       {_order_source_sql('o2', source)}
                     ORDER BY o2.paid_at DESC, o2.created_at DESC, o2.rowid DESC LIMIT 1) AS latest_title
         FROM orders o
-        WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+        WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
           AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff AND o.tariff_id IS NOT NULL
           {_order_source_sql('o', source)}
         GROUP BY o.tariff_id""",
@@ -1111,13 +1117,13 @@ async def _tariff_views_rows(db: Database, days: int | None, *, source: str = 'a
 
     first_rows = await db.read(
         f"""WITH first_tariff_orders AS (
-            SELECT o.user_id, o.tariff_id, o.paid_at, o.partner_id,
+            SELECT o.user_id, o.tariff_id, o.paid_at, o.partner_id, o.is_test,
                    ROW_NUMBER() OVER (
                        PARTITION BY o.user_id, o.tariff_id
                        ORDER BY o.paid_at, o.created_at, o.rowid
                    ) AS rn
             FROM orders o
-            WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+            WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
               AND o.paid_at IS NOT NULL AND o.tariff_id IS NOT NULL
         )
         SELECT f.tariff_id, f.paid_at, sv.first_viewed_at, u.first_start_at
@@ -1275,7 +1281,7 @@ async def tariff_deep_dive(db: Database, tariff_id: int, days: int | None, *, so
         FROM orders o
         JOIN viewers v ON v.user_id = o.user_id
         LEFT JOIN tariffs t ON t.id = o.tariff_id
-        WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+        WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
           AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff
           AND o.tariff_id IS NOT NULL AND o.tariff_id != :tid
           {_order_source_sql('o', source)}
@@ -1401,7 +1407,7 @@ async def behavior_insights_report(db: Database, days: int | None, *, source: st
         paid_users AS (
             SELECT DISTINCT o.user_id
             FROM orders o
-            WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+            WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
               AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff
               {_order_source_sql('o', source)}
         ),
@@ -1461,7 +1467,7 @@ async def behavior_insights_report(db: Database, days: int | None, *, source: st
         paid_users AS (
             SELECT DISTINCT o.user_id
             FROM orders o
-            WHERE o.status = 'paid' AND o.provider != 'admin' AND o.refund_requested_at IS NULL
+            WHERE o.status = 'paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
               AND o.paid_at IS NOT NULL AND o.paid_at >= :cutoff
               {_order_source_sql('o', source)}
         )
@@ -1527,7 +1533,7 @@ async def payment_methods_funnel(db: Database, days: int | None, *, source: str 
                o.payment_url, o.external_id, o.checkout_id, o.paid_at, o.refund_requested_at,
                o.invoice_failure_at, o.invoice_rejected_at
         FROM orders o
-        WHERE o.created_at >= :cutoff AND o.provider != 'admin'
+        WHERE o.created_at >= :cutoff AND {commercial_order_sql('o')}
           {_order_source_sql('o', source)}
     )"""
     summary = await db.read(
@@ -1649,7 +1655,7 @@ async def audience_health_summary(db: Database, days: int | None = None, *, sour
     net_expr = net_revenue_sql('o')
     blocked_expr = is_blocked_sql('u')
     via_expr = via_greeting_sql('u')
-    where_parts = []
+    where_parts = [non_test_user_sql('u')]
     params: dict = {**rates}
     if days is not None:
         where_parts.append('COALESCE(u.first_start_at, u.created_at) >= :cutoff')
@@ -1670,13 +1676,13 @@ async def audience_health_summary(db: Database, days: int | None = None, *, sour
                CASE WHEN {via_expr} THEN 1 ELSE 0 END AS via_greeting,
                CASE WHEN EXISTS (
                    SELECT 1 FROM orders o WHERE o.user_id=u.user_id
-                     AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                     AND o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                ) THEN 1 ELSE 0 END AS is_buyer,
                CASE WHEN EXISTS (
                    SELECT 1 FROM screen_views sv WHERE sv.user_id=u.user_id AND sv.screen_key='checkout'
                ) OR EXISTS (
                    SELECT 1 FROM orders o WHERE o.user_id=u.user_id
-                     AND o.provider!='admin' AND o.status IN ('pending','expired','failed')
+                     AND {commercial_order_sql('o')} AND o.status IN ('pending','expired','failed')
                ) THEN 1 ELSE 0 END AS reached_checkout,
                CASE WHEN EXISTS (
                    SELECT 1 FROM screen_views sv WHERE sv.user_id=u.user_id AND sv.screen_key='preview'
@@ -1718,7 +1724,7 @@ async def audience_health_summary(db: Database, days: int | None = None, *, sour
                                     THEN ROUND(o.amount_stars * :star_usd * :usd_rub, 2)
                                     ELSE {net_expr} END) AS max_rub
                     FROM orders o JOIN base b ON b.user_id=o.user_id
-                    WHERE o.provider!='admin' AND o.status IN ('pending','expired','failed')
+                    WHERE {commercial_order_sql('o')} AND o.status IN ('pending','expired','failed')
                       AND b.blocked = 0 AND b.is_buyer = 0
                     GROUP BY o.user_id
                 )
@@ -1783,11 +1789,11 @@ async def users_origin_summary(db: Database) -> dict[str, int]:
             (SELECT COUNT(*) FROM (
                 SELECT o.user_id FROM users u
                 JOIN orders o ON o.user_id=u.user_id
-                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                WHERE o.status='paid' AND {commercial_order_sql('o')} AND {non_test_user_sql('u')} AND o.refund_requested_at IS NULL
                 GROUP BY o.user_id
                 HAVING COALESCE(SUM(o.amount_rub), 0) > 0
             )) AS whales
-        FROM users u"""
+        FROM users u WHERE {non_test_user_sql('u')}"""
     ) or {}
     total = int(row.get('total') or 0)
     from_greetings = int(row.get('from_greetings') or 0)
@@ -1818,7 +1824,7 @@ async def cohort_behavior_summary(db: Database, days: int | None, *, source: str
     cutoff = report_cutoff(days)
     blocked_expr = is_blocked_sql('u')
     via_expr = via_greeting_sql('u')
-    where_parts = []
+    where_parts = [non_test_user_sql('u')]
     params: dict = {}
     if days is not None:
         where_parts.append('COALESCE(u.first_start_at, u.created_at) >= :cutoff')
@@ -1839,14 +1845,14 @@ async def cohort_behavior_summary(db: Database, days: int | None, *, source: str
                CASE WHEN {via_expr} THEN 0 ELSE 1 END AS is_direct,
                CASE WHEN EXISTS (
                    SELECT 1 FROM orders o WHERE o.user_id=u.user_id
-                     AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                     AND o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                ) THEN 1 ELSE 0 END AS is_buyer,
                CASE WHEN EXISTS (
                    SELECT 1 FROM orders o WHERE o.user_id=u.user_id
-                     AND o.provider!='admin' AND o.status IN ('pending','expired','failed')
+                     AND {commercial_order_sql('o')} AND o.status IN ('pending','expired','failed')
                ) THEN 1 ELSE 0 END AS has_unpaid,
                (SELECT MIN(o.paid_at) FROM orders o WHERE o.user_id=u.user_id
-                  AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                  AND o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND o.paid_at IS NOT NULL) AS first_paid_at
         FROM users u
         {where_sql}
@@ -1944,7 +1950,7 @@ async def cohort_behavior_summary(db: Database, days: int | None, *, source: str
                        COUNT(DISTINCT o.provider) AS prov_cnt,
                        MAX(CASE WHEN o.status='paid' AND o.refund_requested_at IS NULL THEN 1 ELSE 0 END) AS bought
                 FROM orders o JOIN seg ON seg.user_id=o.user_id
-                WHERE o.provider!='admin'
+                WHERE {commercial_order_sql('o')}
                 GROUP BY o.user_id
             )
             SELECT CASE WHEN prov_cnt >= 2 THEN 'multi' ELSE 'single' END AS grp,

@@ -42,6 +42,21 @@ def owner_acquisition_sql(alias: str) -> str:
     )"""
 
 
+def non_test_user_sql(alias: str = 'u') -> str:
+    """SQL predicate excluding explicitly marked test accounts."""
+    return f'COALESCE({alias}.is_test, 0)=0'
+
+
+def non_test_user_exists_sql(user_id_expr: str) -> str:
+    """SQL predicate excluding events belonging to explicitly marked test accounts."""
+    return f'NOT EXISTS (SELECT 1 FROM users _tu WHERE _tu.user_id={user_id_expr} AND COALESCE(_tu.is_test, 0)=1)'
+
+
+def commercial_order_sql(alias: str = 'o') -> str:
+    """SQL predicate for non-admin, non-test commercial orders (history stays intact)."""
+    return f"{alias}.provider!='admin' AND COALESCE({alias}.is_test, 0)=0"
+
+
 NON_PAID_WELCOME_CHANNELS_SQL = (
     'SELECT w.* FROM welcome_channels w WHERE w.partner_id IS NULL '
     f"AND NOT EXISTS ({_paid_channel_exists_sql('w.chat_id', _PAID_PATTERN_EXPR)}) "
@@ -2314,6 +2329,7 @@ class Database:
                         global_position INTEGER NOT NULL,
                         shown_rub INTEGER NOT NULL DEFAULT 0,
                         shown_stars INTEGER NOT NULL DEFAULT 0,
+                        price_displayed INTEGER NOT NULL DEFAULT 0,
                         layout TEXT NOT NULL DEFAULT '',
                         order_signature TEXT NOT NULL DEFAULT '',
                         source_kind TEXT NOT NULL DEFAULT '',
@@ -2354,6 +2370,25 @@ class Database:
                     from .product_analytics import seed_baseline_tariff_versions_con
                     seed_baseline_tariff_versions_con(con)
 
+                    # Test flags (analytics-only exclusion without deleting history),
+                    # catalog price visibility marker, and persistent deduped ops alerts.
+                    for table, column, definition in (
+                        ('users', 'is_test', 'INTEGER NOT NULL DEFAULT 0'),
+                        ('orders', 'is_test', 'INTEGER NOT NULL DEFAULT 0'),
+                        ('catalog_impressions', 'price_displayed', 'INTEGER NOT NULL DEFAULT 0'),
+                    ):
+                        existing_cols = {row[1] for row in con.execute(f'PRAGMA table_info({table})')}
+                        if column not in existing_cols:
+                            con.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+                    con.execute('CREATE INDEX IF NOT EXISTS orders_is_test ON orders(is_test) WHERE is_test != 0')
+                    con.execute('CREATE INDEX IF NOT EXISTS users_is_test ON users(is_test) WHERE is_test != 0')
+                    con.execute('''CREATE TABLE IF NOT EXISTS ops_alerts(
+                        alert_key TEXT PRIMARY KEY,
+                        last_sent_at TEXT NOT NULL,
+                        resolved_at TEXT,
+                        detail TEXT NOT NULL DEFAULT ''
+                    )''')
+
                     # Seed dormant promo code for broadcast campaigns; disabled on entry
                     # so cold traffic checks out at storefront prices without extra friction.
                     con.execute('''INSERT OR IGNORE INTO promos(code, discount, max_uses, enabled)
@@ -2378,7 +2413,8 @@ class Database:
 
     async def owner_acquisition_requests(self, requested_since: int) -> int:
         result = await self.read(f"""SELECT COUNT(DISTINCT e.user_id) AS requests FROM greeting_events e
-            WHERE e.requested_at>=? AND {owner_acquisition_sql('e')}""", (requested_since,))
+            WHERE e.requested_at>=? AND {owner_acquisition_sql('e')}
+              AND {non_test_user_exists_sql('e.user_id')}""", (requested_since,))
         return result['requests']
 
     async def greeting_panel_channels(self, limit: int, offset: int) -> list[dict]:

@@ -418,7 +418,7 @@ class CactusPayAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buttons[0][0].callback_data, 'ext_pay:cactuspay:1')
         self.assertIn('Карта РФ / СБП', buttons[0][0].text)
 
-        # First create times out -> sends loading post, deletes it, reports error, keeps order retryable.
+        # First create times out -> sends loading post, deletes it, alerts admin once, reports error, keeps order retryable.
         before_fail = len(self.session.for_method('sendMessage'))
         with patch('aurora_bot.payments._json_post', new_callable=AsyncMock, side_effect=TimeoutError):
             await self.click(202, 'ext_pay:cactuspay:1')
@@ -426,7 +426,8 @@ class CactusPayAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Подождите', fail_msgs[0].text)
         self.assertIn('Не удалось создать счёт', fail_msgs[-1].text)
         self.assertEqual(fail_msgs[-1].reply_markup.inline_keyboard[0][0].callback_data, 'pay_options:1')
-        self.session.sent_messages[-2].delete.assert_awaited_once()
+        self.session.sent_messages[before_fail].delete.assert_awaited_once()
+        self.assertTrue(any(m.chat_id == 99 and 'cactuspay' in m.text for m in fail_msgs))
         pending = await self.db.read("SELECT * FROM orders WHERE user_id=202 AND provider='cactuspay'")
         self.assertTrue(pending['invoice_sending_at'])
         self.assertEqual(pending['external_id'], '')

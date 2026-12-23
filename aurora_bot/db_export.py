@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import zipfile
 
+from .db import commercial_order_sql, non_test_user_sql
 from .journey import SESSION_CTES, TIMELINE_SQL, _read_summary
 from .product_analytics import COHORT_HORIZONS
 
@@ -53,6 +54,7 @@ _OMITTED_TABLES_REASON = {
     'welcome_deliveries': 'transient greeting payload queue',
     'welcome_requests': 'transient dedup cache',
     'paid_order_channels': 'private channel IDs (covered by order/grants metadata)',
+    'ops_alerts': 'operational alert cooldown state',
 }
 
 
@@ -126,13 +128,14 @@ def _compute_cohort_csv_rows(con: sqlite3.Connection, rates: dict[str, float]) -
                        CAST(strftime('%s', COALESCE(u.first_start_at, u.created_at)) AS INTEGER) AS start_unix,
                        substr(COALESCE(u.first_start_at, u.created_at), 1, 10) AS start_day
                 FROM users u WHERE COALESCE(u.first_start_at, u.created_at) IS NOT NULL
+                  AND {non_test_user_sql('u')}
             ),
             paid AS (
                 SELECT o.user_id,
                        CAST(strftime('%s', o.paid_at) AS INTEGER) AS paid_unix,
                        ({est_expr}) AS est_net_rub
                 FROM orders o JOIN cohort c ON c.user_id=o.user_id
-                WHERE o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
+                WHERE o.status='paid' AND {commercial_order_sql('o')} AND o.refund_requested_at IS NULL
                   AND o.paid_at IS NOT NULL AND CAST(strftime('%s', o.paid_at) AS INTEGER) >= c.start_unix
             )
             SELECT c.start_unix, c.start_day,
@@ -293,7 +296,7 @@ def analysis_export(source: str, directory: Path, name: str) -> Path:
                           last_viewed_at, view_reminder_sent, view_reminder_sent_at,
                           promo_push_sent, promo_push_sent_at, promo_push_code AS promo_push_ref,
                           promo_expiry_reminder_sent, cold_nudge_sent, winback_push_sent,
-                          last_review_push_at, broadcast_opt_in, broadcast_opt_out, menu_revision
+                          last_review_push_at, broadcast_opt_in, broadcast_opt_out, menu_revision, is_test
                    FROM users""",
                 {'customer': customer, 'partner': customer, 'active_promo_ref': promo, 'promo_push_ref': promo},
                 source_tables=('users',),
@@ -321,7 +324,7 @@ def analysis_export(source: str, directory: Path, name: str) -> Path:
                 write_csv(
                     'catalog_impressions.csv',
                     """SELECT id, user_id AS customer, tariff_id AS product, tariff_version_id AS version_id,
-                              page, position, global_position, shown_rub, shown_stars,
+                              page, position, global_position, shown_rub, shown_stars, price_displayed,
                               layout, order_signature, source_kind, premium, shown_at
                        FROM catalog_impressions ORDER BY shown_at, id""",
                     {'customer': customer},
@@ -339,8 +342,8 @@ def analysis_export(source: str, directory: Path, name: str) -> Path:
                           partner_id AS partner, partner_share_pct, partner_rub, partner_stars, partner_available_at,
                           storefront_layout, storefront_experiment_id, greeting_event_id AS greeting,
                           duration_days, notice_sent, notice_sent_at, invoice_failure_at, invoice_failure_kind,
-                          invoice_rejected_at, reconcile_failure_at, cart_reminder_sent, whale_alert_sent,
-                          CASE WHEN provider!='admin' AND status='paid' AND refund_requested_at IS NULL THEN 1 ELSE 0 END AS is_revenue
+                          invoice_rejected_at, reconcile_failure_at, cart_reminder_sent, whale_alert_sent, is_test,
+                          CASE WHEN provider!='admin' AND COALESCE(is_test,0)=0 AND status='paid' AND refund_requested_at IS NULL THEN 1 ELSE 0 END AS is_revenue
                    FROM orders""",
                 {'order_ref': order, 'customer': customer, 'receiver': receiver, 'partner': customer,
                  'greeting': greeting, 'promo_ref': promo},

@@ -20,7 +20,7 @@ from aurora_bot.service import Shop
 from aurora_bot.payments import Payments
 from aurora_bot.stars_receivers import StarsReceivers
 from aurora_bot.access import AccessManager
-from aurora_bot.alerts import dispatch_partner_purchase_alerts
+from aurora_bot.alerts import check_sale_channels_health, dispatch_partner_purchase_alerts
 from aurora_bot.workers import (
     dispatch_marketing, maintain_access, notify_purchase_expiry, reconcile_external, reconcile_stars, run_periodically,
 )
@@ -119,14 +119,15 @@ async def main():
         await resume_manual_broadcast(bot, db)
         jobs = [
             ('access', 5, maintain_access, bot, db, access, config),
+            ('channel_health', 600, check_sale_channels_health, bot, db, config),
             ('partner_purchase_alerts', 5, dispatch_partner_purchase_alerts, bot, db),
             ('access_notices', 10, notify_purchase_expiry, bot, access),
             ('payment_support', 15, retry_payment_support, bot, db, config),
-            ('marketing', 30, dispatch_marketing, bot, db, shop, payments),
-            ('stars', config.poll_seconds, reconcile_stars, bot, db, shop, stars_receivers),
+            ('marketing', 30, dispatch_marketing, bot, db, shop, payments, config),
+            ('stars', config.poll_seconds, reconcile_stars, bot, db, shop, stars_receivers, config),
             ('fx_cbr', 12 * 3600, sync_cbr_usd_rub, db),
             ('welcome_approvals', 1, retry_welcome_approvals, bot, db),
-            ('external', config.poll_seconds, reconcile_external, config, db, payments),
+            ('external', config.poll_seconds, reconcile_external, config, db, payments, bot),
         ]
         workers = [asyncio.create_task(run_periodically(*job), name=job[0]) for job in jobs]
         workers.append(asyncio.create_task(welcome_delivery.run(bot, db), name='welcome_deliveries'))
