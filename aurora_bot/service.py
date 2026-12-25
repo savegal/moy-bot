@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import json
 import re
 import sqlite3
-from time import monotonic
+from time import monotonic, time
 import uuid
 from urllib.parse import urlsplit
 
@@ -95,16 +95,26 @@ def matches_delivery(order, tariff, channels: list[int], urls: list[str]) -> boo
 
 
 _REPLACEABLE_ORDERS = """FROM orders o LEFT JOIN purchases p ON p.order_id=o.id
-    WHERE o.tariff_id=? AND (
-        (o.status IN ('pending','review','expired') AND o.refund_requested_at IS NULL) OR
+    WHERE o.tariff_id=? AND o.refund_requested_at IS NULL AND (
+        o.status IN ('pending','review','expired') OR
         (o.status='paid' AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))
     )"""
 
 
 def channel_link_conflicts(con: sqlite3.Connection, chat_id: int, url: str) -> bool:
     return bool(con.execute("""SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?
-        UNION ALL SELECT 1 FROM tariff_channel_links WHERE url=? AND chat_id!=? LIMIT 1""",
-        (url, chat_id, url, chat_id)).fetchone())
+        UNION ALL SELECT 1 FROM tariff_channel_links WHERE url=? AND chat_id!=?
+        UNION ALL SELECT 1 FROM corrected_access_links c JOIN grants g ON g.id=c.grant_id
+            WHERE c.url=? AND g.chat_id!=? LIMIT 1""",
+        (url, chat_id, url, chat_id, url, chat_id)).fetchone())
+
+
+def ensure_non_partner_channels(con: sqlite3.Connection, chat_ids: list[int]) -> None:
+    """Reject binding partner-owned welcome channels as paid sale channels."""
+    for chat_id in chat_ids:
+        if con.execute('SELECT 1 FROM welcome_channels WHERE chat_id=? AND partner_id IS NOT NULL',
+                       (int(chat_id),)).fetchone():
+            raise ShopError('Этот канал закреплён за партнёром. Сначала отвяжите его в разделе «Партнёры».')
 
 
 def bind_order_channels(con: sqlite3.Connection, order) -> list[int]:
@@ -568,7 +578,8 @@ class Shop:
         return await self.db.read('SELECT * FROM tariffs WHERE id=?', (tariff_id,))
 
     async def replace_tariff_delivery(self, tariff: dict, chat_id: int, *,
-                                      shared_url: str, actor: int, channel_title: str = '') -> tuple[int, int]:
+                                      shared_url: str, actor: int, channel_title: str = '',
+                                      verified_rights: bool = False) -> tuple[int, int]:
         """Use one new channel for this product, its active purchases, and outstanding orders."""
         tid = tariff['id']
 
@@ -577,6 +588,7 @@ class Shop:
             if not current or any(current[key] != tariff[key] for key in ('channel_ids', 'delivery_urls', 'duration_days',
                                                                          'allow_no_channel')):
                 raise ShopError('Выдача товара уже изменилась. Откройте замену заново.')
+            ensure_non_partner_channels(con, [chat_id])
             if channel_link_conflicts(con, chat_id, shared_url):
                 raise ShopError('Эта ссылка закреплена за другим каналом. Пришлите новую ссылку из нужного канала.')
 
@@ -589,7 +601,16 @@ class Shop:
             con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(?,?,?)
                 ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
                 (tid, chat_id, shared_url))
-            if channel_title:
+            if verified_rights:
+                rights_at = int(time())
+                con.execute("""INSERT INTO welcome_channels(chat_id,title,is_admin,can_invite,rights_at)
+                    VALUES(?,?,1,1,?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        title=COALESCE(NULLIF(excluded.title,''),welcome_channels.title),
+                        is_admin=1,can_invite=1,
+                        rights_at=MAX(COALESCE(welcome_channels.rights_at,0),excluded.rights_at)""",
+                    (chat_id, channel_title, rights_at))
+            elif channel_title:
                 con.execute("""INSERT INTO welcome_channels(chat_id,title) VALUES(?,?)
                     ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title""", (chat_id, channel_title))
             # Discard stale individual overrides for this product's new entry.

@@ -51,8 +51,9 @@ from .owner_reports import (
 )
 from .payments import GatewayError, Payments
 from .service import (
-    MAX_DURATION_DAYS, Shop, ShopError, bind_order_channels, channel_link_conflicts, channels_of, parse_date,
-    promo_discount_label, promo_has_discount, tariff_delivery, tariff_tier_kind, telegram_links, until, upgrade_config,
+    MAX_DURATION_DAYS, Shop, ShopError, bind_order_channels, channel_link_conflicts, channels_of,
+    ensure_non_partner_channels, parse_date, promo_discount_label, promo_has_discount, tariff_delivery,
+    tariff_tier_kind, telegram_links, until, upgrade_config,
 )
 from .access import AccessManager, delivery_card, validate_sale_channels
 from .greetings import inspect_channel
@@ -2998,10 +2999,14 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
                 )
                 allow_no_channel = int(text == '-' and not origin)
             def save(con):
+                bound_ids = channels_of(ids)
+                if bound_ids:
+                    ensure_non_partner_channels(con, bound_ids)
                 updated = con.execute("""UPDATE tariffs SET channel_ids=?,delivery_urls=?,allow_no_channel=?
-                    WHERE id=? AND active=? AND duration_days=? AND channel_ids=? AND delivery_urls=?""",
+                    WHERE id=? AND active=? AND duration_days=? AND channel_ids=? AND delivery_urls=?
+                      AND allow_no_channel=?""",
                     (ids, urls, allow_no_channel, tid, tariff['active'], tariff['duration_days'],
-                     tariff['channel_ids'], tariff['delivery_urls'])).rowcount
+                     tariff['channel_ids'], tariff['delivery_urls'], tariff['allow_no_channel'])).rowcount
                 if updated:
                     save_product_channel_links(con, shared)
                     con.executemany('DELETE FROM tariff_channel_links WHERE tariff_id=? AND chat_id=?',
@@ -3078,7 +3083,7 @@ async def delivery_replace_input(message: Message, state: FSMContext, bot: Bot, 
         await validate_sale_channels(bot, [new], force=True)
         active, opened = await shop.replace_tariff_delivery(
             data['tariff'], new, shared_url=buyer_link, actor=message.from_user.id,
-            channel_title=origin.chat.title or '',
+            channel_title=origin.chat.title or '', verified_rights=True,
         )
     except ShopError as exc:
         return await message.answer(esc(exc))
@@ -3151,6 +3156,9 @@ async def new_tariff_save(message: Message, state: FSMContext, db: Database, bot
             return await product_step(message, position + 1)
         ids, urls, shared = await delivery_values(bot, text, values['duration_days'], origin=origin)
         def create(con):
+            bound_ids = channels_of(ids)
+            if bound_ids:
+                ensure_non_partner_channels(con, bound_ids)
             row = con.execute("""INSERT INTO tariffs(title,description,rub,stars,duration_days,channel_ids,delivery_urls,
                                                   allow_no_channel,active)
                 VALUES(?,?,?,?,?,?,?,?,0)""", (values['title'], values['description'], values['rub'], values['stars'],
@@ -5034,21 +5042,36 @@ async def extend(message: Message, state: FSMContext, db: Database, access: Acce
             reset_grants = con.execute(
                 """UPDATE grants
                       SET state='need_link', last_error='', processing_at=NULL
-                    WHERE purchase_id=? AND superseded_at IS NULL AND state IN ('expired', 'error')""",
-                (purchase_id,),
+                    WHERE purchase_id=? AND superseded_at IS NULL AND state IN ('expired', 'error')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM tariff_channel_links t
+                          WHERE t.tariff_id=? AND t.chat_id=grants.chat_id AND t.retired_at IS NOT NULL
+                      )""",
+                (purchase_id, row['tariff_id']),
             ).rowcount
-            reopened = was_closed or bool(reset_grants)
+            retired_grants = con.execute(
+                """SELECT COUNT(*) FROM grants g
+                    WHERE g.purchase_id=? AND g.superseded_at IS NULL AND g.state IN ('expired', 'error')
+                      AND EXISTS (
+                          SELECT 1 FROM tariff_channel_links t
+                          WHERE t.tariff_id=? AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
+                      )""",
+                (purchase_id, row['tariff_id']),
+            ).fetchone()[0]
+            reopened = (was_closed and not retired_grants) or bool(reset_grants)
             if reopened:
                 con.execute(
                     'UPDATE orders SET notice_sent=0, notice_retry_at=NULL WHERE id=?',
                     (row['order_id'],),
                 )
-            return end, reopened
+            return end, reopened, int(retired_grants)
         async with access.lock:
-            end, reopened = await db.atomic(txn)
+            end, reopened, retired_grants = await db.atomic(txn)
         await db.audit(message.from_user.id, 'extend', f'{purchase_id}:{days}')
         await state.clear()
         note = ' Бот перевыпустит ссылки и уведомит покупателя.' if reopened else ''
+        if retired_grants:
+            note += ' ⚠️ Старый канал товара уже заменён — ссылка на него не переотправлена, выдайте доступ к новому каналу.'
         await message.answer(f'✅ Продлено до {short_date(end)}.{note}',
                              reply_markup=form_nav('🔑 Открыть доступ', f'adm:purchase:{purchase_id}'))
     except (ShopError, ValueError, TypeError) as exc:

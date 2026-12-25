@@ -372,10 +372,17 @@ class AccessManager:
         if not await self.db.paid_channel(chat_id):
             return 'unhandled'
         async with self.lock:
-            grant = await self.db.read(_CURRENT_CHANNEL_GRANT + ' ORDER BY g.id DESC LIMIT 1', (chat_id, user_id, now()))
+            grant = await self.db.read(
+                _CURRENT_CHANNEL_GRANT + " ORDER BY (p.expires_at IS NULL) DESC, COALESCE(p.expires_at, '') DESC, g.id DESC LIMIT 1",
+                (chat_id, user_id, now()),
+            )
             if grant:
                 # Keep approval serialized with refunds and access revocation.
-                await resolve_join_request(request, 'approve')
+                try:
+                    await resolve_join_request(request, 'approve')
+                except TelegramBadRequest as exc:
+                    if 'USER_ALREADY_PARTICIPANT' not in (exc.message or '').upper():
+                        raise
                 await self.db.execute(
                     "UPDATE grants SET state='joined',joined_at=COALESCE(joined_at, ?) WHERE id=?",
                     (now(), grant['id']),
