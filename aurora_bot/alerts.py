@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 
 from aiogram.exceptions import TelegramRetryAfter
 
@@ -18,6 +19,7 @@ from .service import (
     Shop, available_quick_promo, channels_of, price_with_promo, promo_discount_label, tariff_is_available,
     tariff_tier_kind, upgrade_settings,
 )
+from .stars_security import redact_secrets
 from .ui import (
     button_tariff_name, cb, duration_phrase, esc, fmt_money, fmt_rub, kb, plural_channels, remaining_time_label,
     tariff_channel_count,
@@ -111,13 +113,64 @@ async def fire_ops_alert(
     return delivered
 
 
+_BACKGROUND_ERROR_RE = re.compile(r'\s*\(background on this error.*', re.IGNORECASE | re.DOTALL)
+
+
+def format_alert_error(exc: BaseException | str, *, max_len: int = 180) -> str:
+    """Format an error cleanly for ops alerts, redacting tokens and stripping aiogram doc links."""
+    if isinstance(exc, TelegramRetryAfter):
+        secs = max(1, int(getattr(exc, 'retry_after', 0) or 1))
+        return f'Лимит запросов Telegram, повтор через {secs} с'
+    text = redact_secrets(_BACKGROUND_ERROR_RE.sub('', str(exc or '')).strip())
+    if len(text) > max_len:
+        text = text[:max_len - 1].rstrip() + '…'
+    return text
+
+
+def _short_alert_title(title: str, max_len: int = 48) -> str:
+    text = str(title or '').strip()
+    return text if len(text) <= max_len else text[:max_len - 1].rstrip() + '…'
+
+
+def _failure_streaks(db: Database) -> dict[str, int]:
+    streaks = getattr(db, '_ops_failure_streaks', None)
+    if streaks is None:
+        streaks = {}
+        setattr(db, '_ops_failure_streaks', streaks)
+    return streaks
+
+
+def record_transient_failure(db: Database, alert_key: str) -> int:
+    """Increment and return the consecutive transient failure count for alert_key."""
+    key = str(alert_key)[:160]
+    streaks = _failure_streaks(db)
+    count = streaks.get(key, 0) + 1
+    streaks[key] = count
+    return count
+
+
+def reset_transient_failure(db: Database, alert_key: str) -> None:
+    """Clear the consecutive transient failure count for alert_key."""
+    streaks = getattr(db, '_ops_failure_streaks', None)
+    if isinstance(streaks, dict):
+        streaks.pop(str(alert_key)[:160], None)
+
+
 async def resolve_ops_alert(db: Database, alert_key: str) -> None:
     """Mark an active operational alert resolved so a future recurrence notifies immediately."""
     if db is None:
         return
+    clean_key = str(alert_key)[:160]
+    reset_transient_failure(db, clean_key)
+    active = await db.read(
+        'SELECT 1 FROM ops_alerts WHERE alert_key=? AND resolved_at IS NULL',
+        (clean_key,),
+    )
+    if not active:
+        return
     await db.execute(
         'UPDATE ops_alerts SET resolved_at=? WHERE alert_key=? AND resolved_at IS NULL',
-        (now(), str(alert_key)[:160]),
+        (now(), clean_key),
     )
 
 
@@ -125,7 +178,7 @@ async def check_sale_channels_health(bot, db: Database, config: Config | None) -
     """Verify bot admin/invite/restrict rights on all active sale channels and alert once per outage."""
     if bot is None or db is None or config is None or not config.admin_ids:
         return 0
-    from .access import validate_sale_channels
+    from .access import ChannelCheckUnavailable, validate_sale_channels
     from .service import ShopError, tariff_delivery
 
     rows = await db.read(
@@ -148,20 +201,48 @@ async def check_sale_channels_health(bot, db: Database, config: Config | None) -
     problems = 0
     for chat_id, titles in channels_map.items():
         alert_key = f'channel:{chat_id}'
-        try:
-            await validate_sale_channels(bot, [chat_id], force=True)
-        except ShopError as exc:
-            problems += 1
-            affected = ', '.join(esc(t[:40]) for t in titles[:5])
-            await fire_ops_alert(
-                bot, db, config, alert_key,
-                f'⚠️ <b>Проблема с каналом продаж</b>\n'
-                f'Канал: <code>{chat_id}</code>\n'
-                f'Затронутые товары: {affected}\n'
-                f'Причина: {esc(str(exc)[:220])}',
-            )
-        else:
+        exc: ShopError | None = None
+        for attempt in range(2):
+            try:
+                await validate_sale_channels(bot, [chat_id], force=True)
+            except ChannelCheckUnavailable as transient_exc:
+                exc = transient_exc
+                if attempt == 0 and (transient_exc.retry_after is None or transient_exc.retry_after <= 10):
+                    delay = max(1, transient_exc.retry_after) if transient_exc.retry_after is not None else 1.5
+                    await asyncio.sleep(delay)
+                    continue
+                break
+            except ShopError as err:
+                exc = err
+                break
+            else:
+                exc = None
+                break
+        if exc is None:
             await resolve_ops_alert(db, alert_key)
+            continue
+        problems += 1
+        affected = ', '.join(esc(_short_alert_title(t)) for t in titles[:5])
+        if isinstance(exc, ChannelCheckUnavailable):
+            # Ignore a single transient Telegram blip; alert on sustained failure across checks.
+            if record_transient_failure(db, alert_key) >= 2:
+                await fire_ops_alert(
+                    bot, db, config, alert_key,
+                    f'⚠️ <b>Не удаётся проверить канал продаж</b>\n'
+                    f'Канал: <code>{chat_id}</code>\n'
+                    f'Затронутые товары: {affected}\n'
+                    f'Причина: {esc(format_alert_error(exc, max_len=220))}',
+                )
+            if exc.retry_after is not None and exc.retry_after > 10:
+                break
+            continue
+        await fire_ops_alert(
+            bot, db, config, alert_key,
+            f'⚠️ <b>Проблема с каналом продаж</b>\n'
+            f'Канал: <code>{chat_id}</code>\n'
+            f'Затронутые товары: {affected}\n'
+            f'Причина: {esc(format_alert_error(exc, max_len=220))}',
+        )
     return problems
 
 

@@ -36,6 +36,10 @@ class GatewayError(Exception):
 class GatewayUnavailable(GatewayError):
     """The provider may have received the request even though its reply failed."""
 
+    def __init__(self, message: str = '', *, retry_after: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class BankWebhookUnauthorized(GatewayError):
     """The configured provider's webhook authentication failed."""
@@ -554,25 +558,50 @@ class Merchant001Adapter:
         if not self.token:
             raise GatewayError('Merchant001 не настроен')
         headers = {'Authorization': f'Bearer {self.token}', 'Accept': 'application/json'}
-        async with _http_session(aiohttp.ClientTimeout(total=20)) as session:
-            async with session.request(method, f'{self.URL}{path}', headers=headers, json=payload,
-                                       allow_redirects=False) as response:
-                if method == 'GET' and response.status == 404:
-                    return None
-                if response.status in (408, 429) or response.status >= 500:
-                    raise GatewayUnavailable(f'Merchant001 временно недоступен (HTTP {response.status})')
-                try:
-                    data = await response.json(content_type=None)
-                except (ValueError, UnicodeError):
-                    data = None
-                if response.status in (200, 201):
-                    if not isinstance(data, dict):
-                        raise GatewayUnavailable('Merchant001 вернул некорректный ответ')
-                    return data
-                if (method == 'POST' and response.status in (400, 409) and isinstance(data, dict)
-                        and data.get('code') == 'INVOICE_ID_DUPLICATED'):
-                    return None
-                raise GatewayError(f'Merchant001 отклонил запрос (HTTP {response.status})')
+        max_attempts = 2 if method == 'GET' else 1
+        for attempt in range(max_attempts):
+            retry_delay: float | None = None
+            async with _http_session(aiohttp.ClientTimeout(total=20)) as session:
+                async with session.request(method, f'{self.URL}{path}', headers=headers, json=payload,
+                                           allow_redirects=False) as response:
+                    if method == 'GET' and response.status == 404:
+                        return None
+                    if response.status in (408, 429) or response.status >= 500:
+                        raw_retry = (response.headers.get('Retry-After') or '').strip() if response.headers else ''
+                        retry_after = int(raw_retry) if raw_retry.isdigit() and int(raw_retry) > 0 else None
+                        if attempt + 1 < max_attempts and response.status in (502, 503, 504):
+                            retry_delay = 0.8
+                        else:
+                            raise GatewayUnavailable(
+                                f'Merchant001 временно недоступен (HTTP {response.status})',
+                                retry_after=retry_after,
+                            )
+                    else:
+                        try:
+                            data = await response.json(content_type=None)
+                        except (ValueError, UnicodeError):
+                            data = None
+                        if response.status in (200, 201):
+                            if not isinstance(data, dict):
+                                content_type = response.headers.get('Content-Type', '') if response.headers else ''
+                                log.warning(
+                                    'Merchant001 %s %s returned invalid payload (HTTP %s, content_type=%s)',
+                                    method, path, response.status, content_type[:80],
+                                )
+                                if attempt + 1 < max_attempts:
+                                    retry_delay = 0.8
+                                else:
+                                    raise GatewayUnavailable('Merchant001 вернул некорректный ответ')
+                            else:
+                                return data
+                        elif (method == 'POST' and response.status in (400, 409) and isinstance(data, dict)
+                              and data.get('code') == 'INVOICE_ID_DUPLICATED'):
+                            return None
+                        else:
+                            raise GatewayError(f'Merchant001 отклонил запрос (HTTP {response.status})')
+            if retry_delay is not None:
+                await asyncio.sleep(retry_delay)
+        raise GatewayUnavailable('Merchant001 временно недоступен')
 
     @staticmethod
     def _invoice(order: dict, data: dict) -> BankInvoice:

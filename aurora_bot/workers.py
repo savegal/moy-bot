@@ -5,7 +5,9 @@ import asyncio
 import logging
 from time import time
 
+import aiohttp
 from aiogram import Bot
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import TransactionPartnerUser
 
 from .alerts import (
@@ -15,6 +17,8 @@ from .alerts import (
     dispatch_trial_upsell_touchpoints,
     dispatch_whale_alerts,
     fire_ops_alert,
+    format_alert_error,
+    record_transient_failure,
     resolve_ops_alert,
 )
 from .pushes import (
@@ -26,8 +30,8 @@ from .pushes import (
 from .config import Config
 from .db import Database, in_seconds, now
 from .service import Shop, ShopError
-from .access import AccessManager
-from .payments import CryptoPay, GatewayError, Payments, invoice_identifier
+from .access import AccessManager, is_transient_telegram_error
+from .payments import CryptoPay, GatewayError, GatewayUnavailable, Payments, invoice_identifier
 from .ui import esc
 from .micro_offers import dispatch_micro_offers
 from .storefront import selected_layout, storefront_scope
@@ -123,70 +127,90 @@ async def _find_star_ledger_end(bot: Bot, known_offset: int, limit: int) -> int 
 
 async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=None, config: Config | None = None):
     """Reconcile main bot and connected Stars receivers independently with per-bot cursors."""
-    from .stars_analytics import record_sync_failure, record_sync_success, sync_bot_ledger, sync_star_balance
+    from .stars_analytics import (
+        _sync_lock,
+        clear_stars_sync_retry_after,
+        record_sync_failure,
+        record_sync_success,
+        set_stars_sync_retry_after,
+        stars_sync_retry_remaining,
+        sync_bot_ledger,
+        sync_star_balance,
+    )
 
     limit = 100
     overlap = 20
     step = limit - overlap
-    cursor = await db.setting('stars_ledger_offset')
-    try:
-        saved_offset = max(0, int((cursor or {}).get('value') or 0))
-    except (TypeError, ValueError):
-        saved_offset = 0
+    main_lock = _sync_lock(db, 0)
+    if not main_lock.locked() and stars_sync_retry_remaining(db, 0) <= 0:
+        try:
+            async with main_lock:
+                cursor = await db.setting('stars_ledger_offset')
+                try:
+                    saved_offset = max(0, int((cursor or {}).get('value') or 0))
+                except (TypeError, ValueError):
+                    saved_offset = 0
 
-    existing_main_state = await db.read('SELECT history_complete FROM stars_sync_state WHERE bot_id=0')
-    started_complete = saved_offset == 0 or bool((existing_main_state or {}).get('history_complete'))
-    main_failed = False
-    try:
-        offset = saved_offset
-        count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
-        if offset > 0 and count == 0:
-            offset = max(0, offset - step)
-            count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
-            if count == 0 and offset > 0:
-                offset = 0
-                started_complete = True
-                count = await reconcile_star_page(bot, shop, 0, limit, payment_bot_id=0, db=db)
+                existing_main_state = await db.read('SELECT history_complete FROM stars_sync_state WHERE bot_id=0')
+                started_complete = saved_offset == 0 or bool((existing_main_state or {}).get('history_complete'))
+                offset = saved_offset
+                count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
+                if offset > 0 and count == 0:
+                    offset = max(0, offset - step)
+                    count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
+                    if count == 0 and offset > 0:
+                        offset = 0
+                        started_complete = True
+                        count = await reconcile_star_page(bot, shop, 0, limit, payment_bot_id=0, db=db)
 
-        steps = 0
-        while count == limit and steps < 2:
-            steps += 1
-            offset += step
-            count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
+                steps = 0
+                while count == limit and steps < 2:
+                    steps += 1
+                    offset += step
+                    count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
 
-        reached_end = count < limit
-        # Read the newest tail page separately when there is a backlog so new payments
-        # settle right away while the cursor only advances over contiguously processed pages.
-        if not reached_end:
-            total = await _find_star_ledger_end(bot, offset, limit)
-            if total is not None:
-                tail_offset = max(0, total - (limit - 10))
-                if tail_offset > offset:
-                    await reconcile_star_page(bot, shop, tail_offset, limit, payment_bot_id=0, db=db)
+                reached_end = count < limit
+                # Read the newest tail page separately when there is a backlog so new payments
+                # settle right away while the cursor only advances over contiguously processed pages.
+                if not reached_end:
+                    total = await _find_star_ledger_end(bot, offset, limit)
+                    if total is not None:
+                        tail_offset = max(0, total - (limit - 10))
+                        if tail_offset > offset:
+                            await reconcile_star_page(bot, shop, tail_offset, limit, payment_bot_id=0, db=db)
 
-        if offset == 0 and count < step:
-            next_offset = 0
-        else:
-            next_offset = offset + max(0, count - overlap)
-        if next_offset != saved_offset:
-            await db.set_setting('stars_ledger_offset', str(next_offset))
-        bal_stars, bal_nanos, bal_warn = await sync_star_balance(bot, db, 0)
-        await record_sync_success(
-            db, 0, ledger_offset=next_offset, history_complete=started_complete and reached_end,
-            balance_stars=bal_stars, balance_nanos=bal_nanos, balance_warning=bal_warn,
-        )
-        await resolve_ops_alert(db, 'reconcile:stars:0')
-    except Exception as exc:
-        main_failed = True
-        await record_sync_failure(db, 0, f'{type(exc).__name__}: {exc}')
-        await fire_ops_alert(
-            bot, db, config, 'reconcile:stars:0',
-            f'⚠️ <b>Падает сверка Stars (основной бот)</b>\n'
-            f'Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(str(exc)[:180])}',
-        )
-        if stars_receivers is None:
-            raise
-        logger.warning('Main bot Stars reconciliation failed, continuing with receivers: %s', type(exc).__name__)
+                if offset == 0 and count < step:
+                    next_offset = 0
+                else:
+                    next_offset = offset + max(0, count - overlap)
+                if next_offset != saved_offset:
+                    await db.set_setting('stars_ledger_offset', str(next_offset))
+                bal_stars, bal_nanos, bal_warn = await sync_star_balance(bot, db, 0)
+                await record_sync_success(
+                    db, 0, ledger_offset=next_offset, history_complete=started_complete and reached_end,
+                    balance_stars=bal_stars, balance_nanos=bal_nanos, balance_warning=bal_warn,
+                )
+            clear_stars_sync_retry_after(db, 0)
+            await resolve_ops_alert(db, 'reconcile:stars:0')
+        except Exception as exc:
+            if isinstance(exc, TelegramRetryAfter):
+                set_stars_sync_retry_after(db, 0, exc.retry_after)
+            await record_sync_failure(db, 0, f'{type(exc).__name__}: {exc}')
+            transient = is_transient_telegram_error(exc)
+            if not transient or record_transient_failure(db, 'reconcile:stars:0') >= 3:
+                err_detail = (
+                    esc(format_alert_error(exc))
+                    if isinstance(exc, TelegramRetryAfter)
+                    else f'<code>{esc(type(exc).__name__)}</code>: {esc(format_alert_error(exc))}'
+                )
+                await fire_ops_alert(
+                    bot, db, config, 'reconcile:stars:0',
+                    f'⚠️ <b>Падает сверка Stars (основной бот)</b>\n'
+                    f'Ошибка: {err_detail}',
+                )
+            if stars_receivers is None:
+                raise
+            logger.warning('Main bot Stars reconciliation failed, continuing with receivers: %s', type(exc).__name__)
 
     if stars_receivers is not None:
         receivers = await stars_receivers.list_receivers(include_archived=True)
@@ -194,7 +218,7 @@ async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=No
 
         async def sync_receiver(rec: dict):
             bid = int(rec['bot_id'])
-            if not rec['configured']:
+            if not rec['configured'] or stars_sync_retry_remaining(db, bid) > 0:
                 return
             if rec['status'] == 'archived':
                 has_open = await db.read(
@@ -203,33 +227,34 @@ async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=No
                 )
                 if not has_open:
                     return
+            alert_key = f'reconcile:stars:{bid}'
             async with sem:
                 try:
                     rec_bot = await stars_receivers.get_bot(bid)
                 except Exception as exc:
                     await record_sync_failure(db, bid, f'{type(exc).__name__}: {exc}')
-                    await fire_ops_alert(
-                        bot, db, config, f'reconcile:stars:{bid}',
-                        f'⚠️ <b>Падает сверка кассы Stars</b>\n'
-                        f'Касса: <code>{bid}</code>\n'
-                        f'Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(str(exc)[:180])}',
-                    )
+                    transient = is_transient_telegram_error(exc)
+                    if not transient or record_transient_failure(db, alert_key) >= 3:
+                        await fire_ops_alert(
+                            bot, db, config, alert_key,
+                            f'⚠️ <b>Падает сверка кассы Stars</b>\n'
+                            f'Касса: <code>{bid}</code>\n'
+                            f'Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(format_alert_error(exc))}',
+                        )
                     return
                 result = await sync_bot_ledger(rec_bot, db, shop, bot_id=bid)
                 if isinstance(result, dict) and result.get('ok'):
-                    await resolve_ops_alert(db, f'reconcile:stars:{bid}')
+                    await resolve_ops_alert(db, alert_key)
                 elif isinstance(result, dict) and not result.get('skipped'):
-                    await fire_ops_alert(
-                        bot, db, config, f'reconcile:stars:{bid}',
-                        f'⚠️ <b>Падает сверка кассы Stars</b>\n'
-                        f'Касса: <code>{bid}</code>\n'
-                        f'Ошибка: {esc(str(result.get("error") or result.get("reason") or "unknown")[:180])}',
-                    )
+                    if not result.get('transient') or record_transient_failure(db, alert_key) >= 3:
+                        await fire_ops_alert(
+                            bot, db, config, alert_key,
+                            f'⚠️ <b>Падает сверка кассы Stars</b>\n'
+                            f'Касса: <code>{bid}</code>\n'
+                            f'Ошибка: {esc(format_alert_error(result.get("error") or result.get("reason") or "unknown"))}',
+                        )
 
         await asyncio.gather(*(sync_receiver(rec) for rec in receivers), return_exceptions=True)
-
-    if main_failed and stars_receivers is None:
-        raise RuntimeError('Main bot Stars reconciliation failed')
 
 
 async def recover_crypto_invoices(db: Database, payments: Payments, crypto: CryptoPay):
@@ -324,37 +349,58 @@ async def reconcile_external(config: Config, db: Database, payments: Payments, b
             ORDER BY refund_requested_at IS NULL, COALESCE(reconcile_at,paid_at),id LIMIT 5""",
             (*refund_providers, now()), many=True)
 
+    sem = asyncio.Semaphore(3)
+    succeeded_providers: set[str] = set()
+    failed_providers: set[str] = set()
+    hard_alerted_providers: set[str] = set()
+    transient_failures: dict[str, tuple[dict, Exception]] = {}
+
     async def check(order):
         paid = order['status'] == 'paid'
         awaiting_refund = bool(order['refund_requested_at'])
-        try:
-            await payments.reconcile(order, refund_only=paid or awaiting_refund,
-                                     crypto=crypto if order['provider'] == 'cryptopay' else None)
-            if order.get('reconcile_failure_at'):
-                await resolve_ops_alert(db, f"reconcile:{order['provider']}")
-        except Exception as exc:
-            logger.warning('External reconciliation failed for order %s', order['id'], exc_info=True)
-            if order.get('external_id') and bot is not None:
-                await fire_ops_alert(
-                    bot, db, config, f"reconcile:{order['provider']}",
-                    f"⚠️ <b>Падает сверка платежей ({esc(str(order['provider']))})</b>\n"
-                    f"Заказ: <code>{esc(order['id'][:8])}</code>\n"
-                    f"Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(str(exc)[:180])}",
-                )
-        finally:
-            current = await db.read('SELECT * FROM orders WHERE id=?', (order['id'],))
-            if not current or current['status'] == 'failed' or (
-                current['provider'] == 'cryptopay' and current['refund_requested_at']
-            ):
-                await db.execute('UPDATE orders SET reconcile_at=NULL WHERE id=?', (order['id'],))
-            else:
-                wait = (60 if current['refund_requested_at'] else 3600 if current['status'] == 'paid'
-                        else 86400 if current['created_at'] <= recent
-                        else 300 if current['expires_at'] <= now() else config.poll_seconds)
-                await db.execute("""UPDATE orders SET reconcile_at=? WHERE id=? AND status=?
-                    AND refund_requested_at IS ? AND reconcile_at IS ?""",
-                    (in_seconds(wait), order['id'], current['status'],
-                     current['refund_requested_at'], current['reconcile_at']))
+        provider = str(order['provider'])
+        alert_key = f'reconcile:{provider}'
+        retry_after_wait: int | None = None
+        async with sem:
+            try:
+                await payments.reconcile(order, refund_only=paid or awaiting_refund,
+                                         crypto=crypto if provider == 'cryptopay' else None)
+                succeeded_providers.add(provider)
+            except Exception as exc:
+                failed_providers.add(provider)
+                logger.warning('External reconciliation failed for order %s', order['id'], exc_info=True)
+                if isinstance(exc, GatewayUnavailable) and exc.retry_after:
+                    retry_after_wait = exc.retry_after
+                if order.get('external_id') and bot is not None:
+                    transient = isinstance(exc, (GatewayUnavailable, aiohttp.ClientError, TimeoutError))
+                    if transient:
+                        transient_failures.setdefault(provider, (order, exc))
+                    else:
+                        hard_alerted_providers.add(provider)
+                        await fire_ops_alert(
+                            bot, db, config, alert_key,
+                            f"⚠️ <b>Падает сверка платежей ({esc(provider)})</b>\n"
+                            f"Заказ: <code>{esc(order['id'][:8])}</code>\n"
+                            f"Ошибка: <code>{esc(type(exc).__name__)}</code>: {esc(format_alert_error(exc))}",
+                        )
+            finally:
+                current = await db.read('SELECT * FROM orders WHERE id=?', (order['id'],))
+                if not current or current['status'] == 'failed' or (
+                    current['provider'] == 'cryptopay' and current['refund_requested_at']
+                ):
+                    await db.execute('UPDATE orders SET reconcile_at=NULL WHERE id=?', (order['id'],))
+                else:
+                    expired_long = current['status'] == 'expired' and current['expires_at'] <= in_seconds(-2 * 3600)
+                    wait = (60 if current['refund_requested_at'] else 3600 if current['status'] == 'paid'
+                            else 86400 if current['created_at'] <= recent
+                            else 1800 if expired_long
+                            else 300 if current['expires_at'] <= now() else config.poll_seconds)
+                    if retry_after_wait:
+                        wait = max(wait, min(retry_after_wait, 3600))
+                    await db.execute("""UPDATE orders SET reconcile_at=? WHERE id=? AND status=?
+                        AND refund_requested_at IS ? AND reconcile_at IS ?""",
+                        (in_seconds(wait), order['id'], current['status'],
+                         current['refund_requested_at'], current['reconcile_at']))
 
     async def safe_recover():
         try:
@@ -366,6 +412,19 @@ async def reconcile_external(config: Config, db: Database, payments: Payments, b
     if crypto:
         checks.append(safe_recover())
     await asyncio.gather(*checks)
+    for provider, (sample_order, sample_exc) in transient_failures.items():
+        if provider in hard_alerted_providers:
+            continue
+        alert_key = f'reconcile:{provider}'
+        if record_transient_failure(db, alert_key) >= 3:
+            await fire_ops_alert(
+                bot, db, config, alert_key,
+                f"⚠️ <b>Падает сверка платежей ({esc(provider)})</b>\n"
+                f"Заказ: <code>{esc(sample_order['id'][:8])}</code>\n"
+                f"Ошибка: <code>{esc(type(sample_exc).__name__)}</code>: {esc(format_alert_error(sample_exc))}",
+            )
+    for provider in succeeded_providers - failed_providers:
+        await resolve_ops_alert(db, f'reconcile:{provider}')
 
 
 async def maintain_access(bot: Bot, db: Database, access: AccessManager, config: Config | None = None):

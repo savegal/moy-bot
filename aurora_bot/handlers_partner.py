@@ -956,7 +956,7 @@ async def bind_partner_channel(bot: Bot, db: Database, partner_id: int, chat_id:
     title = (chat.title or '').strip()
 
     def bind(con):
-        if con.execute(PAID_CHANNEL_SQL, (chat_id, chat_id, f'%,{chat_id},%', chat_id)).fetchone():
+        if con.execute(PAID_CHANNEL_SQL, (chat_id, chat_id, chat_id, f'%,{chat_id},%', chat_id)).fetchone():
             raise ValueError('Этот канал используется сервисом для платного доступа.')
         if not con.execute("SELECT 1 FROM partners WHERE user_id=? AND status='active'", (partner_id,)).fetchone():
             raise ValueError('Кабинет партнёра приостановлен.')

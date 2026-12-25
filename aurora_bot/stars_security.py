@@ -13,7 +13,7 @@ from aiogram.utils.token import TokenValidationError, validate_token
 
 log = logging.getLogger(__name__)
 
-_BOT_TOKEN_RE = re.compile(r'\b\d{5,16}:[A-Za-z0-9_-]{20,}\b')
+_BOT_TOKEN_RE = re.compile(r'(?:(\bbot)|(?<!\w))(\d{5,16}:[A-Za-z0-9_-]{20,})\b', re.IGNORECASE)
 
 
 class VaultError(RuntimeError):
@@ -68,7 +68,7 @@ def extract_bot_tokens(raw_text: str, *, limit: int = 10) -> list[str]:
     found: list[str] = []
     seen_ids: set[int] = set()
     for match in _BOT_TOKEN_RE.finditer(raw_text or ''):
-        candidate = match.group(0).strip()
+        candidate = match.group(2).strip()
         try:
             bot_id = extract_bot_id(candidate)
         except ValueError:
@@ -99,7 +99,7 @@ def redact_secrets(text: object, *extra_secrets: str) -> str:
     for secret in extra_secrets:
         if secret and len(secret) >= 6:
             result = result.replace(secret, '***')
-    return _BOT_TOKEN_RE.sub(lambda m: mask_bot_token(m.group(0)), result)
+    return _BOT_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{mask_bot_token(m.group(2))}", result)
 
 
 def resolve_encryption_key(env_key: str = '', key_file: str = '') -> tuple[str, str, str]:

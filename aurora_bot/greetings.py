@@ -11,6 +11,7 @@ from uuid import uuid4
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNotFound, TelegramRetryAfter
 from aiogram.types import ChatJoinRequest, ChatMemberUpdated
+from pydantic import ValidationError
 
 from .access import resolve_join_request
 from .db import Database, in_seconds, now
@@ -243,14 +244,22 @@ class WelcomeDelivery:
         jobs = await db.read("""SELECT * FROM welcome_deliveries WHERE retry_at<=?
             ORDER BY retry_at,rowid LIMIT ?""", (int(time()), self._batch_size), many=True)
         results = await asyncio.gather(*(self._process_job(bot, db, job) for job in jobs), return_exceptions=True)
-        for result in results:
+        handled = 0
+        for job, result in zip(jobs, results):
             if isinstance(result, Exception):
-                raise result
-        return len(jobs)
+                log.error('Welcome delivery job %s failed', job.get('delivery_key'), exc_info=result)
+            else:
+                handled += 1
+        return handled
 
     async def _process_job(self, bot: Bot, db: Database, job: dict):
         key = job['delivery_key']
-        request = ChatJoinRequest.model_validate_json(job['request_json'])
+        try:
+            request = ChatJoinRequest.model_validate_json(job['request_json'])
+        except (ValidationError, ValueError):
+            log.warning('Dropping corrupt welcome_deliveries row %s', key)
+            await db.execute('DELETE FROM welcome_deliveries WHERE delivery_key=?', (key,))
+            return
         chat_id, user_id = request.chat.id, request.from_user.id
         deadline = request.date.timestamp() + WELCOME_SEND_WINDOW
         channel = await db.read("""SELECT c.auto_approve FROM welcome_channels c

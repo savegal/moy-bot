@@ -33,7 +33,7 @@ from .service import (
 from .experiments import record_layout_exposure, user_layout
 from .journey import callback_fields, campaign_tag, record_action, tracking_enabled, interaction_ref, stamp
 from .payments import GatewayError, GatewayUnavailable, Payments
-from .access import AccessManager, validate_sale_channels
+from .access import AccessManager, ChannelCheckUnavailable, validate_sale_channels
 from .greetings import WELCOME_CHAT_TYPES, WelcomeDelivery, greet_request, membership_changed
 from .legal import get_terms_of_service, get_privacy_policy
 from .live_stats import get_live_recent_purchases
@@ -590,6 +590,8 @@ async def _stars_invoice_for_order(bot: Bot, shop: Shop, db: Database, order: di
     try:
         if channels := json.loads(order['channels']):
             await validate_sale_channels(bot, channels)
+    except ChannelCheckUnavailable:
+        raise
     except ShopError as exc:
         await db.execute(
             """UPDATE orders SET status='failed',invoice_failure_at=?,invoice_rejected_at=?,invoice_failure_kind='rejected'
@@ -1102,6 +1104,8 @@ async def micro_checkout(call: CallbackQuery, bot: Bot, shop: Shop, db: Database
             if channels := json.loads(order['channels']):
                 try:
                     await validate_sale_channels(bot, channels)
+                except ChannelCheckUnavailable:
+                    raise
                 except ShopError as exc:
                     from .alerts import fire_ops_alert
                     await fire_ops_alert(
@@ -1156,6 +1160,8 @@ async def external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop, db: Da
         if channels:
             try:
                 await validate_sale_channels(bot, channels)
+            except ChannelCheckUnavailable:
+                raise
             except ShopError as exc:
                 from .alerts import fire_ops_alert
                 await fire_ops_alert(
@@ -1197,6 +1203,8 @@ async def upgrade_external_pay_invoice(call: CallbackQuery, bot: Bot, shop: Shop
         if channels:
             try:
                 await validate_sale_channels(bot, channels)
+            except ChannelCheckUnavailable:
+                raise
             except ShopError as exc:
                 from .alerts import fire_ops_alert
                 await fire_ops_alert(
@@ -1236,9 +1244,10 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
     deadline = monotonic() + 6.5
     bot_id = int(payment_bot_id)
     deferred_alert: tuple[str, str] | None = None
+    transient_channel_error = False
 
     async def authorize():
-        nonlocal deferred_alert
+        nonlocal deferred_alert, transient_channel_error
         order = await shop.order(query.invoice_payload)
         if (query.currency != 'XTR' or not order or order['provider'] != 'stars'
                 or int(order.get('payment_bot_id') or 0) != bot_id
@@ -1250,6 +1259,9 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
                 return False
             try:
                 await validate_sale_channels(main_bot, channels)
+            except ChannelCheckUnavailable:
+                transient_channel_error = True
+                raise
             except ShopError as exc:
                 deferred_alert = (
                     f"channel_check:{order.get('tariff_id') or 0}:precheckout",
@@ -1272,7 +1284,12 @@ async def process_stars_pre_checkout(query: PreCheckoutQuery, shop: Shop, main_b
         ok = False
     if ok is None:
         return
-    error_message = None if ok else 'Счёт, канал или скидка недоступны. Открой тариф заново или напиши в /paysupport.'
+    error_message = (
+        None if ok
+        else 'Временно не удалось проверить канал из-за сбоя Telegram. Попробуй ещё раз через минуту.'
+        if transient_channel_error
+        else 'Счёт, канал или скидка недоступны. Открой тариф заново или напиши в /paysupport.'
+    )
     try:
         if answer_bot is not None:
             acknowledged = await asyncio.wait_for(

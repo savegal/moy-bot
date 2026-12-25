@@ -8,7 +8,7 @@ import logging
 from time import monotonic
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import TransactionPartnerUser
 
 from .analytics import net_revenue_sql, report_cutoff, revenue_rates
@@ -29,6 +29,33 @@ def _sync_lock(db: Database, bot_id: int) -> asyncio.Lock:
         lock = asyncio.Lock()
         _SYNC_LOCKS[key] = lock
     return lock
+
+
+def _retry_after_map(db: Database) -> dict[int, float]:
+    mapping = getattr(db, '_stars_sync_retry_after', None)
+    if mapping is None:
+        mapping = {}
+        setattr(db, '_stars_sync_retry_after', mapping)
+    return mapping
+
+
+def stars_sync_retry_remaining(db: Database, bot_id: int) -> float:
+    """Return remaining flood-control backoff seconds for a bot's Stars ledger sync."""
+    until = _retry_after_map(db).get(int(bot_id), 0.0)
+    return max(0.0, until - monotonic())
+
+
+def set_stars_sync_retry_after(db: Database, bot_id: int, seconds: int) -> None:
+    """Record Telegram RetryAfter backoff for a bot's Stars ledger sync."""
+    backoff = min(300, max(1, int(seconds or 1))) + 1
+    _retry_after_map(db)[int(bot_id)] = monotonic() + backoff
+
+
+def clear_stars_sync_retry_after(db: Database, bot_id: int) -> None:
+    """Clear flood-control backoff after a successful Stars ledger sync."""
+    mapping = getattr(db, '_stars_sync_retry_after', None)
+    if isinstance(mapping, dict):
+        mapping.pop(int(bot_id), None)
 
 
 def _utc_iso(value: object) -> str:
@@ -366,6 +393,7 @@ async def sync_bot_ledger(
                 response_ms=response_ms,
                 update_main_offset=(bot_id == 0 and (next_offset != saved_offset or full_rescan)),
             )
+            clear_stars_sync_retry_after(db, bot_id)
             return {
                 'ok': True,
                 'bot_id': bot_id,
@@ -378,10 +406,28 @@ async def sync_bot_ledger(
                 'response_ms': response_ms,
             }
         except Exception as exc:
+            from .access import is_transient_telegram_error
+            from .alerts import format_alert_error
+
+            transient = is_transient_telegram_error(exc)
+            retry_after = max(1, int(getattr(exc, 'retry_after', 0) or 1)) if isinstance(exc, TelegramRetryAfter) else None
+            if retry_after is not None:
+                set_stars_sync_retry_after(db, bot_id, retry_after)
             msg = redact_secrets(f'{type(exc).__name__}: {exc}', *extra_secrets)
-            log.warning('Stars sync failed for bot %s: %s', bot_id, msg)
+            clean_err = (
+                format_alert_error(exc)
+                if isinstance(exc, TelegramRetryAfter)
+                else redact_secrets(f'{type(exc).__name__}: {format_alert_error(exc)}', *extra_secrets)
+            )
+            log.warning('Stars sync failed for bot %s: %s', bot_id, clean_err)
             await record_sync_failure(db, bot_id, msg, *extra_secrets)
-            return {'ok': False, 'bot_id': bot_id, 'error': msg}
+            return {
+                'ok': False,
+                'bot_id': bot_id,
+                'error': clean_err,
+                'transient': transient,
+                'retry_after': retry_after,
+            }
 
 
 async def hold_estimate(db: Database, bot_id: int, *, now_dt: datetime | None = None) -> dict:

@@ -12,7 +12,11 @@ from weakref import WeakValueDictionary, ref as weak_ref
 if TYPE_CHECKING:
     from aiogram import Bot
 
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+import aiohttp
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramForbiddenError,
+    TelegramNetworkError, TelegramRetryAfter, TelegramServerError,
+)
 
 from .alerts import paying_perk_rows
 from .db import Database, in_seconds, now
@@ -119,6 +123,24 @@ async def validate_sale_channels(bot: Bot, channels: list[int], *, force: bool =
     await _validate_sale_channels_uncached(bot, pending)
 
 
+class ChannelCheckUnavailable(ShopError):
+    """Temporary Telegram/network error while verifying a sale channel."""
+
+    def __init__(self, message: str, *, retry_after: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def is_transient_telegram_error(exc: BaseException) -> bool:
+    """Return True for temporary Telegram/network/rate-limit errors."""
+    if isinstance(exc, TelegramEntityTooLarge):
+        return False
+    return isinstance(
+        exc,
+        (TelegramRetryAfter, TelegramNetworkError, TelegramServerError, TimeoutError, aiohttp.ClientError, OSError),
+    )
+
+
 async def _validate_sale_channels_uncached(bot: Bot, channels: list[int]):
     async def validate(chat_id):
         try:
@@ -127,6 +149,16 @@ async def _validate_sale_channels_uncached(bot: Bot, channels: list[int]):
                 bot.get_chat_member(chat_id, bot.id, request_timeout=6),
             )
         except Exception as exc:
+            if is_transient_telegram_error(exc):
+                if isinstance(exc, TelegramRetryAfter):
+                    secs = max(1, int(getattr(exc, 'retry_after', 0) or 1))
+                    raise ChannelCheckUnavailable(
+                        f'Telegram временно ограничил проверку канала {chat_id} (повтор через {secs} с).',
+                        retry_after=secs,
+                    ) from exc
+                raise ChannelCheckUnavailable(
+                    f'Временно не удалось проверить канал {chat_id} из-за сбоя связи с Telegram. Повторите попытку.'
+                ) from exc
             raise ShopError(f'Не удалось проверить канал {chat_id}. Проверьте ID и доступ бота.') from exc
         if chat.type not in ('channel', 'supergroup') or chat.username or chat.active_usernames:
             raise ShopError(f'{chat_id} должен быть закрытым каналом или закрытой супергруппой.')
@@ -135,9 +167,15 @@ async def _validate_sale_channels_uncached(bot: Bot, channels: list[int]):
             raise ShopError(f'В канале {chat_id} боту нужны права приглашения и исключения.')
 
     results = await asyncio.gather(*(validate(chat_id) for chat_id in channels), return_exceptions=True)
+    first_transient: Exception | None = None
     for result in results:
         if isinstance(result, Exception):
-            raise result
+            if not isinstance(result, ChannelCheckUnavailable):
+                raise result
+            if first_transient is None:
+                first_transient = result
+    if first_transient is not None:
+        raise first_transient
     done_mono = monotonic()
     for chat_id in channels:
         _mark_channel_ok(bot, chat_id, done_mono)
