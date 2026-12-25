@@ -227,3 +227,77 @@ class AccessBindingAuditTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch('aurora_bot.access.resolve_join_request', side_effect=already):
             self.assertEqual(await self.access.on_join_request(req), 'approved')
+
+    async def test_bundle_v2_migration_and_replace_keep_component_channels(self):
+        # Configure tariffs 1..4 as components and #5 as hub-only after a broken replace.
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100101', duration_days=0, active=1 WHERE id=1")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100102', duration_days=0, active=1 WHERE id=2")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100103', duration_days=0, active=1 WHERE id=3")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100104', duration_days=0, active=1 WHERE id=4")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100100', duration_days=0, tier='ultra', active=1 WHERE id=5")
+        await self.db.execute(
+            """INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES
+               (1,-100101,'https://t.me/+Comp1'),(2,-100102,'https://t.me/+Comp2'),
+               (3,-100103,'https://t.me/+Comp3'),(4,-100104,'https://t.me/+Comp4'),
+               (5,-100100,'https://t.me/+Hub0')"""
+        )
+        # Pretend v1 already ran previously and v2 has not yet run.
+        await self.db.set_setting('restore_bundle_channels_v1', '1')
+        await self.db.execute("DELETE FROM settings WHERE key='restore_bundle_channels_v2'")
+
+        # Buyer 101 buys #1 then upgrades to #5 (gets only hub -100100 before v2).
+        await self._buy('chg-t1-first', tariff_id=1)
+        up = await self.shop.create_upgrade_order(101, 5, 'stars')
+        await self.shop.settle_stars(up['id'], 101, up['amount_stars'], 'chg-up5')
+        await self.db.execute("UPDATE orders SET notice_sent=1 WHERE id=?", (up['id'],))
+        # Buyer 202 bought #5 and requested refund -> must NOT get component grants.
+        await self.db.register(202, 'bob', 'Bob', via_start=True)
+        ref_ord = await self._buy('chg-ref5', tariff_id=5, user_id=202)
+        await self.db.execute('UPDATE orders SET refund_requested_at=? WHERE id=?', (now(), ref_ord['id']))
+
+        await self.db.init()
+        t5 = await self.shop.get_tariff(5)
+        self.assertEqual(t5['channel_ids'], '-100100,-100101,-100102,-100103,-100104')
+        up_pid = (await self.db.read('SELECT id FROM purchases WHERE order_id=?', (up['id'],)))['id']
+        up_grants = await self.shop.purchase_grants(up_pid)
+        self.assertEqual(
+            {g['chat_id']: g['shared_url'] for g in up_grants},
+            {
+                -100100: 'https://t.me/+Hub0',
+                -100101: 'https://t.me/+Comp1',
+                -100102: 'https://t.me/+Comp2',
+                -100103: 'https://t.me/+Comp3',
+                -100104: 'https://t.me/+Comp4',
+            },
+        )
+        # No spam DM triggered on existing paid order.
+        self.assertEqual((await self.shop.order(up['id']))['notice_sent'], 1)
+        # Pending refund order was skipped.
+        ref_pid = (await self.db.read('SELECT id FROM purchases WHERE order_id=?', (ref_ord['id'],)))['id']
+        self.assertEqual([g['chat_id'] for g in await self.shop.purchase_grants(ref_pid)], [-100100])
+
+        # Replacing bundle hub #5 preserves all 4 component channels and grants.
+        await self.shop.replace_tariff_delivery(t5, -100900, shared_url='https://t.me/+HubNew', actor=99)
+        t5_after_hub = await self.shop.get_tariff(5)
+        self.assertEqual(t5_after_hub['channel_ids'], '-100900,-100101,-100102,-100103,-100104')
+        self.assertEqual(
+            {g['chat_id'] for g in await self.shop.purchase_grants(up_pid)},
+            {-100900, -100101, -100102, -100103, -100104},
+        )
+
+        # Replacing component #1 rotates #1 inside bundle #5 as well.
+        t1 = await self.shop.get_tariff(1)
+        await self.shop.replace_tariff_delivery(t1, -100201, shared_url='https://t.me/+Comp1New', actor=99)
+        t5_after_comp = await self.shop.get_tariff(5)
+        self.assertEqual(t5_after_comp['channel_ids'], '-100900,-100102,-100103,-100104,-100201')
+        comp_grants = {g['chat_id']: g['shared_url'] for g in await self.shop.purchase_grants(up_pid)}
+        self.assertEqual(
+            comp_grants,
+            {
+                -100900: 'https://t.me/+HubNew',
+                -100102: 'https://t.me/+Comp2',
+                -100103: 'https://t.me/+Comp3',
+                -100104: 'https://t.me/+Comp4',
+                -100201: 'https://t.me/+Comp1New',
+            },
+        )

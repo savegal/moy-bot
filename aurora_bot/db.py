@@ -1273,18 +1273,24 @@ LEGACY_TARIFF_DESCRIPTION_DIGESTS = {
 }
 
 
-def _restore_bundle_channels(con: sqlite3.Connection) -> None:
+def _restore_bundle_channels(
+    con: sqlite3.Connection,
+    *,
+    marker: str = 'restore_bundle_channels_v1',
+    sync_component_links: bool = False,
+) -> None:
     """Attach the four original products to the seeded bundle once channels are configured."""
     from .service import MAX_CHANNELS, channels_of
 
-    marker = 'restore_bundle_channels_v1'
     if con.execute('SELECT 1 FROM settings WHERE key=?', (marker,)).fetchone():
         return
     bundle = con.execute("SELECT * FROM tariffs WHERE id=5 AND tier='ultra'").fetchone()
     component_ids = BUNDLE_COMPONENT_TARIFF_IDS
     placeholders = ','.join('?' for _ in component_ids)
-    components = con.execute(f'SELECT channel_ids FROM tariffs WHERE id IN ({placeholders}) ORDER BY id',
-                             component_ids).fetchall()
+    components = con.execute(
+        f'SELECT id, channel_ids FROM tariffs WHERE id IN ({placeholders}) ORDER BY id',
+        component_ids,
+    ).fetchall()
     if not bundle or bundle['delivery_urls'] != '[]' or len(components) != len(component_ids):
         return
     try:
@@ -1300,9 +1306,26 @@ def _restore_bundle_channels(con: sqlite3.Connection) -> None:
         return
 
     con.execute('UPDATE tariffs SET channel_ids=? WHERE id=?', (','.join(map(str, configured)), bundle['id']))
+    if sync_component_links:
+        for row, ch_list in zip(components, component_channels):
+            for chat_id in ch_list:
+                if chat_id in hub_channels:
+                    continue
+                link_row = con.execute(
+                    """SELECT url FROM tariff_channel_links
+                        WHERE tariff_id=? AND chat_id=? AND retired_at IS NULL AND url IS NOT NULL""",
+                    (row['id'], chat_id),
+                ).fetchone()
+                if link_row and link_row['url']:
+                    con.execute(
+                        """INSERT INTO tariff_channel_links(tariff_id,chat_id,url,retired_at) VALUES(?,?,?,NULL)
+                           ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL
+                           WHERE tariff_channel_links.retired_at IS NOT NULL OR tariff_channel_links.url IS NULL""",
+                        (bundle['id'], chat_id, link_row['url']),
+                    )
     orders = con.execute("""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
         FROM orders o LEFT JOIN purchases p ON p.order_id=o.id AND o.status='paid'
-        WHERE o.tariff_id=? AND o.provider!='admin' AND (
+        WHERE o.tariff_id=? AND o.provider!='admin' AND o.refund_requested_at IS NULL AND (
             o.status IN ('pending','review','expired') OR
             (o.status='paid' AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))
         ) AND json_valid(o.channels)""", (bundle['id'], now())).fetchall()
@@ -1314,8 +1337,18 @@ def _restore_bundle_channels(con: sqlite3.Connection) -> None:
         if expanded != channels:
             con.execute('UPDATE orders SET channels=? WHERE id=?', (json.dumps(expanded), order['id']))
         if order['purchase_id'] is not None:
-            con.executemany('INSERT OR IGNORE INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)',
-                            [(order['purchase_id'], order['user_id'], channel) for channel in included])
+            if sync_component_links:
+                con.executemany(
+                    """INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+                       ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL,state='need_link',
+                           invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+                           revoke_retry_at=NULL,last_error=''
+                       WHERE grants.superseded_at IS NOT NULL""",
+                    [(order['purchase_id'], order['user_id'], channel) for channel in included],
+                )
+            else:
+                con.executemany('INSERT OR IGNORE INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)',
+                                [(order['purchase_id'], order['user_id'], channel) for channel in included])
 
     con.execute('INSERT INTO settings(key,value) VALUES(?,?)', (marker, '1'))
 
@@ -2317,6 +2350,7 @@ class Database:
                         )
 
                     _restore_bundle_channels(con)
+                    _restore_bundle_channels(con, marker='restore_bundle_channels_v2', sync_component_links=True)
 
                     # Catalog position impressions and full tariff version archive (user_version stays 35).
                     con.execute('''CREATE TABLE IF NOT EXISTS catalog_impressions(

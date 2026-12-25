@@ -600,13 +600,52 @@ class Shop:
 
             timestamp = now()
             previous_channels = set(channels_of(current['channel_ids']))
+            is_bundle = tid == 5 and current['tier'] == 'ultra'
+            bundle_included: list[int] = []
+            target_channels = [chat_id]
+            if is_bundle:
+                comp_placeholders = ','.join('?' for _ in BUNDLE_COMPONENT_TARIFF_IDS)
+                comp_rows = con.execute(
+                    f"""SELECT id, channel_ids FROM tariffs
+                         WHERE id IN ({comp_placeholders}) AND delivery_urls='[]' ORDER BY id""",
+                    BUNDLE_COMPONENT_TARIFF_IDS,
+                ).fetchall()
+                comp_links: list[tuple[int, str]] = []
+                for comp in comp_rows:
+                    for comp_ch in channels_of(comp['channel_ids']):
+                        if comp_ch == chat_id or comp_ch in bundle_included:
+                            continue
+                        bundle_included.append(comp_ch)
+                        link_row = con.execute(
+                            """SELECT url FROM tariff_channel_links
+                                WHERE tariff_id=? AND chat_id=? AND retired_at IS NULL AND url IS NOT NULL""",
+                            (comp['id'], comp_ch),
+                        ).fetchone()
+                        if link_row and link_row['url']:
+                            comp_links.append((comp_ch, link_row['url']))
+                candidate_channels = [chat_id, *bundle_included]
+                if len(candidate_channels) <= MAX_CHANNELS:
+                    ensure_non_partner_channels(con, bundle_included)
+                    target_channels = candidate_channels
+                else:
+                    bundle_included = []
+                    comp_links = []
+
             orders = con.execute(f"""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
                 {_REPLACEABLE_ORDERS}""", (tid, timestamp)).fetchall()
             con.execute("UPDATE tariffs SET channel_ids=?,delivery_urls='[]',allow_no_channel=0 WHERE id=?",
-                        (str(chat_id), tid))
+                        (','.join(map(str, target_channels)), tid))
             con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(?,?,?)
                 ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
                 (tid, chat_id, shared_url))
+            if is_bundle:
+                for comp_ch, comp_url in comp_links:
+                    con.execute(
+                        """INSERT INTO tariff_channel_links(tariff_id,chat_id,url,retired_at) VALUES(?,?,?,NULL)
+                           ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL
+                           WHERE tariff_channel_links.retired_at IS NOT NULL OR tariff_channel_links.url IS NULL""",
+                        (tid, comp_ch, comp_url),
+                    )
             if verified_rights:
                 rights_at = int(time())
                 con.execute("""INSERT INTO welcome_channels(chat_id,title,is_admin,can_invite,rights_at)
@@ -625,7 +664,8 @@ class Shop:
                  WHERE g.chat_id=? AND p.tariff_id=?)""", (chat_id, tid))
 
             active = 0
-            order_channels = json.dumps([chat_id])
+            keep_set = set(target_channels)
+            order_channels = json.dumps(target_channels)
             for order in orders:
                 previous_channels.update(cid for cid in json.loads(order['channels']) if type(cid) is int and cid < 0)
                 con.execute("UPDATE orders SET channels=?,delivery_urls='[]' WHERE id=?", (order_channels, order['id']))
@@ -633,25 +673,112 @@ class Shop:
                 if pid is None:
                     continue
                 active += 1
-                retired = con.execute("""UPDATE grants SET superseded_at=? WHERE purchase_id=?
-                    AND chat_id!=? AND superseded_at IS NULL RETURNING chat_id""", (timestamp, pid, chat_id))
+                keep_placeholders = ','.join('?' for _ in target_channels)
+                retired = con.execute(
+                    f"""UPDATE grants SET superseded_at=? WHERE purchase_id=?
+                        AND chat_id NOT IN ({keep_placeholders}) AND superseded_at IS NULL RETURNING chat_id""",
+                    (timestamp, pid, *target_channels),
+                )
                 previous_channels.update(row['chat_id'] for row in retired)
-                con.execute("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
-                    ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
-                        invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
-                        revoke_retry_at=NULL,last_error=''
-                    WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
-                    (pid, order['user_id'], chat_id))
+                for target_ch in target_channels:
+                    con.execute("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+                        ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
+                            invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+                            revoke_retry_at=NULL,last_error=''
+                        WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
+                        (pid, order['user_id'], target_ch))
 
             # Retired chats still have to use the paid-channel join check, even without existing grants.
-            previous_channels.discard(chat_id)
+            previous_channels.difference_update(keep_set)
             con.executemany("""INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(?,?,?)
                 ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,
                     retired_at=COALESCE(tariff_channel_links.retired_at,excluded.retired_at)""",
                 [(tid, previous, timestamp) for previous in sorted(previous_channels)])
 
             con.execute("""UPDATE micro_offers SET terms=json_set(terms,'$.channel_ids',?,'$.delivery_urls','[]')
-                WHERE tariff_id=? AND expires_at>?""", (str(chat_id), tid, timestamp))
+                WHERE tariff_id=? AND expires_at>?""", (','.join(map(str, target_channels)), tid, timestamp))
+
+            # Keep the seeded bundle (#5) synchronized when a component tariff (#1..#4) rotates its channel.
+            if tid in BUNDLE_COMPONENT_TARIFF_IDS:
+                bundle = con.execute(
+                    "SELECT * FROM tariffs WHERE id=5 AND tier='ultra' AND delivery_urls='[]'"
+                ).fetchone()
+                if bundle and bundle['channel_ids']:
+                    bundle_channels = channels_of(bundle['channel_ids'])
+                    other_ids = tuple(cid for cid in BUNDLE_COMPONENT_TARIFF_IDS if cid != tid)
+                    other_ph = ','.join('?' for _ in other_ids)
+                    other_comp_channels: set[int] = set()
+                    for row in con.execute(
+                        f'SELECT channel_ids FROM tariffs WHERE id IN ({other_ph})',
+                        other_ids,
+                    ).fetchall():
+                        other_comp_channels.update(channels_of(row['channel_ids']))
+                    removed_for_bundle = (previous_channels - other_comp_channels) - {chat_id}
+                    bundle_uses_component = (
+                        any(ch in removed_for_bundle for ch in bundle_channels)
+                        or chat_id in bundle_channels
+                    )
+                    if bundle_uses_component:
+                        new_bundle_channels = [ch for ch in bundle_channels if ch not in removed_for_bundle]
+                        if chat_id not in new_bundle_channels:
+                            new_bundle_channels.append(chat_id)
+                        if len(new_bundle_channels) <= MAX_CHANNELS:
+                            con.execute(
+                                "UPDATE tariffs SET channel_ids=? WHERE id=5",
+                                (','.join(map(str, new_bundle_channels)),),
+                            )
+                            con.execute(
+                                """INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(5,?,?)
+                                   ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
+                                (chat_id, shared_url),
+                            )
+                            if removed_for_bundle:
+                                con.executemany(
+                                    """INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(5,?,?)
+                                       ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,
+                                           retired_at=COALESCE(tariff_channel_links.retired_at,excluded.retired_at)""",
+                                    [(old_ch, timestamp) for old_ch in sorted(removed_for_bundle)],
+                                )
+                            con.execute(
+                                """DELETE FROM corrected_access_links WHERE grant_id IN
+                                   (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                                    WHERE g.chat_id=? AND p.tariff_id=5)""",
+                                (chat_id,),
+                            )
+                            bundle_orders = con.execute(
+                                f"""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
+                                    {_REPLACEABLE_ORDERS}""",
+                                (5, timestamp),
+                            ).fetchall()
+                            for b_order in bundle_orders:
+                                b_cur = json.loads(b_order['channels']) if b_order['channels'] else []
+                                b_next = [ch for ch in b_cur if ch not in removed_for_bundle]
+                                if chat_id not in b_next:
+                                    b_next.append(chat_id)
+                                if b_next != b_cur:
+                                    con.execute(
+                                        'UPDATE orders SET channels=? WHERE id=?',
+                                        (json.dumps(b_next), b_order['id']),
+                                    )
+                                b_pid = b_order['purchase_id']
+                                if b_pid is None:
+                                    continue
+                                if removed_for_bundle:
+                                    rm_ph = ','.join('?' for _ in removed_for_bundle)
+                                    con.execute(
+                                        f"""UPDATE grants SET superseded_at=? WHERE purchase_id=?
+                                            AND chat_id IN ({rm_ph}) AND superseded_at IS NULL""",
+                                        (timestamp, b_pid, *sorted(removed_for_bundle)),
+                                    )
+                                con.execute(
+                                    """INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+                                       ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
+                                           invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+                                           revoke_retry_at=NULL,last_error=''
+                                       WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
+                                    (b_pid, b_order['user_id'], chat_id),
+                                )
+
             con.execute('INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
                         (actor, 'tariff_delivery_replaced', f'{tid}:active={active}:open={len(orders)-active}', timestamp))
             return active, len(orders) - active
