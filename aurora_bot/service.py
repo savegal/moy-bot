@@ -104,9 +104,15 @@ _REPLACEABLE_ORDERS = """FROM orders o LEFT JOIN purchases p ON p.order_id=o.id
 def channel_link_conflicts(con: sqlite3.Connection, chat_id: int, url: str) -> bool:
     return bool(con.execute("""SELECT 1 FROM product_channel_links WHERE url=? AND chat_id!=?
         UNION ALL SELECT 1 FROM tariff_channel_links WHERE url=? AND chat_id!=?
-        UNION ALL SELECT 1 FROM corrected_access_links c JOIN grants g ON g.id=c.grant_id
-            WHERE c.url=? AND g.chat_id!=? LIMIT 1""",
-        (url, chat_id, url, chat_id, url, chat_id)).fetchone())
+        UNION ALL SELECT 1 FROM corrected_access_links c
+            JOIN grants g ON g.id=c.grant_id
+            JOIN purchases p ON p.id=g.purchase_id
+            JOIN orders o ON o.id=p.order_id
+            WHERE c.url=? AND g.chat_id!=?
+              AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+              AND p.revoked_by_admin=0 AND o.status='paid' AND o.refund_requested_at IS NULL
+              AND (p.expires_at IS NULL OR p.expires_at>?) LIMIT 1""",
+        (url, chat_id, url, chat_id, url, chat_id, now())).fetchone())
 
 
 def ensure_non_partner_channels(con: sqlite3.Connection, chat_ids: list[int]) -> None:

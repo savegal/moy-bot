@@ -316,6 +316,10 @@ class AccessManager:
                    LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
                    LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
                    WHERE p.order_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM tariff_channel_links t
+                         WHERE t.tariff_id=p.tariff_id AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
+                     )
                      AND (l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
                    ORDER BY g.id""",
                 (order['id'],), many=True,
@@ -361,7 +365,11 @@ class AccessManager:
             JOIN orders o ON o.id=p.order_id
             WHERE g.id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
               AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
-              AND o.status='paid' AND o.refund_requested_at IS NULL""", (grant_id, user_id, now()))
+              AND o.status='paid' AND o.refund_requested_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM tariff_channel_links t
+                  WHERE t.tariff_id=p.tariff_id AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
+              )""", (grant_id, user_id, now()))
         return row['url'] if row else None
 
     async def on_join_request(self, request, *, greet=None) -> str:
@@ -484,7 +492,7 @@ class AccessManager:
               AND NOT EXISTS (
                 SELECT 1 FROM purchases p2 JOIN orders o2 ON o2.id=p2.order_id
                 WHERE p2.user_id=p.user_id AND p2.tariff_id=p.tariff_id AND p2.id!=p.id
-                  AND p2.revoked_by_admin=0 AND o2.status='paid'
+                  AND p2.revoked_by_admin=0 AND o2.status='paid' AND o2.refund_requested_at IS NULL
                   AND (p2.expires_at IS NULL OR p2.expires_at>MAX(?,p.expires_at)))
               AND (? OR NOT EXISTS (
                 SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.state NOT IN ('expired','revoked')))
@@ -545,7 +553,8 @@ class AccessManager:
                 return await self.db.read("""SELECT 1 FROM grants g JOIN purchases p ON p.id=g.purchase_id
                     JOIN orders o ON o.id=p.order_id
                     WHERE g.user_id=? AND g.chat_id=? AND g.id!=?
-                      AND p.revoked_by_admin=0 AND o.status='paid'
+                      AND g.superseded_at IS NULL
+                      AND p.revoked_by_admin=0 AND o.status='paid' AND o.refund_requested_at IS NULL
                       AND g.state NOT IN ('expired','revoked') AND (p.expires_at IS NULL OR p.expires_at>?) LIMIT 1""",
                     (user_id, chat_id, grant_id, now()))
 

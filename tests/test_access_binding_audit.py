@@ -11,7 +11,7 @@ from aiogram.methods import ApproveChatJoinRequest
 
 from aurora_bot.access import AccessManager
 from aurora_bot.db import Database, in_seconds, now
-from aurora_bot.handlers_admin import extend
+from aurora_bot.handlers_admin import extend, save_product_channel_links
 from aurora_bot.service import Shop, ShopError, channel_link_conflicts, ensure_non_partner_channels
 
 
@@ -86,11 +86,17 @@ class AccessBindingAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.db.atomic(
             lambda con: channel_link_conflicts(con, -100111, 'https://t.me/+Corrected1')
         ))
+        # Superseded/expired corrected links must not permanently poison binding the URL to its real channel.
+        await self.db.execute("UPDATE grants SET superseded_at=? WHERE id=?", (now(), grant['id']))
+        self.assertFalse(await self.db.atomic(
+            lambda con: channel_link_conflicts(con, -100999, 'https://t.me/+Corrected1')
+        ))
 
     async def test_extend_does_not_reopen_retired_channel_grant(self):
         order = await self._buy('chg-old')
-        purchase = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (order['id'],))
-        await self.db.execute('UPDATE purchases SET expires_at=? WHERE id=?', (in_seconds(-3600), purchase['id']))
+        purchase = await self.db.read('SELECT id, expires_at FROM purchases WHERE order_id=?', (order['id'],))
+        expired_at = in_seconds(-3600)
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE id=?', (expired_at, purchase['id']))
         await self.db.execute("UPDATE grants SET state='expired' WHERE purchase_id=?", (purchase['id'],))
         await self.db.execute("UPDATE orders SET notice_sent=1 WHERE id=?", (order['id'],))
         await self.db.execute(
@@ -106,10 +112,92 @@ class AccessBindingAuditTests(unittest.IsolatedAsyncioTestCase):
         await extend(msg, state, self.db, self.access)
 
         grant = await self.db.read('SELECT state FROM grants WHERE purchase_id=?', (purchase['id'],))
+        refreshed_purchase = await self.db.read('SELECT expires_at FROM purchases WHERE id=?', (purchase['id'],))
         refreshed_order = await self.shop.order(order['id'])
         self.assertEqual(grant['state'], 'expired')
+        self.assertEqual(refreshed_purchase['expires_at'], expired_at)
         self.assertEqual(refreshed_order['notice_sent'], 1)
         self.assertIn('уже заменён', msg.answer.await_args.args[0])
+
+    async def test_extend_mixed_retired_and_active_channels_hides_retired_in_notice(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111,-100222', duration_days=7 WHERE id=1")
+        order = await self._buy('chg-mixed')
+        purchase = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (order['id'],))
+        await self.db.execute('UPDATE purchases SET expires_at=?, revoked_by_admin=1 WHERE id=?',
+                              (in_seconds(-3600), purchase['id']))
+        await self.db.execute("UPDATE grants SET state='joined' WHERE purchase_id=? AND chat_id=-100111",
+                              (purchase['id'],))
+        await self.db.execute("UPDATE grants SET state='expired' WHERE purchase_id=? AND chat_id=-100222",
+                              (purchase['id'],))
+        await self.db.execute("UPDATE orders SET notice_sent=1 WHERE id=?", (order['id'],))
+        await self.db.execute(
+            "INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(1,-100111,?)",
+            (now(),),
+        )
+        await self.db.execute(
+            "INSERT INTO product_channel_links(chat_id,url) VALUES(-100111,'https://t.me/+RetiredShared'),(-100222,'https://t.me/+ActiveShared')"
+        )
+        msg = SimpleNamespace(text='7', from_user=SimpleNamespace(id=99), answer=AsyncMock())
+        state = SimpleNamespace(get_data=AsyncMock(return_value={'pid': purchase['id']}), clear=AsyncMock())
+        await extend(msg, state, self.db, self.access)
+
+        old_g = await self.db.read('SELECT id, state FROM grants WHERE purchase_id=? AND chat_id=-100111', (purchase['id'],))
+        new_g = await self.db.read('SELECT state FROM grants WHERE purchase_id=? AND chat_id=-100222', (purchase['id'],))
+        self.assertEqual(old_g['state'], 'joined')
+        self.assertEqual(new_g['state'], 'need_link')
+        self.assertIsNone(await self.access.current_shared_invite(101, old_g['id']))
+        self.assertIn('уже заменён', msg.answer.await_args.args[0])
+
+        send_bot = SimpleNamespace(send_message=AsyncMock(return_value=True))
+        order_row = await self.db.read(
+            'SELECT o.*, p.expires_at AS access_expires_at FROM orders o JOIN purchases p ON p.order_id=o.id WHERE o.id=?',
+            (order['id'],),
+        )
+        await self.access.send_notice(send_bot, order_row)
+        markup = send_bot.send_message.await_args.kwargs['reply_markup']
+        urls = [btn.url for row in markup.inline_keyboard for btn in row if getattr(btn, 'url', None)]
+        self.assertEqual(urls, ['https://t.me/+ActiveShared'])
+
+    async def test_save_product_channel_links_skips_revoked_expired_and_refund_pending(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls='[\"https://t.me/+Legacy\"]', duration_days=0 WHERE id=1")
+        active_order = await self._buy('chg-url-ok')
+        await self.db.register(202, 'bob', 'Bob', via_start=True)
+        revoked_order = await self._buy('chg-url-rev', user_id=202)
+        await self.db.register(303, 'carol', 'Carol', via_start=True)
+        refund_order = await self._buy('chg-url-ref', user_id=303)
+        await self.db.execute(
+            'UPDATE purchases SET revoked_by_admin=1, expires_at=? WHERE order_id=?',
+            (in_seconds(-60), revoked_order['id']),
+        )
+        await self.db.execute(
+            'UPDATE orders SET refund_requested_at=? WHERE id=?',
+            (now(), refund_order['id']),
+        )
+        await self.db.atomic(lambda con: save_product_channel_links(con, {-100444: 'https://t.me/+Legacy'}))
+        grant_rows = await self.db.read('SELECT user_id, chat_id FROM grants ORDER BY user_id', many=True)
+        self.assertEqual([(r['user_id'], r['chat_id']) for r in grant_rows], [(101, -100444)])
+        self.assertEqual((await self.shop.order(active_order['id']))['delivery_urls'], '[]')
+        self.assertNotEqual((await self.shop.order(revoked_order['id']))['delivery_urls'], '[]')
+        self.assertNotEqual((await self.shop.order(refund_order['id']))['delivery_urls'], '[]')
+
+    async def test_revoke_grant_ignores_superseded_and_refund_pending_grants(self):
+        expiring_order = await self._buy('chg-exp', tariff_id=1)
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111', duration_days=0 WHERE id=2")
+        superseded_order = await self._buy('chg-sup', tariff_id=2)
+        expiring_pid = (await self.db.read('SELECT id FROM purchases WHERE order_id=?', (expiring_order['id'],)))['id']
+        sup_pid = (await self.db.read('SELECT id FROM purchases WHERE order_id=?', (superseded_order['id'],)))['id']
+        expiring_grant = (await self.db.read('SELECT id FROM grants WHERE purchase_id=?', (expiring_pid,)))['id']
+        await self.db.execute('UPDATE purchases SET expires_at=? WHERE id=?', (in_seconds(-60), expiring_pid))
+        await self.db.execute("UPDATE grants SET state='joined', superseded_at=? WHERE purchase_id=?", (now(), sup_pid))
+
+        bot = SimpleNamespace(
+            get_chat_member=AsyncMock(return_value=SimpleNamespace(status='member', is_member=True)),
+            ban_chat_member=AsyncMock(return_value=True),
+            revoke_chat_invite_link=AsyncMock(return_value=True),
+        )
+        await self.access.revoke_grant(bot, expiring_grant)
+        bot.ban_chat_member.assert_awaited_once()
+        self.assertEqual((await self.db.read('SELECT state FROM grants WHERE id=?', (expiring_grant,)))['state'], 'expired')
 
     async def test_join_request_prefers_permanent_grant_and_handles_already_participant(self):
         await self.db.execute("UPDATE tariffs SET channel_ids='-100333', duration_days=0 WHERE id=2")

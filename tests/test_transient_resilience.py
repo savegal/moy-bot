@@ -355,6 +355,21 @@ class TransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         row_done = await self.db.read("SELECT resolved_at FROM ops_alerts WHERE alert_key='reconcile:merchant001'")
         self.assertIsNotNone(row_done['resolved_at'])
 
+        # An order with empty external_id must not falsely resolve an active provider alert.
+        await self.db.execute(
+            "UPDATE ops_alerts SET resolved_at=NULL WHERE alert_key='reconcile:merchant001'"
+        )
+        empty_ext = await self.shop.create_order(1001, 1, 'merchant001')
+        await self.db.execute(
+            "UPDATE orders SET external_id='', invoice_sending_at=?, reconcile_at=NULL WHERE id=?",
+            (in_seconds(-180), empty_ext['id']),
+        )
+        await self.db.execute("UPDATE orders SET reconcile_at=? WHERE id IN (?,?)",
+                              (in_seconds(3600), order_a['id'], order_b['id']))
+        await reconcile_external(self.cfg, self.db, payments, bot=bot)
+        row_still_open = await self.db.read("SELECT resolved_at FROM ops_alerts WHERE alert_key='reconcile:merchant001'")
+        self.assertIsNone(row_still_open['resolved_at'])
+
     async def test_resolve_ops_alert_skips_write_when_nothing_unresolved(self):
         with patch.object(self.db, 'execute', new_callable=AsyncMock) as exec_mock:
             await resolve_ops_alert(self.db, 'reconcile:stars:0')

@@ -568,7 +568,7 @@ class Merchant001Adapter:
                         return None
                     if response.status in (408, 429) or response.status >= 500:
                         raw_retry = (response.headers.get('Retry-After') or '').strip() if response.headers else ''
-                        retry_after = int(raw_retry) if raw_retry.isdigit() and int(raw_retry) > 0 else None
+                        retry_after = int(raw_retry) if raw_retry.isascii() and raw_retry.isdigit() and int(raw_retry) > 0 else None
                         if attempt + 1 < max_attempts and response.status in (502, 503, 504):
                             retry_delay = 0.8
                         else:

@@ -365,7 +365,8 @@ async def reconcile_external(config: Config, db: Database, payments: Payments, b
             try:
                 await payments.reconcile(order, refund_only=paid or awaiting_refund,
                                          crypto=crypto if provider == 'cryptopay' else None)
-                succeeded_providers.add(provider)
+                if order.get('external_id') and not (provider == 'cryptopay' and (paid or awaiting_refund)):
+                    succeeded_providers.add(provider)
             except Exception as exc:
                 failed_providers.add(provider)
                 logger.warning('External reconciliation failed for order %s', order['id'], exc_info=True)

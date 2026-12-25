@@ -2889,11 +2889,13 @@ def save_product_channel_links(con, links: dict[int, str]):
             raise ShopError('Эта ссылка уже привязана к другому каналу.')
         con.execute("""INSERT INTO product_channel_links(chat_id,url) VALUES(?,?)
             ON CONFLICT(chat_id) DO UPDATE SET url=excluded.url""", (chat_id, url))
-        # Existing purchases gain channel access as soon as their link is bound.
+        # Existing active purchases gain channel access as soon as their link is bound.
+        timestamp = now()
         for order in con.execute("""SELECT o.id,o.channels,o.delivery_urls,p.id AS purchase_id,p.user_id
                 FROM orders o JOIN purchases p ON p.order_id=o.id
-                WHERE o.status='paid'
-                  AND EXISTS (SELECT 1 FROM json_each(o.delivery_urls) WHERE value=?)""", (url,)).fetchall():
+                WHERE o.status='paid' AND o.refund_requested_at IS NULL
+                  AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
+                  AND EXISTS (SELECT 1 FROM json_each(o.delivery_urls) WHERE value=?)""", (timestamp, url)).fetchall():
             for channel in bind_order_channels(con, order):
                 con.execute('INSERT OR IGNORE INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)',
                             (order['purchase_id'], order['user_id'], channel))
@@ -5015,7 +5017,7 @@ async def extend(message: Message, state: FSMContext, db: Database, access: Acce
         if not (0 < purchase_id < 2 ** 52 and 1 <= days <= MAX_DURATION_DAYS):
             raise ValueError('Проверьте номер доступа и срок от 1 до 3650 дней.')
         def txn(con):
-            row = con.execute("""SELECT p.*,o.status,o.refund_requested_at FROM purchases p JOIN orders o ON o.id=p.order_id
+            row = con.execute("""SELECT p.*,o.status,o.refund_requested_at,o.delivery_urls FROM purchases p JOIN orders o ON o.id=p.order_id
                 WHERE p.id=?""", (purchase_id,)).fetchone()
             if not row:
                 raise ShopError('Покупка отсутствует.')
@@ -5023,6 +5025,26 @@ async def extend(message: Message, state: FSMContext, db: Database, access: Acce
                 raise ShopError('Покупку в процессе возврата или после него нельзя продлить.')
             if not row['expires_at']:
                 raise ShopError('Доступ бессрочный — его не нужно продлевать.')
+            retired_grants = con.execute(
+                """SELECT COUNT(*) FROM grants g
+                    WHERE g.purchase_id=? AND g.superseded_at IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM tariff_channel_links t
+                          WHERE t.tariff_id=? AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
+                      )""",
+                (purchase_id, row['tariff_id']),
+            ).fetchone()[0]
+            active_channel_grants = con.execute(
+                """SELECT COUNT(*) FROM grants g
+                    WHERE g.purchase_id=? AND g.superseded_at IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM tariff_channel_links t
+                          WHERE t.tariff_id=? AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
+                      )""",
+                (purchase_id, row['tariff_id']),
+            ).fetchone()[0]
+            if retired_grants and not active_channel_grants and row['delivery_urls'] == '[]':
+                raise ShopError('Старый канал этого товара уже заменён — продление не выполнено. Выдайте покупателю новый доступ к актуальному каналу.')
             current_dt = datetime.now(timezone.utc)
             was_closed = bool(row['revoked_by_admin']) or parse_date(row['expires_at']) <= current_dt
             base = max(parse_date(row['expires_at']), current_dt)
@@ -5049,16 +5071,7 @@ async def extend(message: Message, state: FSMContext, db: Database, access: Acce
                       )""",
                 (purchase_id, row['tariff_id']),
             ).rowcount
-            retired_grants = con.execute(
-                """SELECT COUNT(*) FROM grants g
-                    WHERE g.purchase_id=? AND g.superseded_at IS NULL AND g.state IN ('expired', 'error')
-                      AND EXISTS (
-                          SELECT 1 FROM tariff_channel_links t
-                          WHERE t.tariff_id=? AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
-                      )""",
-                (purchase_id, row['tariff_id']),
-            ).fetchone()[0]
-            reopened = (was_closed and not retired_grants) or bool(reset_grants)
+            reopened = bool(reset_grants) or (was_closed and (bool(active_channel_grants) or row['delivery_urls'] != '[]'))
             if reopened:
                 con.execute(
                     'UPDATE orders SET notice_sent=0, notice_retry_at=NULL WHERE id=?',
