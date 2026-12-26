@@ -52,7 +52,10 @@ class AccessBindingAuditTests(unittest.IsolatedAsyncioTestCase):
         normal_purchase = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (normal_paid['id'],))
         refund_purchase = await self.db.read('SELECT id FROM purchases WHERE order_id=?', (refund_paid['id'],))
         self.assertEqual((await self.shop.purchase_grants(normal_purchase['id']))[0]['chat_id'], -100222)
-        self.assertEqual((await self.shop.purchase_grants(refund_purchase['id']))[0]['chat_id'], -100111)
+        # The historical grant is retained, but no longer usable for admission.
+        paused = await self.db.read('SELECT chat_id FROM grants WHERE purchase_id=?', (refund_purchase['id'],), many=True)
+        self.assertEqual(paused, [{'chat_id': -100111}])
+        self.assertEqual(await self.shop.purchase_grants(refund_purchase['id']), [])
 
         wc = await self.db.read('SELECT title, is_admin, can_invite, rights_at FROM welcome_channels WHERE chat_id=-100222')
         self.assertEqual((wc['title'], wc['is_admin'], wc['can_invite']), ('Новый канал', 1, 1))
@@ -301,3 +304,74 @@ class AccessBindingAuditTests(unittest.IsolatedAsyncioTestCase):
                 -100201: 'https://t.me/+Comp1New',
             },
         )
+
+    async def test_bundle_repairs_missing_links_on_fresh_and_already_migrated_databases(self):
+        for tid in range(1, 6):
+            await self.db.execute("UPDATE tariffs SET channel_ids=? WHERE id=?", (str(-100100 - tid), tid))
+        await self.db.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES
+            (1,-100101,'https://t.me/+Comp1'), (2,-100102,'https://t.me/+Comp2'),
+            (5,-100102,'https://t.me/+Custom2')""")
+        order = await self._buy('bundle-links', tariff_id=5)
+        await self.db.init()
+        pid = (await self.db.read('SELECT id FROM purchases WHERE order_id=?', (order['id'],)))['id']
+
+        async def check_links():
+            grants = await self.shop.purchase_grants(pid)
+            self.assertEqual(len(grants), 5)
+            links = {g['chat_id']: g['shared_url'] for g in grants}
+            self.assertEqual(links[-100101], 'https://t.me/+Comp1')
+            self.assertEqual(links[-100102], 'https://t.me/+Custom2')
+
+        await check_links()
+        # Simulate a production copy on which v1 and v2 ran in the same startup.
+        await self.db.execute('DELETE FROM tariff_channel_links WHERE tariff_id=5 AND chat_id=-100101')
+        await self.db.execute("DELETE FROM settings WHERE key='repair_bundle_links_v3'")
+        await self.db.init()
+        await check_links()
+
+    async def test_existing_bundle_channel_gets_link_even_before_all_components_are_bound(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100555,-100111' WHERE id=5")
+        await self.db.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url)
+            VALUES(1,-100111,'https://t.me/+Comp1')""")
+        await self.db.init()
+        self.assertEqual((await self.shop.get_tariff(5))['channel_ids'], '-100555,-100111')
+        self.assertEqual(await self.db.read("SELECT url FROM tariff_channel_links WHERE tariff_id=5"),
+                         {'url': 'https://t.me/+Comp1'})
+        self.assertIsNone(await self.db.setting('restore_bundle_channels_v2'))
+
+    async def test_bundle_over_limit_rolls_back_instead_of_losing_components(self):
+        ids = ','.join(str(-100100 - n) for n in range(25))
+        await self.db.execute('UPDATE tariffs SET channel_ids=? WHERE id=1', (ids,))
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100900' WHERE id=5")
+        tariff = await self.shop.get_tariff(5)
+        with self.assertRaises(ShopError):
+            await self.shop.replace_tariff_delivery(tariff, -100901, shared_url='https://t.me/+NewHub', actor=99)
+        self.assertEqual((await self.shop.get_tariff(5))['channel_ids'], '-100900')
+
+    async def test_shared_component_replacement_keeps_other_component_in_bundle(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111' WHERE id=2")
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100555,-100111' WHERE id=5")
+        await self._buy('shared-bundle', tariff_id=5)
+        await self.shop.replace_tariff_delivery(await self.shop.get_tariff(1), -100222,
+                                                shared_url='https://t.me/+Rotated', actor=99)
+        self.assertEqual((await self.shop.get_tariff(5))['channel_ids'], '-100555,-100111,-100222')
+        grants = await self.shop.purchase_grants((await self.shop.purchases(101))[0]['id'])
+        self.assertEqual({g['chat_id'] for g in grants}, {-100555, -100111, -100222})
+
+    async def test_retired_grant_cannot_issue_link_or_approve_after_refund_is_cancelled(self):
+        order = await self._buy('refund-cancelled')
+        await self.db.execute('UPDATE orders SET refund_requested_at=? WHERE id=?', (now(), order['id']))
+        await self.shop.replace_tariff_delivery(await self.shop.get_tariff(1), -100222,
+                                                shared_url='https://t.me/+Rotated', actor=99)
+        await self.db.execute('UPDATE orders SET refund_requested_at=NULL WHERE id=?', (order['id'],))
+        grant = await self.db.read('SELECT * FROM grants WHERE chat_id=-100111')
+        req = SimpleNamespace(chat=SimpleNamespace(id=-100111), from_user=SimpleNamespace(id=101),
+                              approve=AsyncMock(), decline=AsyncMock())
+        self.assertEqual(await self.access.on_join_request(req), 'denied')
+        req.approve.assert_not_awaited()
+        self.assertFalse(await self.shop.purchase_grants(grant['purchase_id']))
+        bot = SimpleNamespace(create_chat_invite_link=AsyncMock(), send_message=AsyncMock())
+        self.assertFalse(await self.access.refresh_user(bot, 101, grant['id']))
+        await self.access.provision(bot)
+        bot.create_chat_invite_link.assert_not_awaited()
+        bot.send_message.assert_not_awaited()

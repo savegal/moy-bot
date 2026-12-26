@@ -60,9 +60,9 @@ def delivery_card(order: dict, channels: list[dict], *, preview: bool = False):
     return text, rows
 
 
-_CURRENT_CHANNEL_GRANT = """SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+_CURRENT_CHANNEL_GRANT = """SELECT g.id FROM unreplaced_grants g JOIN purchases p ON p.id=g.purchase_id
     JOIN orders o ON o.id=p.order_id
-    WHERE g.chat_id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+    WHERE g.chat_id=? AND g.user_id=? AND g.state NOT IN ('expired','revoked')
       AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
       AND o.status='paid' AND o.refund_requested_at IS NULL"""
 
@@ -208,9 +208,9 @@ class AccessManager:
     async def create_invite(self, bot: Bot, grant: dict, *, force: bool = False) -> bool:
         """Claim a row before network I/O, retry stale claims after restart."""
         def claim(con):
-            row = con.execute('''SELECT g.*,p.expires_at FROM grants g JOIN purchases p ON g.purchase_id=p.id
+            row = con.execute('''SELECT g.*,p.expires_at FROM unreplaced_grants g JOIN purchases p ON g.purchase_id=p.id
                                 JOIN orders o ON o.id=p.order_id
-                                WHERE g.id=? AND g.superseded_at IS NULL AND p.revoked_by_admin=0
+                                WHERE g.id=? AND p.revoked_by_admin=0
                                   AND o.status='paid' AND o.refund_requested_at IS NULL''', (grant['id'],)).fetchone()
             if not row or row['state'] in ('expired','revoked') or (row['state']=='joined' and not force):
                 return None
@@ -241,7 +241,8 @@ class AccessManager:
                     return con.execute(
                         '''UPDATE grants SET invite_url=?,invite_expires_at=?,state='ready',
                                              last_error='',processing_at=NULL
-                           WHERE id=? AND state='creating' AND superseded_at IS NULL
+                           WHERE id=? AND state='creating'
+                             AND EXISTS (SELECT 1 FROM unreplaced_grants g WHERE g.id=grants.id)
                              AND EXISTS (SELECT 1 FROM purchases p JOIN orders o ON o.id=p.order_id
                                          WHERE p.id=grants.purchase_id
                                            AND (p.expires_at IS NULL OR p.expires_at>?)
@@ -273,9 +274,9 @@ class AccessManager:
 
     async def provision(self, bot: Bot, *, limit: int = 25):
         async with self.provision_lock:
-            grants = await self.db.read("""SELECT g.* FROM grants g JOIN purchases p ON g.purchase_id=p.id
+            grants = await self.db.read("""SELECT g.* FROM unreplaced_grants g JOIN purchases p ON g.purchase_id=p.id
                 JOIN orders o ON o.id=p.order_id
-                WHERE g.superseded_at IS NULL AND p.revoked_by_admin=0 AND o.status='paid'
+                WHERE p.revoked_by_admin=0 AND o.status='paid'
                   AND NOT EXISTS (SELECT 1 FROM grant_delivery_links l WHERE l.grant_id=g.id AND l.url IS NOT NULL)
                   AND (g.state='need_link' OR (g.state='ready' AND
                        (g.invite_expires_at IS NULL OR g.invite_expires_at<=?)) OR (g.state IN ('error','creating') AND
@@ -290,8 +291,8 @@ class AccessManager:
                 WHERE o.status='paid' AND o.refund_requested_at IS NULL AND o.notice_sent=0
                   AND (o.notice_retry_at IS NULL OR o.notice_retry_at<=?)
                   AND (p.expires_at IS NULL OR p.expires_at>?)
-                  AND (o.channels='[]' OR EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.superseded_at IS NULL))
-                  AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.purchase_id=p.id AND g.superseded_at IS NULL AND
+                  AND (o.channels='[]' OR EXISTS (SELECT 1 FROM unreplaced_grants g WHERE g.purchase_id=p.id))
+                  AND NOT EXISTS (SELECT 1 FROM unreplaced_grants g WHERE g.purchase_id=p.id AND
                     (g.state IN ('expired','revoked') OR (
                       NOT EXISTS (SELECT 1 FROM grant_delivery_links l WHERE l.grant_id=g.id AND l.url IS NOT NULL)
                       AND (g.state NOT IN ('ready','joined') OR (g.state='ready' AND
@@ -311,15 +312,11 @@ class AccessManager:
             grant_rows = await self.db.read(
                 """SELECT COALESCE(l.url, g.invite_url) AS invite_url,
                           COALESCE(wc.title, '') AS channel_title
-                   FROM grants g
+                   FROM unreplaced_grants g
                    JOIN purchases p ON p.id=g.purchase_id
                    LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
                    LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
-                   WHERE p.order_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
-                     AND NOT EXISTS (
-                         SELECT 1 FROM tariff_channel_links t
-                         WHERE t.tariff_id=p.tariff_id AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
-                     )
+                   WHERE p.order_id=? AND g.state NOT IN ('expired','revoked')
                      AND (l.url IS NOT NULL OR (g.state IN ('ready','joined') AND g.invite_url!=''))
                    ORDER BY g.id""",
                 (order['id'],), many=True,
@@ -351,7 +348,7 @@ class AccessManager:
             )
 
     async def refresh_user(self, bot: Bot, user_id: int, grant_id: int) -> bool:
-        grant = await self.db.read('SELECT g.*,p.expires_at FROM grants g JOIN purchases p ON p.id=g.purchase_id WHERE g.id=? AND g.user_id=?',
+        grant = await self.db.read('SELECT g.*,p.expires_at FROM unreplaced_grants g JOIN purchases p ON p.id=g.purchase_id WHERE g.id=? AND g.user_id=?',
                                    (grant_id,user_id))
         if not grant or grant['state'] in ('revoked','expired'):
             return False
@@ -361,15 +358,11 @@ class AccessManager:
 
     async def current_shared_invite(self, user_id: int, grant_id: int) -> str | None:
         row = await self.db.read("""SELECT l.url FROM grant_delivery_links l
-            JOIN grants g ON g.id=l.grant_id JOIN purchases p ON p.id=g.purchase_id
+            JOIN unreplaced_grants g ON g.id=l.grant_id JOIN purchases p ON p.id=g.purchase_id
             JOIN orders o ON o.id=p.order_id
-            WHERE g.id=? AND g.user_id=? AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+            WHERE g.id=? AND g.user_id=? AND g.state NOT IN ('expired','revoked')
               AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?)
-              AND o.status='paid' AND o.refund_requested_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM tariff_channel_links t
-                  WHERE t.tariff_id=p.tariff_id AND t.chat_id=g.chat_id AND t.retired_at IS NOT NULL
-              )""", (grant_id, user_id, now()))
+              AND o.status='paid' AND o.refund_requested_at IS NULL""", (grant_id, user_id, now()))
         return row['url'] if row else None
 
     async def on_join_request(self, request, *, greet=None) -> str:
@@ -438,10 +431,10 @@ class AccessManager:
         requested_link = getattr(getattr(request, 'invite_link', None), 'invite_link', None)
         candidates = await self.db.read("""SELECT g.id, g.chat_id, p.title,
             COALESCE(l.url, g.invite_url) AS sent_url
-            FROM grants g JOIN purchases p ON p.id=g.purchase_id JOIN orders o ON o.id=p.order_id
+            FROM unreplaced_grants g JOIN purchases p ON p.id=g.purchase_id JOIN orders o ON o.id=p.order_id
             LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
             WHERE g.user_id=? AND o.status='paid' AND o.provider!='admin' AND o.refund_requested_at IS NULL
-              AND p.revoked_by_admin=0 AND g.superseded_at IS NULL AND g.state NOT IN ('expired','revoked')
+              AND p.revoked_by_admin=0 AND g.state NOT IN ('expired','revoked')
               AND (p.expires_at IS NULL OR p.expires_at>?) AND o.paid_at>=?
               AND COALESCE(l.url,g.invite_url)!=''
             ORDER BY o.paid_at DESC, g.id DESC""", (user_id, now(), in_seconds(-3600)), many=True)
@@ -550,10 +543,9 @@ class AccessManager:
             chat_id, user_id = grant['chat_id'], grant['user_id']
 
             async def has_other_access():
-                return await self.db.read("""SELECT 1 FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                return await self.db.read("""SELECT 1 FROM unreplaced_grants g JOIN purchases p ON p.id=g.purchase_id
                     JOIN orders o ON o.id=p.order_id
                     WHERE g.user_id=? AND g.chat_id=? AND g.id!=?
-                      AND g.superseded_at IS NULL
                       AND p.revoked_by_admin=0 AND o.status='paid' AND o.refund_requested_at IS NULL
                       AND g.state NOT IN ('expired','revoked') AND (p.expires_at IS NULL OR p.expires_at>?) LIMIT 1""",
                     (user_id, chat_id, grant_id, now()))

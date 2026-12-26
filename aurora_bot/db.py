@@ -1273,6 +1273,51 @@ LEGACY_TARIFF_DESCRIPTION_DIGESTS = {
 }
 
 
+def copy_bundle_links(con, components, configured, *, reactivate=False):
+    """Fill missing component links without overwriting a custom bundle link."""
+    from .service import channels_of
+
+    for row in components:
+        for chat_id in channels_of(row['channel_ids']):
+            if chat_id not in configured:
+                continue
+            if reactivate:
+                # A component using personal invites may have no shared URL.
+                con.execute('DELETE FROM tariff_channel_links WHERE tariff_id=5 AND chat_id=? AND retired_at IS NOT NULL',
+                            (chat_id,))
+            con.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url)
+                SELECT 5,chat_id,url FROM tariff_channel_links
+                WHERE tariff_id=? AND chat_id=? AND retired_at IS NULL AND url IS NOT NULL
+                ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url, retired_at=NULL
+                WHERE tariff_channel_links.url IS NULL AND tariff_channel_links.retired_at IS NULL""",
+                        (row['id'], chat_id))
+
+
+def _repair_bundle_links(con):
+    # v1 could append the IDs before v2 copied the links. Repair links only,
+    # without restoring removed components, retired links or old purchases.
+    marker = 'repair_bundle_links_v3'
+    if con.execute("SELECT 1 FROM settings WHERE key=?", (marker,)).fetchone():
+        return
+    from .service import channels_of
+
+    bundle = con.execute("SELECT channel_ids FROM tariffs WHERE id=5 AND tier='ultra' AND delivery_urls='[]'").fetchone()
+    if bundle:
+        placeholders = ','.join('?' for _ in BUNDLE_COMPONENT_TARIFF_IDS)
+        components = con.execute(
+            f"SELECT id,channel_ids FROM tariffs WHERE id IN ({placeholders}) AND delivery_urls='[]' ORDER BY id",
+            BUNDLE_COMPONENT_TARIFF_IDS,
+        ).fetchall()
+        try:
+            copy_bundle_links(con, components, channels_of(bundle['channel_ids']))
+        except ValueError:
+            return
+    # Until all four products are configured, repair only the channels already
+    # present in the bundle. Keep the full v2 migration eligible for a later boot.
+    if con.execute("SELECT 1 FROM settings WHERE key='restore_bundle_channels_v2'").fetchone():
+        con.execute('INSERT INTO settings(key,value) VALUES(?,?)', (marker, '1'))
+
+
 def _restore_bundle_channels(
     con: sqlite3.Connection,
     *,
@@ -1307,22 +1352,7 @@ def _restore_bundle_channels(
 
     con.execute('UPDATE tariffs SET channel_ids=? WHERE id=?', (','.join(map(str, configured)), bundle['id']))
     if sync_component_links:
-        for row, ch_list in zip(components, component_channels):
-            for chat_id in ch_list:
-                if chat_id in hub_channels:
-                    continue
-                link_row = con.execute(
-                    """SELECT url FROM tariff_channel_links
-                        WHERE tariff_id=? AND chat_id=? AND retired_at IS NULL AND url IS NOT NULL""",
-                    (row['id'], chat_id),
-                ).fetchone()
-                if link_row and link_row['url']:
-                    con.execute(
-                        """INSERT INTO tariff_channel_links(tariff_id,chat_id,url,retired_at) VALUES(?,?,?,NULL)
-                           ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL
-                           WHERE tariff_channel_links.retired_at IS NOT NULL OR tariff_channel_links.url IS NULL""",
-                        (bundle['id'], chat_id, link_row['url']),
-                    )
+        copy_bundle_links(con, components, configured, reactivate=True)
     orders = con.execute("""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
         FROM orders o LEFT JOIN purchases p ON p.order_id=o.id AND o.status='paid'
         WHERE o.tariff_id=? AND o.provider!='admin' AND o.refund_requested_at IS NULL AND (
@@ -2202,7 +2232,7 @@ class Database:
                     for table, additions in {
                         'greeting_events': {'invite_source': 'TEXT', 'invite_label': 'TEXT', 'is_paid_entry': 'INTEGER'},
                         'grants': {'superseded_at': 'TEXT'},
-                        'orders': {'invoice_shown_at': 'TEXT', 'invoice_failure_at': 'TEXT',
+                        'orders': {'deferred_channels': 'TEXT', 'invoice_shown_at': 'TEXT', 'invoice_failure_at': 'TEXT',
                                    'invoice_failure_kind': 'TEXT', 'invoice_rejected_at': 'TEXT',
                                    'reconcile_failure_at': 'TEXT', 'storefront_experiment_id': 'INTEGER',
                                    'partner_alert_due_at': 'TEXT', 'cactus_fee_minor': 'INTEGER',
@@ -2212,6 +2242,15 @@ class Database:
                         for column, definition in additions.items():
                             if column not in columns:
                                 con.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+                    # A refund or an expired purchase can skip a channel swap. Its
+                    # unsuperseded grant must still respect product-level retirement.
+                    con.execute("""CREATE VIEW IF NOT EXISTS unreplaced_grants AS
+                        SELECT g.* FROM grants g
+                        WHERE g.superseded_at IS NULL AND NOT EXISTS (
+                            SELECT 1 FROM purchases p JOIN tariff_channel_links t
+                              ON t.tariff_id=p.tariff_id AND t.chat_id=g.chat_id
+                            WHERE p.id=g.purchase_id AND t.retired_at IS NOT NULL
+                        )""")
                     con.execute('CREATE INDEX IF NOT EXISTS orders_invoice_failure ON orders(invoice_failure_at)')
                     con.execute('CREATE INDEX IF NOT EXISTS orders_storefront_experiment ON orders(storefront_experiment_id,user_id)')
                     con.execute("""CREATE INDEX IF NOT EXISTS orders_partner_alert_due ON orders(partner_alert_due_at)
@@ -2282,6 +2321,8 @@ class Database:
                         last_error_at TEXT,
                         last_response_ms INTEGER
                     )''')
+                    if 'scan_from_start' not in {r['name'] for r in con.execute('PRAGMA table_info(stars_sync_state)')}:
+                        con.execute('ALTER TABLE stars_sync_state ADD COLUMN scan_from_start INTEGER NOT NULL DEFAULT 0')
                     con.execute('''CREATE TABLE IF NOT EXISTS stars_transaction_log(
                         bot_id INTEGER NOT NULL,
                         tx_id TEXT NOT NULL,
@@ -2351,6 +2392,7 @@ class Database:
 
                     _restore_bundle_channels(con)
                     _restore_bundle_channels(con, marker='restore_bundle_channels_v2', sync_component_links=True)
+                    _repair_bundle_links(con)
 
                     # Catalog position impressions and full tariff version archive (user_version stays 35).
                     con.execute('''CREATE TABLE IF NOT EXISTS catalog_impressions(

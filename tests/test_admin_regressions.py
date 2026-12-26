@@ -185,9 +185,9 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
 
             await click(99, 99, 'adm:payments')
             panel = session.calls[-1]
-            self.assertIn('Платежи', panel.text)
-            self.assertIn('adm:crypto:token:0', [
-                button.callback_data for row in panel.reply_markup.inline_keyboard for button in row])
+            self.assertEqual(panel.__api_method__, 'sendRichMessage')
+            self.assertIn('Платежи', panel.rich_message.html)
+            self.assertIn('data="adm:crypto:token:0"', panel.rich_message.html)
             await click(99, 99, 'adm:payments:stars')
             self.assertTrue(any(call.__api_method__ == 'getStarTransactions' for call in session.calls))
             await click(99, 99, 'adm:crypto:token:0')
@@ -344,6 +344,35 @@ class AdminRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tariff['delivery_urls'], '[]')
         self.assertEqual(tariff['duration_days'], 30)
         self.assertIn('другой сессии', message.answer.call_args.args[0])
+
+    async def test_rebinding_retired_channel_by_id_allows_new_delivery_only(self):
+        _, old_purchase = await self.paid()
+        await self.db.execute("UPDATE purchases SET expires_at='2020-01-01' WHERE id=?", (old_purchase['id'],))
+        await self.shop.replace_tariff_delivery(await self.shop.get_tariff(1), -100222,
+                                                shared_url='https://t.me/+Replacement', actor=99)
+        await self.state.set_data({'tid': 1, 'field': 'delivery'})
+        with patch.object(admin, 'validate_sale_channels', AsyncMock()), patch.object(admin, 'tariff_screen', AsyncMock()):
+            await admin.edit_field_save(self.message('-100111'), self.state, self.db, NS(), self.shop)
+        await self.db.register(202)
+        order = await self.shop.create_order(202, 1, 'stars')
+        await self.shop.settle_stars(order['id'], 202, order['amount_stars'], 'rebound')
+        fresh = (await self.shop.purchases(202))[0]
+        self.assertEqual([g['chat_id'] for g in await self.shop.purchase_grants(fresh['id'])], [-100111])
+        self.assertEqual(await self.shop.purchase_grants(old_purchase['id']), [])
+
+    async def test_editing_shared_url_updates_mirrored_bundle_but_keeps_custom_link(self):
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100111' WHERE id IN (2,5)")
+        await self.db.execute("""INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES
+            (1,-100111,'https://t.me/+Old'),(5,-100111,'https://t.me/+Old'),
+            (2,-100111,'https://t.me/+Separate')""")
+        await self.state.set_data({'tid': 1, 'field': 'buyer_link'})
+        with patch.object(admin, 'validate_sale_channels', AsyncMock()), patch.object(admin, 'tariff_screen', AsyncMock()):
+            await admin.edit_field_save(self.message('https://t.me/+Updated'), self.state, self.db, NS(), self.shop)
+        rows = await self.db.read("""SELECT t.id, COALESCE(l.url,g.url) AS url FROM tariffs t
+            LEFT JOIN tariff_channel_links l ON l.tariff_id=t.id AND l.chat_id=-100111
+            LEFT JOIN product_channel_links g ON g.chat_id=-100111 WHERE t.id IN (1,2,5)""", many=True)
+        self.assertEqual({r['id']: r['url'] for r in rows},
+                         {1: 'https://t.me/+Updated', 2: 'https://t.me/+Separate', 5: 'https://t.me/+Updated'})
 
     async def test_delivery_cannot_be_cleared_during_concurrent_publication(self):
         await self.db.execute('UPDATE tariffs SET active=0 WHERE id=1')

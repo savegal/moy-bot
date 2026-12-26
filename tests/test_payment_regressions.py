@@ -217,6 +217,25 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.payments.crypto.api.await_count, 2)
         self.payments.crypto.api.assert_awaited_with('getInvoices', {'invoice_ids': '123'})
 
+    async def test_verified_terminal_invoices_do_not_require_a_checkout_link(self):
+        gateway = await self.shop.create_order(101, 1, '2328')
+        self.payments.gateway.api = AsyncMock(return_value={
+            'uuid': 'verified', 'order_id': gateway['id'], 'amount': str(gateway['amount_rub']),
+            'currency': 'RUB', 'payment_status': 'paid',
+        })
+        self.assertTrue(await self.payments.reconcile(gateway))
+        await self.db.execute("UPDATE tariffs SET channel_ids='-100222' WHERE id=2")
+        crypto = await self.shop.create_order(101, 2, 'cryptopay')
+        invoice = {'invoice_id': 123, 'currency_type': 'fiat', 'fiat': 'RUB',
+                   'payload': crypto['id'], 'amount': str(crypto['amount_rub']), 'status': 'paid'}
+        self.payments.crypto.api = AsyncMock(return_value={'items': [invoice]})
+        self.assertTrue(await self.payments.reconcile(crypto, webhook_invoice_id='123'))
+        for order, external in ((gateway, 'verified'), (crypto, '123')):
+            current = await self.shop.order(order['id'])
+            self.assertEqual((current['status'], current['external_id'], current['payment_url']),
+                             ('paid', external, ''))
+        self.assertEqual(len(await self.shop.purchases(101)), 2)
+
     async def test_2328_polling_recovers_missing_invoice_id(self):
         order = await self.shop.create_order(101, 1, '2328')
         await self.db.execute("UPDATE orders SET status='expired' WHERE id=?", (order['id'],))
@@ -429,6 +448,30 @@ class PaymentRegressionTests(IsolatedAsyncioTestCase):
         self.assertEqual(resumed['status'], 'paid')
         self.assertIsNone(resumed['refund_requested_at'])
         self.assertEqual(len(await self.shop.purchases(101)), 1)
+
+    async def test_channel_replacements_wait_for_gateway_refund_outcome(self):
+        order = await self.external_order(paid=True)
+        oid = order['id']
+        await self.shop.pause_gateway_delivery(oid, oid)
+        for cid in (-100222, -100333):
+            await self.shop.replace_tariff_delivery(await self.shop.get_tariff(1), cid,
+                                                    shared_url=f'https://t.me/+New{abs(cid)}', actor=99)
+        self.assertEqual((await self.shop.order(oid))['channels'], '[-100111]')
+        self.assertEqual(await self.db.read('SELECT chat_id FROM grants', many=True), [{'chat_id': -100111}])
+        self.assertFalse(await self.shop.resume_gateway_delivery(oid, 'other-invoice'))
+        self.assertTrue(await self.shop.resume_gateway_delivery(oid, oid))
+        self.assertFalse(await self.shop.resume_gateway_delivery(oid, oid))
+        purchase, = await self.shop.purchases(101)
+        grant, = await self.shop.purchase_grants(purchase['id'])
+        self.assertEqual((grant['chat_id'], grant['shared_url']), (-100333, 'https://t.me/+New100333'))
+        self.assertIsNone((await self.shop.order(oid))['deferred_channels'])
+        await self.shop.pause_gateway_delivery(oid, oid)
+        await self.shop.replace_tariff_delivery(await self.shop.get_tariff(1), -100444,
+                                                shared_url='https://t.me/+Last', actor=99)
+        self.assertTrue(await self.shop.refund_gateway(oid, oid))
+        self.assertFalse(await self.shop.resume_gateway_delivery(oid, oid))
+        self.assertIsNone(await self.db.read('SELECT 1 FROM grants WHERE chat_id=-100444'))
+        self.assertIsNone((await self.shop.order(oid))['deferred_channels'])
 
     async def test_failed_refund_is_not_proof_of_full_payment(self):
         order = await self.external_order()

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
 from aiogram.exceptions import (
-    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramNotFound,
+    TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramNotFound,
     TelegramRetryAfter, TelegramServerError,
 )
 

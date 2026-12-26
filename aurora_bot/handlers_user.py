@@ -414,9 +414,8 @@ async def show_catalog(target: Message | CallbackQuery, shop: Shop, db: Database
         markup = kb((cb('‹ Главное меню', 'home'),))
     rich_markup = kb(*rows, (cb('‹ Назад', 'home'),)) if preview_markup is None else None
     await send_section(msg, row, markup, fallback='Каталог временно пуст.', rich_markup=rich_markup)
-    await _track_view(db, target, 'catalog', skip=preview_markup is not None, page=page)
-    if (preview_markup is None and tracking_enabled.get() and page_items
-            and not getattr(target.from_user, 'is_bot', False)):
+    recorded = await _track_view(db, target, 'catalog', skip=preview_markup is not None, page=page)
+    if recorded and page_items:
         await record_catalog_impressions(
             db,
             target.from_user.id,
@@ -444,16 +443,17 @@ async def catalog_callback(call: CallbackQuery, shop: Shop, db: Database):
 # --- Tariff Card & Payment Selection ---
 
 async def _track_view(db: Database, target_or_user, screen_key: str, tariff_id: int = 0, *,
-                      skip: bool = False, **metadata) -> None:
+                      skip: bool = False, **metadata) -> bool:
     if skip or not tracking_enabled.get():
-        return
+        return False
     user = getattr(target_or_user, 'from_user', target_or_user)
     uid = getattr(user, 'id', None)
     if uid and not getattr(user, 'is_bot', False):
         try:
-            await record_screen_view(db, uid, screen_key, tariff_id, **metadata)
+            return await record_screen_view(db, uid, screen_key, tariff_id, **metadata)
         except Exception as exc:
             logger.warning('Screen analytics failed: %s', type(exc).__name__)
+    return False
 
 
 async def _record_tariff_interest(db: Database, user_id: int, tariff_id: int):

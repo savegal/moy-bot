@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from .analytics import TOUCH_WINDOW_DAYS, eligible_partner_event_con, is_paying_or_refunded_con, iso_unix, latest_greeting_touch
-from .db import BUNDLE_COMPONENT_TARIFF_IDS, DEFAULT_SETTINGS, Database, UPGRADE_FLOOR_RUB, in_seconds, now
+from .db import BUNDLE_COMPONENT_TARIFF_IDS, DEFAULT_SETTINGS, Database, UPGRADE_FLOOR_RUB, copy_bundle_links, in_seconds, now
 from .storefront import INLINE_LAYOUT, LAYOUT_LABELS, LAYOUT_SETTING, POST_LAYOUT, storefront_experiment_for, storefront_layout_for
 
 
@@ -99,6 +99,31 @@ _REPLACEABLE_ORDERS = """FROM orders o LEFT JOIN purchases p ON p.order_id=o.id
         o.status IN ('pending','review','expired') OR
         (o.status='paid' AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))
     )"""
+
+
+def _defer_paused_replacements(con, tariff_id, channels, timestamp):
+    """Keep the exact replacement for 2328 until the gateway resolves the refund."""
+    con.execute("""UPDATE orders SET deferred_channels=? WHERE tariff_id=? AND provider='2328'
+        AND refund_requested_at IS NOT NULL AND (status IN ('pending','expired') OR
+            (status='paid' AND EXISTS (SELECT 1 FROM purchases p WHERE p.order_id=orders.id
+             AND p.revoked_by_admin=0 AND (p.expires_at IS NULL OR p.expires_at>?))))""",
+        (json.dumps(channels), tariff_id, timestamp))
+
+
+def _replace_purchase_channels(con, pid, user_id, channels, timestamp):
+    placeholders = ','.join('?' for _ in channels)
+    retired = con.execute(
+        f"""UPDATE grants SET superseded_at=? WHERE purchase_id=?
+            AND chat_id NOT IN ({placeholders}) AND superseded_at IS NULL RETURNING chat_id""",
+        (timestamp, pid, *channels),
+    ).fetchall()
+    con.executemany("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+        ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
+            invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+            revoke_retry_at=NULL,last_error=''
+        WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
+        [(pid, user_id, chat_id) for chat_id in channels])
+    return {row['chat_id'] for row in retired}
 
 
 def channel_link_conflicts(con: sqlite3.Connection, chat_id: int, url: str) -> bool:
@@ -599,7 +624,8 @@ class Shop:
                 raise ShopError('Эта ссылка закреплена за другим каналом. Пришлите новую ссылку из нужного канала.')
 
             timestamp = now()
-            previous_channels = set(channels_of(current['channel_ids']))
+            original_channels = set(channels_of(current['channel_ids']))
+            previous_channels = original_channels.copy()
             is_bundle = tid == 5 and current['tier'] == 'ultra'
             bundle_included: list[int] = []
             target_channels = [chat_id]
@@ -610,26 +636,14 @@ class Shop:
                          WHERE id IN ({comp_placeholders}) AND delivery_urls='[]' ORDER BY id""",
                     BUNDLE_COMPONENT_TARIFF_IDS,
                 ).fetchall()
-                comp_links: list[tuple[int, str]] = []
-                for comp in comp_rows:
-                    for comp_ch in channels_of(comp['channel_ids']):
-                        if comp_ch == chat_id or comp_ch in bundle_included:
-                            continue
-                        bundle_included.append(comp_ch)
-                        link_row = con.execute(
-                            """SELECT url FROM tariff_channel_links
-                                WHERE tariff_id=? AND chat_id=? AND retired_at IS NULL AND url IS NOT NULL""",
-                            (comp['id'], comp_ch),
-                        ).fetchone()
-                        if link_row and link_row['url']:
-                            comp_links.append((comp_ch, link_row['url']))
+                bundle_included = list(dict.fromkeys(
+                    cid for comp in comp_rows for cid in channels_of(comp['channel_ids']) if cid != chat_id
+                ))
                 candidate_channels = [chat_id, *bundle_included]
-                if len(candidate_channels) <= MAX_CHANNELS:
-                    ensure_non_partner_channels(con, bundle_included)
-                    target_channels = candidate_channels
-                else:
-                    bundle_included = []
-                    comp_links = []
+                if len(candidate_channels) > MAX_CHANNELS:
+                    raise ShopError(f'В комплекте будет больше {MAX_CHANNELS} каналов. Замена отменена.')
+                ensure_non_partner_channels(con, bundle_included)
+                target_channels = candidate_channels
 
             orders = con.execute(f"""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
                 {_REPLACEABLE_ORDERS}""", (tid, timestamp)).fetchall()
@@ -639,13 +653,7 @@ class Shop:
                 ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
                 (tid, chat_id, shared_url))
             if is_bundle:
-                for comp_ch, comp_url in comp_links:
-                    con.execute(
-                        """INSERT INTO tariff_channel_links(tariff_id,chat_id,url,retired_at) VALUES(?,?,?,NULL)
-                           ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL
-                           WHERE tariff_channel_links.retired_at IS NOT NULL OR tariff_channel_links.url IS NULL""",
-                        (tid, comp_ch, comp_url),
-                    )
+                copy_bundle_links(con, comp_rows, bundle_included, reactivate=True)
             if verified_rights:
                 rights_at = int(time())
                 con.execute("""INSERT INTO welcome_channels(chat_id,title,is_admin,can_invite,rights_at)
@@ -673,20 +681,9 @@ class Shop:
                 if pid is None:
                     continue
                 active += 1
-                keep_placeholders = ','.join('?' for _ in target_channels)
-                retired = con.execute(
-                    f"""UPDATE grants SET superseded_at=? WHERE purchase_id=?
-                        AND chat_id NOT IN ({keep_placeholders}) AND superseded_at IS NULL RETURNING chat_id""",
-                    (timestamp, pid, *target_channels),
-                )
-                previous_channels.update(row['chat_id'] for row in retired)
-                for target_ch in target_channels:
-                    con.execute("""INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
-                        ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
-                            invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
-                            revoke_retry_at=NULL,last_error=''
-                        WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
-                        (pid, order['user_id'], target_ch))
+                previous_channels.update(_replace_purchase_channels(
+                    con, pid, order['user_id'], target_channels, timestamp))
+            _defer_paused_replacements(con, tid, target_channels, timestamp)
 
             # Retired chats still have to use the paid-channel join check, even without existing grants.
             previous_channels.difference_update(keep_set)
@@ -714,70 +711,72 @@ class Shop:
                     ).fetchall():
                         other_comp_channels.update(channels_of(row['channel_ids']))
                     removed_for_bundle = (previous_channels - other_comp_channels) - {chat_id}
-                    bundle_uses_component = (
-                        any(ch in removed_for_bundle for ch in bundle_channels)
-                        or chat_id in bundle_channels
-                    )
+                    # Two products can share the same old channel. Keep it for
+                    # the other product and still add the replacement to the bundle.
+                    bundle_uses_component = bool((original_channels | removed_for_bundle).intersection(bundle_channels)
+                                                 or chat_id in bundle_channels)
                     if bundle_uses_component:
                         new_bundle_channels = [ch for ch in bundle_channels if ch not in removed_for_bundle]
                         if chat_id not in new_bundle_channels:
                             new_bundle_channels.append(chat_id)
-                        if len(new_bundle_channels) <= MAX_CHANNELS:
-                            con.execute(
-                                "UPDATE tariffs SET channel_ids=? WHERE id=5",
-                                (','.join(map(str, new_bundle_channels)),),
+                        if len(new_bundle_channels) > MAX_CHANNELS:
+                            raise ShopError(f'В комплекте будет больше {MAX_CHANNELS} каналов. Замена отменена.')
+                        con.execute(
+                            "UPDATE tariffs SET channel_ids=? WHERE id=5",
+                            (','.join(map(str, new_bundle_channels)),),
+                        )
+                        con.execute(
+                            """INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(5,?,?)
+                               ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
+                            (chat_id, shared_url),
+                        )
+                        if removed_for_bundle:
+                            con.executemany(
+                                """INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(5,?,?)
+                                   ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,
+                                       retired_at=COALESCE(tariff_channel_links.retired_at,excluded.retired_at)""",
+                                [(old_ch, timestamp) for old_ch in sorted(removed_for_bundle)],
                             )
-                            con.execute(
-                                """INSERT INTO tariff_channel_links(tariff_id,chat_id,url) VALUES(5,?,?)
-                                   ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=excluded.url,retired_at=NULL""",
-                                (chat_id, shared_url),
-                            )
-                            if removed_for_bundle:
-                                con.executemany(
-                                    """INSERT INTO tariff_channel_links(tariff_id,chat_id,retired_at) VALUES(5,?,?)
-                                       ON CONFLICT(tariff_id,chat_id) DO UPDATE SET url=NULL,
-                                           retired_at=COALESCE(tariff_channel_links.retired_at,excluded.retired_at)""",
-                                    [(old_ch, timestamp) for old_ch in sorted(removed_for_bundle)],
-                                )
-                            con.execute(
-                                """DELETE FROM corrected_access_links WHERE grant_id IN
-                                   (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
-                                    WHERE g.chat_id=? AND p.tariff_id=5)""",
-                                (chat_id,),
-                            )
-                            bundle_orders = con.execute(
-                                f"""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
-                                    {_REPLACEABLE_ORDERS}""",
-                                (5, timestamp),
-                            ).fetchall()
-                            for b_order in bundle_orders:
-                                b_cur = json.loads(b_order['channels']) if b_order['channels'] else []
-                                b_next = [ch for ch in b_cur if ch not in removed_for_bundle]
-                                if chat_id not in b_next:
-                                    b_next.append(chat_id)
-                                if b_next != b_cur:
-                                    con.execute(
-                                        'UPDATE orders SET channels=? WHERE id=?',
-                                        (json.dumps(b_next), b_order['id']),
-                                    )
-                                b_pid = b_order['purchase_id']
-                                if b_pid is None:
-                                    continue
-                                if removed_for_bundle:
-                                    rm_ph = ','.join('?' for _ in removed_for_bundle)
-                                    con.execute(
-                                        f"""UPDATE grants SET superseded_at=? WHERE purchase_id=?
-                                            AND chat_id IN ({rm_ph}) AND superseded_at IS NULL""",
-                                        (timestamp, b_pid, *sorted(removed_for_bundle)),
-                                    )
+                        con.execute(
+                            """DELETE FROM corrected_access_links WHERE grant_id IN
+                               (SELECT g.id FROM grants g JOIN purchases p ON p.id=g.purchase_id
+                                WHERE g.chat_id=? AND p.tariff_id=5)""",
+                            (chat_id,),
+                        )
+                        _defer_paused_replacements(con, 5, new_bundle_channels, timestamp)
+                        bundle_orders = con.execute(
+                            f"""SELECT o.id,o.channels,p.id AS purchase_id,p.user_id
+                                {_REPLACEABLE_ORDERS}""",
+                            (5, timestamp),
+                        ).fetchall()
+                        for b_order in bundle_orders:
+                            b_cur = json.loads(b_order['channels']) if b_order['channels'] else []
+                            b_next = [ch for ch in b_cur if ch not in removed_for_bundle]
+                            if chat_id not in b_next:
+                                b_next.append(chat_id)
+                            if b_next != b_cur:
                                 con.execute(
-                                    """INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
-                                       ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
-                                           invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
-                                           revoke_retry_at=NULL,last_error=''
-                                       WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
-                                    (b_pid, b_order['user_id'], chat_id),
+                                    'UPDATE orders SET channels=? WHERE id=?',
+                                    (json.dumps(b_next), b_order['id']),
                                 )
+                            b_pid = b_order['purchase_id']
+                            if b_pid is None:
+                                continue
+                            if removed_for_bundle:
+                                rm_ph = ','.join('?' for _ in removed_for_bundle)
+                                con.execute(
+                                    f"""UPDATE grants SET superseded_at=? WHERE purchase_id=?
+                                        AND chat_id IN ({rm_ph}) AND superseded_at IS NULL""",
+                                    (timestamp, b_pid, *sorted(removed_for_bundle)),
+                                )
+                            con.execute(
+                                """INSERT INTO grants(purchase_id,user_id,chat_id) VALUES(?,?,?)
+                                   ON CONFLICT(purchase_id,chat_id) DO UPDATE SET superseded_at=NULL, state='need_link',
+                                       invite_url='',invite_expires_at=NULL,joined_at=NULL,processing_at=NULL,
+                                       revoke_retry_at=NULL,last_error=''
+                                   WHERE grants.superseded_at IS NOT NULL OR grants.state='expired'""",
+                                (b_pid, b_order['user_id'], chat_id),
+                            )
 
             con.execute('INSERT INTO audit(actor,action,subject,created_at) VALUES(?,?,?,?)',
                         (actor, 'tariff_delivery_replaced', f'{tid}:active={active}:open={len(orders)-active}', timestamp))
@@ -1180,7 +1179,7 @@ class Shop:
     @staticmethod
     def _finish_refund(con, order_id: str):
         timestamp = now()
-        con.execute("UPDATE orders SET status='refunded',refund_requested_at=NULL WHERE id=?", (order_id,))
+        con.execute("UPDATE orders SET status='refunded',refund_requested_at=NULL,deferred_channels=NULL WHERE id=?", (order_id,))
         con.execute("""UPDATE purchases SET expires_at=? WHERE order_id=?
             AND (expires_at IS NULL OR expires_at>?)""", (timestamp, order_id, timestamp))
 
@@ -1205,12 +1204,27 @@ class Shop:
 
     async def resume_gateway_delivery(self, order_id: str, external_id: str):
         """Resume only after the merchant API confirms a failed refund."""
-        async with self.delivery_lock, self.entitlement_lock:
-            return bool(await self.db.execute("""UPDATE orders
-                SET refund_requested_at=NULL,reconcile_at=NULL
+        def resume(con):
+            order = con.execute("""UPDATE orders SET refund_requested_at=NULL,reconcile_at=NULL
                 WHERE id=? AND provider='2328' AND external_id=? AND external_id!=''
-                  AND status IN ('pending','expired','paid') AND refund_requested_at IS NOT NULL""",
-                (order_id, external_id)))
+                  AND status IN ('pending','expired','paid') AND refund_requested_at IS NOT NULL
+                RETURNING deferred_channels""", (order_id, external_id)).fetchone()
+            if not order:
+                return False
+            if order['deferred_channels']:
+                timestamp = now()
+                con.execute("""UPDATE orders SET channels=deferred_channels,delivery_urls='[]',deferred_channels=NULL
+                    WHERE id=?""", (order_id,))
+                purchase = con.execute("""SELECT id,user_id FROM purchases WHERE order_id=?
+                    AND revoked_by_admin=0 AND (expires_at IS NULL OR expires_at>?)""",
+                    (order_id, timestamp)).fetchone()
+                if purchase:
+                    _replace_purchase_channels(con, purchase['id'], purchase['user_id'],
+                                               json.loads(order['deferred_channels']), timestamp)
+            return True
+
+        async with self.delivery_lock, self.entitlement_lock:
+            return await self.db.atomic(resume)
 
     async def record_cactus_credit(self, order_id: str, notice: str, admin_id: int) -> bool:
         """Apply one CactusPay Alerts receipt to an already confirmed order."""
@@ -1494,10 +1508,10 @@ class Shop:
 
     async def purchase_grants(self, purchase_id: int):
         return await self.db.read('''SELECT g.*, l.url AS shared_url,
-            COALESCE(wc.title, '') AS channel_title FROM grants g
+            COALESCE(wc.title, '') AS channel_title FROM unreplaced_grants g
             LEFT JOIN grant_delivery_links l ON l.grant_id=g.id
             LEFT JOIN welcome_channels wc ON wc.chat_id=g.chat_id
-            WHERE g.purchase_id=? AND g.superseded_at IS NULL ORDER BY g.chat_id''', (purchase_id,), many=True)
+            WHERE g.purchase_id=? ORDER BY g.chat_id''', (purchase_id,), many=True)
 
     async def statistics(self):
         """Internal ground-truth counters for administration and tests."""

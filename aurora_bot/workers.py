@@ -43,12 +43,6 @@ async def reconcile_star_page(bot: Bot, shop: Shop, offset: int, limit: int = 10
                               payment_bot_id: int = 0, db: Database | None = None) -> int:
     ledger = await bot.get_star_transactions(offset=offset, limit=limit, request_timeout=15)
     bot_id = int(payment_bot_id)
-    if db is not None:
-        from .stars_analytics import record_star_transactions
-        try:
-            await record_star_transactions(db, bot_id, ledger.transactions)
-        except Exception:
-            logger.debug('Could not log Stars transactions for bot %s', bot_id, exc_info=True)
     # Close refunds before settling receipts from the same batch, so an
     # already-refunded order cannot reach the access worker in between.
     for entry in ledger.transactions:
@@ -77,6 +71,11 @@ async def reconcile_star_page(bot: Bot, shop: Shop, offset: int, limit: int = 10
                                             paid_at=entry.date, payment_bot_id=bot_id)
             except ShopError as exc:
                 logger.warning('Unmatched Stars invoice %r (bot=%s): %s', source.invoice_payload, bot_id, exc)
+    if db is not None:
+        # Settle receipts even if analytics storage fails. In that case leave
+        # the cursor in place so this page is logged on the next idempotent pass.
+        from .stars_analytics import record_star_transactions
+        await record_star_transactions(db, bot_id, ledger.transactions)
     return len(ledger.transactions)
 
 
@@ -128,70 +127,17 @@ async def _find_star_ledger_end(bot: Bot, known_offset: int, limit: int) -> int 
 async def reconcile_stars(bot: Bot, db: Database, shop: Shop, stars_receivers=None, config: Config | None = None):
     """Reconcile main bot and connected Stars receivers independently with per-bot cursors."""
     from .stars_analytics import (
-        _sync_lock,
-        clear_stars_sync_retry_after,
         record_sync_failure,
-        record_sync_success,
         set_stars_sync_retry_after,
         stars_sync_retry_remaining,
         sync_bot_ledger,
-        sync_star_balance,
     )
 
-    limit = 100
-    overlap = 20
-    step = limit - overlap
-    main_lock = _sync_lock(db, 0)
-    if not main_lock.locked() and stars_sync_retry_remaining(db, 0) <= 0:
+    if stars_sync_retry_remaining(db, 0) <= 0:
         try:
-            async with main_lock:
-                cursor = await db.setting('stars_ledger_offset')
-                try:
-                    saved_offset = max(0, int((cursor or {}).get('value') or 0))
-                except (TypeError, ValueError):
-                    saved_offset = 0
-
-                existing_main_state = await db.read('SELECT history_complete FROM stars_sync_state WHERE bot_id=0')
-                started_complete = saved_offset == 0 or bool((existing_main_state or {}).get('history_complete'))
-                offset = saved_offset
-                count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
-                if offset > 0 and count == 0:
-                    offset = max(0, offset - step)
-                    count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
-                    if count == 0 and offset > 0:
-                        offset = 0
-                        started_complete = True
-                        count = await reconcile_star_page(bot, shop, 0, limit, payment_bot_id=0, db=db)
-
-                steps = 0
-                while count == limit and steps < 2:
-                    steps += 1
-                    offset += step
-                    count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=0, db=db)
-
-                reached_end = count < limit
-                # Read the newest tail page separately when there is a backlog so new payments
-                # settle right away while the cursor only advances over contiguously processed pages.
-                if not reached_end:
-                    total = await _find_star_ledger_end(bot, offset, limit)
-                    if total is not None:
-                        tail_offset = max(0, total - (limit - 10))
-                        if tail_offset > offset:
-                            await reconcile_star_page(bot, shop, tail_offset, limit, payment_bot_id=0, db=db)
-
-                if offset == 0 and count < step:
-                    next_offset = 0
-                else:
-                    next_offset = offset + max(0, count - overlap)
-                if next_offset != saved_offset:
-                    await db.set_setting('stars_ledger_offset', str(next_offset))
-                bal_stars, bal_nanos, bal_warn = await sync_star_balance(bot, db, 0)
-                await record_sync_success(
-                    db, 0, ledger_offset=next_offset, history_complete=started_complete and reached_end,
-                    balance_stars=bal_stars, balance_nanos=bal_nanos, balance_warning=bal_warn,
-                )
-            clear_stars_sync_retry_after(db, 0)
-            await resolve_ops_alert(db, 'reconcile:stars:0')
+            result = await sync_bot_ledger(bot, db, shop, bot_id=0, raise_on_error=True)
+            if result['ok']:
+                await resolve_ops_alert(db, 'reconcile:stars:0')
         except Exception as exc:
             if isinstance(exc, TelegramRetryAfter):
                 set_stars_sync_retry_after(db, 0, exc.retry_after)

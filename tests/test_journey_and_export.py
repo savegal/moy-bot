@@ -32,6 +32,17 @@ class JourneyExportTests(unittest.IsolatedAsyncioTestCase):
         await self.db.register(123456789, 'secret_username', 'private_name', via_start=True)
         await self.db.execute("UPDATE tariffs SET channel_ids='', delivery_urls='[]',allow_no_channel=1 WHERE id=1")
 
+    async def test_checkout_with_second_invoice_and_legacy_delivery_block(self):
+        uid = 123456789
+        await self.db.execute("UPDATE users SET promo_push_retry_at='9999-12-31' WHERE user_id=?", (uid,))
+        for n, key in enumerate(('tariff', 'invoice', 'checkout', 'invoice')):
+            await record_action(self.db, uid, key, kind='view', tariff_id=1,
+                                occurred_at=f'2026-01-01T10:00:0{n}+00:00')
+        details = await product_journey_details(self.db, 1, '')
+        self.assertEqual(details['checkout_then_invoice'], 1)
+        segment = await journey_summary(self.db, '', 'all', 'blocked')
+        self.assertEqual(segment['totals']['users'], 1)
+
     async def test_journey_order_and_old_migration(self):
         uid=123456789
         await self.db.execute("INSERT INTO storefront_events(user_id,screen_key,tariff_id,viewed_at) VALUES(?, 'catalog',0,'2026-01-01T09:00:00+00:00')",(uid,))

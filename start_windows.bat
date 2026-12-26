@@ -8,7 +8,7 @@ if not exist .env (
 if not exist .venv\Scripts\python.exe (
   py -3 -m venv .venv || exit /b 1
 )
-.venv\Scripts\python.exe -c "import aiogram, aiohttp" >nul 2>&1
+.venv\Scripts\python.exe -c "import aiohttp; from aiogram.types import InputRichMessage, RichBlockButtons; from cryptography.fernet import Fernet" >nul 2>&1
 if errorlevel 1 (
   .venv\Scripts\python.exe -m pip install -r requirements.txt || exit /b 1
 )

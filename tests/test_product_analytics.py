@@ -9,7 +9,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 from aurora_bot.db import Database, now
-from aurora_bot.handlers_admin import stats, tariff_screen
+from aurora_bot.handlers_admin import edit_field_save, stats, tariff_screen
 from aurora_bot.handlers_admin_analytics import (
     catalog_position_screen,
     cohort_horizons_screen,
@@ -67,6 +67,39 @@ class ProductAnalyticsTests(IsolatedAsyncioTestCase):
             self.assertEqual(t_cnt, v_cnt)
             base_rows = con.execute("SELECT DISTINCT changed_fields FROM tariff_versions").fetchall()
             self.assertEqual([r[0] for r in base_rows], ['baseline'])
+
+    async def test_duplicate_catalog_delivery_does_not_double_count_impressions(self):
+        from aurora_bot.journey import interaction_ref
+
+        await self.db.register(101, via_start=True)
+        with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock):
+            for ref in ('callback:101:1', 'callback:101:1', 'callback:101:2'):
+                token = interaction_ref.set(ref)
+                try:
+                    await show_catalog(_call(101, 'catalog'), self.shop, self.db)
+                finally:
+                    interaction_ref.reset(token)
+        views = await self.db.read("SELECT views_count FROM screen_views WHERE screen_key='catalog'")
+        self.assertEqual(views['views_count'], 2)
+        counts = await self.db.read('SELECT COUNT(*) AS n FROM catalog_impressions GROUP BY tariff_id', many=True)
+        self.assertEqual([r['n'] for r in counts], [2] * 5)
+
+    async def test_price_change_moves_all_affected_versions_into_storefront_order(self):
+        await self.db.register(101, via_start=True)
+        await self.db.execute("UPDATE tariffs SET title='Product '||id, tier='regular', rub=id*100 WHERE active=1")
+        await sync_catalog_version_positions(self.db, changed_by=99)
+        state = NS(get_data=AsyncMock(return_value={'tid': 4, 'field': 'rub'}), clear=AsyncMock())
+        msg = NS(text='110', from_user=NS(id=99), answer=AsyncMock())
+        with patch('aurora_bot.handlers_admin.tariff_screen', new_callable=AsyncMock):
+            await edit_field_save(msg, state, self.db, NS(), self.shop)
+        self.assertEqual((await self.shop.get_tariff(4))['rub'], 110)
+        with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock):
+            await show_catalog(_call(101, 'catalog'), self.shop, self.db)
+        rows = await self.db.read("""SELECT ci.tariff_id,ci.global_position,v.catalog_global_position
+              FROM catalog_impressions ci JOIN tariff_versions v ON v.id=ci.tariff_version_id
+              ORDER BY ci.global_position""", many=True)
+        self.assertEqual([r['tariff_id'] for r in rows], [1, 4, 2, 3, 5])
+        self.assertEqual([r['catalog_global_position'] for r in rows], [1, 2, 3, 4, 5])
 
     async def test_catalog_impressions_tracking_and_position_report(self):
         await self.db.register(101, 'u101', 'One', via_start=True)

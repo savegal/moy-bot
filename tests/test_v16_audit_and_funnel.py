@@ -294,12 +294,16 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             token=cfg.cryptopay_token,
             invoices=AsyncMock(side_effect=GatewayError('Crypto Pay API down')),
         )
+        # An unbound invoice is required to trigger the batch recovery path.
+        await self.shop.create_order(101, 1, 'cryptopay')
         payments = NS(
+            bank_adapters={},
             crypto_enabled=True,
             crypto=fake_crypto,
             reconcile=AsyncMock(return_value=False),
         )
         await reconcile_external(cfg, self.db, payments)
+        fake_crypto.invoices.assert_awaited_once()
         payments.reconcile.assert_awaited_once()
         refreshed = await self.db.read('SELECT reconcile_at FROM orders WHERE id=?', (order['id'],))
         self.assertIsNotNone(refreshed['reconcile_at'])
@@ -460,8 +464,9 @@ class V16AuditAndFunnelTests(unittest.IsolatedAsyncioTestCase):
             card_text = sender.await_args.args[1]['value']
             self.assertNotIn('800 ₽', card_text)
             self.assertNotIn('+210 ₽', card_text)
-            bundle_button = sender.await_args.kwargs['markup'].inline_keyboard[1][0]
-            self.assertEqual(bundle_button.callback_data, 'tariff:5')
+            buttons = [b for row in sender.await_args.kwargs['markup'].inline_keyboard for b in row]
+            self.assertIn('preview:2', [b.callback_data for b in buttons])
+            bundle_button, = [b for b in buttons if b.callback_data == 'tariff:5']
             self.assertIn('+210 ₽', bundle_button.text)
             self.assertNotIn('+400 ₽', bundle_button.text)
 

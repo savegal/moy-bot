@@ -65,7 +65,7 @@ def order_catalog_tariffs(tariffs: list[dict], catalog_order: str = '') -> list[
 def compute_catalog_positions_con(con) -> tuple[dict[int, tuple[int, int, int]], str]:
     """Return ({tariff_id: (page, pos_on_page_1based, global_pos_1based)}, order_signature)."""
     active_rows = [
-        dict(r) for r in con.execute('SELECT id, title, tier FROM tariffs WHERE active=1 ORDER BY id').fetchall()
+        dict(r) for r in con.execute('SELECT id, title, tier FROM tariffs WHERE active=1 ORDER BY rub, stars, id').fetchall()
     ]
     order_row = con.execute("SELECT value FROM settings WHERE key='catalog_order'").fetchone()
     catalog_order = str(order_row['value']) if order_row and order_row['value'] else ''

@@ -155,12 +155,15 @@ class UserFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:
             await show_catalog(self.call('catalog'), shop, self.db)
             keyboard = sender.await_args.args[2].inline_keyboard
-            self.assertEqual(len(keyboard), 7)
-            self.assertEqual(keyboard[-1][0].callback_data, 'catalog:1')
+            actions = [b.callback_data for row in keyboard for b in row]
+            self.assertEqual([a for a in actions if a.startswith('tariff:')], [f'tariff:{n}' for n in range(1, 7)])
+            self.assertIn('catalog:1', actions)
+            self.assertIn('info', actions)
             await show_catalog(self.call('catalog:21'), shop, self.db, page=21)
             keyboard = sender.await_args.args[2].inline_keyboard
             self.assertEqual(keyboard[0][0].callback_data, 'tariff:121')
-            self.assertEqual(keyboard[-1][0].callback_data, 'catalog:19')
+            actions = [b.callback_data for row in keyboard for b in row]
+            self.assertEqual([a for a in actions if a.startswith('catalog:')], ['catalog:19'])
 
     async def test_empty_catalog_says_it_is_empty(self):
         with patch('aurora_bot.handlers_user.send_section', new_callable=AsyncMock) as sender:

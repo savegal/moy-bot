@@ -595,7 +595,7 @@ class PaymentFlowTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.session.for_method('createChatInviteLink'))
         self.assertIn('Покупка подтверждена', self.session.for_method('sendMessage')[-1].text)
         self.assertEqual(await campaign_summary(self.db, 7), [
-            {'campaign': 'cart', 'sent': 1, 'clicked': 1, 'buyers': 1, 'orders': 1, 'stars': amount, 'rub': 0},
+            {'campaign': 'cart', 'sent': 1, 'clicked': 1, 'buyers': 1, 'orders': 1, 'stars': amount, 'rub': 0, 'rub_net': 0},
         ])
         await self.click(99, 'adm:campaigns:7')
         self.assertIn('Купили 1 (100,0%', self.session.for_method('sendMessage')[-1].text)

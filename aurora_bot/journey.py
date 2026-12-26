@@ -7,6 +7,7 @@ import logging
 from contextvars import ContextVar
 from datetime import datetime, timezone
 
+from .analytics import is_blocked_sql
 from .db import Database, commercial_order_sql, non_test_user_sql
 
 log = logging.getLogger(__name__)
@@ -169,13 +170,14 @@ def _filter(source: str) -> str:
 
 
 def _cohort(segment: str, alias='j') -> str:
-    paid = f"EXISTS(SELECT 1 FROM orders o WHERE o.user_id={alias}.user_id AND {commercial_order_sql('o')} AND o.status='paid' AND o.refund_requested_at IS NULL)"
+    paid = (f"EXISTS(SELECT 1 FROM orders sale WHERE sale.user_id={alias}.user_id "
+            f"AND {commercial_order_sql('sale')} AND sale.status='paid' AND sale.refund_requested_at IS NULL)")
     if segment == 'buyers':
         return 'AND ' + paid
     if segment == 'nonbuyers':
         return 'AND NOT ' + paid
     if segment == 'blocked':
-        return "AND COALESCE(u.bot_blocked_at,'')!=''"
+        return f"AND {is_blocked_sql('u')}"
     return ''
 
 
@@ -337,7 +339,7 @@ async def product_journey_details(db,tid:int,cutoff:str,source='all',segment='al
         SELECT c.user_id,c.session_id,c.card_views,
           MIN(CASE WHEN s.event_key='preview' AND s.tariff_id=:tid AND s.position>c.card_pos THEN s.position END) AS preview_pos,
           MIN(CASE WHEN s.event_key='checkout' AND s.tariff_id=:tid AND s.position>c.card_pos THEN s.position END) AS checkout_pos,
-          MIN(CASE WHEN s.tariff_id=:tid AND (s.event_key='invoice' OR (s.event_key='checkout' AND s.provider='stars'))
+          MAX(CASE WHEN s.tariff_id=:tid AND (s.event_key='invoice' OR (s.event_key='checkout' AND s.provider='stars'))
                     AND s.position>c.card_pos THEN s.position END) AS invoice_pos,
           MAX(CASE WHEN s.event_key='tariff' AND s.tariff_id=:tid AND s.position>c.card_pos
                     AND (s.prev_key!='tariff' OR s.prev_tid!=:tid) THEN 1 ELSE 0 END) AS returned

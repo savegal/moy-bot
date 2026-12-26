@@ -636,7 +636,7 @@ class TestMicroOfferAdminDispatcher(unittest.IsolatedAsyncioTestCase):
         await self.app.send_text(ADMIN_ID, 'Закрытый клуб на 10 дней.')
         await self.app.click(ADMIN_ID, self.app.find_button(ADMIN_ID, 'Медиа карточки'))
         await self.app.send_photo(ADMIN_ID, 'micro_cover_id')
-        await self.app.click(ADMIN_ID, self.app.find_button(ADMIN_ID, 'Привязка канала'))
+        await self.app.click(ADMIN_ID, self.app.find_button(ADMIN_ID, 'Настроить выдачу'))
         await self.app.send_text(ADMIN_ID, '', forward_channel_id=CHANNEL_ID)
 
         updated = await self.shop.get_tariff(tid)

@@ -253,20 +253,20 @@ async def record_sync_success(
 
     def txn(con):
         existing = con.execute(
-            'SELECT balance_stars, balance_nanos, history_complete FROM stars_sync_state WHERE bot_id=?',
+            'SELECT balance_stars, balance_nanos FROM stars_sync_state WHERE bot_id=?',
             (bot_id,),
         ).fetchone()
         new_stars = balance_stars if balance_stars is not None else (existing['balance_stars'] if existing else None)
         new_nanos = balance_nanos if balance_nanos is not None else (existing['balance_nanos'] if existing else 0)
-        new_complete = 1 if history_complete else (existing['history_complete'] if existing else 0)
         con.execute(
             """INSERT INTO stars_sync_state(
-                   bot_id, ledger_offset, history_complete, balance_stars, balance_nanos,
+                   bot_id, ledger_offset, history_complete, scan_from_start, balance_stars, balance_nanos,
                    last_sync_at, last_error, last_error_at, last_response_ms
-               ) VALUES(?,?,?,?,?,?,?,?,?)
+               ) VALUES(?,?,?,1,?,?,?,?,?,?)
                ON CONFLICT(bot_id) DO UPDATE SET
                    ledger_offset=excluded.ledger_offset,
                    history_complete=excluded.history_complete,
+                   scan_from_start=1,
                    balance_stars=excluded.balance_stars,
                    balance_nanos=excluded.balance_nanos,
                    last_sync_at=excluded.last_sync_at,
@@ -274,7 +274,7 @@ async def record_sync_success(
                    last_error_at=CASE WHEN excluded.last_error='' THEN NULL ELSE ? END,
                    last_response_ms=COALESCE(excluded.last_response_ms, stars_sync_state.last_response_ms)""",
             (
-                bot_id, max(0, int(ledger_offset)), new_complete, new_stars, int(new_nanos or 0),
+                bot_id, max(0, int(ledger_offset)), int(history_complete), new_stars, int(new_nanos or 0),
                 stamp, safe_warn, stamp if safe_warn else None, response_ms,
                 stamp if safe_warn else None,
             ),
@@ -319,6 +319,7 @@ async def sync_bot_ledger(
     *,
     bot_id: int = 0,
     full_rescan: bool = False,
+    raise_on_error: bool = False,
     max_pages: int = 3,
     limit: int = 100,
     overlap: int = 20,
@@ -333,23 +334,28 @@ async def sync_bot_ledger(
 
     async with lock:
         started = monotonic()
+        if not 0 <= overlap < limit or max_pages < 1:
+            raise ValueError('Stars sync requires 0 <= overlap < limit and at least one page')
         step = limit - overlap
+        state = await db.read(
+            'SELECT ledger_offset, history_complete, scan_from_start FROM stars_sync_state WHERE bot_id=?',
+            (bot_id,),
+        ) or {}
+        raw_cursor = state.get('ledger_offset') or 0
         if bot_id == 0:
             cursor_row = await db.setting('stars_ledger_offset')
             raw_cursor = (cursor_row or {}).get('value') or 0
-        else:
-            state_row = await db.read('SELECT ledger_offset FROM stars_sync_state WHERE bot_id=?', (bot_id,))
-            raw_cursor = (state_row or {}).get('ledger_offset') or 0
         try:
-            saved_offset = 0 if full_rescan else max(0, int(raw_cursor))
+            saved_offset = max(0, int(raw_cursor))
         except (TypeError, ValueError):
             saved_offset = 0
 
-        existing_state = await db.read('SELECT history_complete FROM stars_sync_state WHERE bot_id=?', (bot_id,))
-        started_complete = saved_offset == 0 or bool((existing_state or {}).get('history_complete'))
-
+        # Only continue a contiguous scan. Old incomplete cursors have no
+        # evidence of starting at zero and are rebuilt once after upgrading.
+        known_prefix = (state.get('scan_from_start') or state.get('history_complete')) and (
+            state.get('ledger_offset') == saved_offset)
         try:
-            offset = saved_offset
+            offset = saved_offset if known_prefix and not full_rescan else 0
             count = await reconcile_star_page(bot, shop, offset, limit, payment_bot_id=bot_id, db=db)
             pages_read = 1
             if offset > 0 and count == 0:
@@ -358,7 +364,6 @@ async def sync_bot_ledger(
                 pages_read += 1
                 if count == 0 and offset > 0:
                     offset = 0
-                    started_complete = True
                     count = await reconcile_star_page(bot, shop, 0, limit, payment_bot_id=bot_id, db=db)
                     pages_read += 1
 
@@ -373,13 +378,13 @@ async def sync_bot_ledger(
             if not reached_end:
                 total = await _find_star_ledger_end(bot, offset, limit)
                 if total is not None:
-                    tail_offset = max(0, total - (limit - 10))
+                    tail_offset = max(0, total - (limit - min(10, limit // 10)))
                     if tail_offset > offset:
                         await reconcile_star_page(bot, shop, tail_offset, limit, payment_bot_id=bot_id, db=db)
                         pages_read += 1
 
             next_offset = 0 if (offset == 0 and count < step) else offset + max(0, count - overlap)
-            history_complete = started_complete and reached_end
+            history_complete = reached_end
             bal_stars, bal_nanos, bal_warn = await sync_star_balance(bot, db, bot_id)
             response_ms = max(0, int((monotonic() - started) * 1000))
             await record_sync_success(
@@ -406,6 +411,8 @@ async def sync_bot_ledger(
                 'response_ms': response_ms,
             }
         except Exception as exc:
+            if raise_on_error:
+                raise
             from .access import is_transient_telegram_error
             from .alerts import format_alert_error
 
@@ -594,7 +601,7 @@ async def receiver_metrics(db: Database, bot_id: int | None = None, *, days: int
                 COUNT(DISTINCT user_id) AS unique_buyers,
                 COALESCE(SUM(amount_stars), 0) AS gross_stars
             FROM orders
-            WHERE provider='stars' AND status='paid' AND refund_requested_at IS NULL
+            WHERE provider='stars' AND is_test=0 AND status='paid' AND refund_requested_at IS NULL
               AND paid_at>=:cutoff {bot_filter}""",
         params,
     ) or {}
@@ -603,7 +610,7 @@ async def receiver_metrics(db: Database, bot_id: int | None = None, *, days: int
                 COUNT(*) AS refunded_orders,
                 COALESCE(SUM(amount_stars), 0) AS refunded_stars
             FROM orders
-            WHERE provider='stars' AND status='refunded'
+            WHERE provider='stars' AND is_test=0 AND status='refunded'
               AND COALESCE(paid_at, created_at)>=:cutoff {bot_filter}""",
         params,
     ) or {}
@@ -615,7 +622,7 @@ async def receiver_metrics(db: Database, bot_id: int | None = None, *, days: int
                             AND status='paid' AND refund_requested_at IS NULL THEN 1 END) AS paid_from_issued,
                 COUNT(CASE WHEN status='pending' THEN 1 END) AS pending_orders
             FROM orders
-            WHERE provider='stars' AND created_at>=:cutoff {bot_filter}""",
+            WHERE provider='stars' AND is_test=0 AND created_at>=:cutoff {bot_filter}""",
         params,
     ) or {}
     paid_orders = int(paid_row.get('paid_orders') or 0)
@@ -652,7 +659,7 @@ async def receiver_window_totals(db: Database, bot_id: int) -> dict:
                COUNT(CASE WHEN paid_at>=:d7 THEN 1 END) AS d7_orders,
                COALESCE(SUM(CASE WHEN paid_at>=:d7 THEN amount_stars ELSE 0 END), 0) AS d7_stars
            FROM orders
-           WHERE provider='stars' AND payment_bot_id=:bot_id
+           WHERE provider='stars' AND is_test=0 AND payment_bot_id=:bot_id
              AND status='paid' AND refund_requested_at IS NULL AND paid_at>=:d7""",
         {'bot_id': bot_id, 'today': today_start, 'd7': d7_start},
     ) or {}

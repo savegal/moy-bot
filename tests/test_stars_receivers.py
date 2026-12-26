@@ -698,6 +698,51 @@ class StarsAnalyticsReconcileAndAdminTests(StarsReceiversTestBase):
         self.assertTrue(est['stale'])
         self.assertEqual(est['total_stars'], old_bal)
 
+    async def test_multi_tick_receiver_sync_finishes_after_restart_without_skipping_pages(self):
+        txs = [_tx_in(f'tx{i}', 101, 1, '') for i in range(145)]
+        bot = _fake_bot(REC1_ID, 'receiver', txs=txs, balance=len(txs))
+        first = await sync_bot_ledger(bot, self.db, self.shop, bot_id=REC1_ID, max_pages=1)
+        self.assertFalse(first['history_complete'])
+        self.assertEqual(first['next_offset'], 80)
+        restarted = Database(self.db.path)
+        await restarted.init()
+        second = await sync_bot_ledger(bot, restarted, Shop(restarted), bot_id=REC1_ID, max_pages=1)
+        self.assertTrue(second['history_complete'])
+        self.assertTrue((await hold_estimate(restarted, REC1_ID))['enough_data'])
+        self.assertEqual((await restarted.read('SELECT COUNT(*) AS n FROM stars_transaction_log'))['n'], 145)
+
+    async def test_ledger_write_failure_does_not_lose_payment_or_advance_cursor(self):
+        order = await self.shop.create_order(101, 1, 'stars')
+        txs = [_tx_in('lost-log', 101, order['amount_stars'], order['id'])]
+        txs.extend(_tx_in(f't{i}', 101, 1, '') for i in range(94))
+        bot = _fake_bot(MAIN_ID, 'main', txs=txs)
+        with patch('aurora_bot.stars_analytics.record_star_transactions', side_effect=RuntimeError('busy')):
+            failed = await sync_bot_ledger(bot, self.db, self.shop)
+        self.assertEqual((await self.shop.order(order['id']))['status'], 'paid')
+        self.assertFalse(failed['ok'])
+        self.assertEqual((await self.db.setting('stars_ledger_offset'))['value'], '0')
+        retried = await sync_bot_ledger(bot, self.db, self.shop)
+        self.assertTrue(retried['history_complete'])
+        self.assertEqual((await self.db.read('SELECT COUNT(*) AS n FROM stars_transaction_log'))['n'], 95)
+        self.assertEqual(len(await self.shop.purchases(101)), 1)
+
+    async def test_test_receipts_are_excluded_from_sales_but_stay_in_transaction_ledger(self):
+        from aurora_bot.stars_analytics import receiver_window_totals
+
+        real = await self.shop.create_order(101, 1, 'stars')
+        test = await self.shop.create_order(202, 1, 'stars')
+        await self.db.execute('UPDATE orders SET is_test=1 WHERE id=?', (test['id'],))
+        self.main_bot._txs.extend([_tx_in(o['id'], o['user_id'], o['amount_stars'], o['id']) for o in (real, test)])
+        await reconcile_stars(self.main_bot, self.db, self.shop)
+        self.assertEqual((await self.db.read('SELECT COUNT(*) AS n FROM stars_transaction_log'))['n'], 2)
+        for bid in (None, 0):
+            metrics = await receiver_metrics(self.db, bid)
+            self.assertEqual((metrics['paid_orders'], metrics['issued_invoices'], metrics['gross_stars']),
+                             (1, 1, real['amount_stars']))
+        self.assertEqual((await receiver_window_totals(self.db, 0))['d7_orders'], 1)
+        await self.shop.refund_stars(test['id'], test['amount_stars'])
+        self.assertEqual((await receiver_metrics(self.db, 0))['refunded_orders'], 0)
+
     async def test_hold_estimate_nanostars_and_insufficient_data(self):
         await self.receivers.connect_receiver(REC1_TOKEN, actor_id=99)
         # Before full history sync, returns insufficient data.

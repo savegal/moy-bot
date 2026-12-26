@@ -128,6 +128,9 @@ class AuditBugfixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_offsets, [(480, 100), (560, 100)])
         self.assertGreaterEqual(int((await self.db.setting('stars_ledger_offset'))['value']), 580)
 
+        state = await self.db.read('SELECT history_complete FROM stars_sync_state WHERE bot_id=0')
+        self.assertEqual(state['history_complete'], 1)
+
         # Ledger reset/shrink recovers gracefully without getting stuck at stale high offset.
         entries[:] = entries[-20:]
         await self.db.execute('UPDATE purchases SET expires_at=? WHERE order_id=?', (in_seconds(-1), mid_order['id']))

@@ -242,9 +242,12 @@ class CryptoPay:
         return external_id, url
 
     @staticmethod
+    def checkout_url(data: dict) -> str | None:
+        return data.get('bot_invoice_url') or data.get('mini_app_invoice_url') or data.get('web_app_invoice_url')
+
+    @staticmethod
     def destination(data: dict) -> tuple[str, str]:
-        url = data.get('bot_invoice_url') or data.get('mini_app_invoice_url') or data.get('web_app_invoice_url')
-        return invoice_destination(data.get('invoice_id'), url)
+        return invoice_destination(data.get('invoice_id'), CryptoPay.checkout_url(data))
 
     def verify_webhook(self, body: bytes, signature: str) -> bool:
         if not self.token or not re.fullmatch(r'[0-9a-fA-F]{64}', signature):
@@ -993,7 +996,11 @@ class Payments:
 
     async def settle_crypto_invoice(self, order: dict, invoice: dict, invoice_id: str) -> bool:
         if not order['external_id']:
-            external_id, url = CryptoPay.destination(invoice)
+            # A verified receipt can outlive the hosted checkout URL.
+            external_id = invoice_identifier(invoice.get('invoice_id'))
+            url = CryptoPay.checkout_url(invoice)
+            if url:
+                _, url = invoice_destination(external_id, url)
             if external_id != invoice_id:
                 raise GatewayError('Ответ Crypto Pay относится к другому счёту')
             await self.shop.set_external(order['id'], 'cryptopay', external_id, url,
@@ -1023,7 +1030,11 @@ class Payments:
         status = data.get('payment_status')
         terminal_unpaid = status in _GATEWAY_TERMINAL_UNPAID
         if not external_id:
-            external_id, url = invoice_destination(data.get('uuid'), data.get('url'))
+            if not data.get('url') and (terminal_unpaid or status in (
+                    'paid', 'overpaid', 'refund_paid', 'refund_process', 'refund_fail')):
+                external_id, url = invoice_identifier(data.get('uuid')), None
+            else:
+                external_id, url = invoice_destination(data.get('uuid'), data.get('url'))
             if webhook_invoice_id is not None and webhook_invoice_id != external_id:
                 raise GatewayError('Ответ 2328 относится к другому счёту')
             await self.shop.set_external(

@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import zipfile
 
 from aurora_bot.alerts import check_sale_channels_health, fire_ops_alert, resolve_ops_alert
-from aurora_bot.analytics import audience_health_summary, checkout_summary, funnel_summary, payment_methods_funnel, product_sales, users_origin_summary
+from aurora_bot.analytics import audience_health_summary, campaign_summary, checkout_summary, funnel_summary, payment_methods_funnel, product_sales, users_origin_summary
 from aurora_bot.config import Config
 from aurora_bot.db import Database, in_seconds, now
 from aurora_bot.db_export import analysis_export
@@ -124,6 +124,18 @@ class OpsAlertsAndFlagsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, 1)
         # Admin received deduped warning about title (7 дней) vs duration_days (1).
         self.assertTrue(any('7 дн.' in text and '1 дн.' in text for _, text in bot.sent))
+
+    async def test_one_test_account_does_not_clear_all_campaign_statistics(self):
+        stamp = now()
+        for uid in (1001, 1002):
+            await self.db.register(uid, via_start=True)
+            await self.db.execute("""INSERT INTO campaign_touches(user_id,campaign,prepared_at,sent_at,clicked_at)
+                VALUES(?,'cart',?,?,?)""", (uid, stamp, stamp, stamp))
+        await self.db.execute('UPDATE users SET is_test=1 WHERE user_id=1002')
+        await self.db.execute("""INSERT INTO campaign_touches(user_id,campaign,prepared_at,sent_at)
+            VALUES(1002,'test_only',?,?)""", (stamp, stamp))
+        rows = await campaign_summary(self.db, 7)
+        self.assertEqual([(r['campaign'], r['sent'], r['clicked']) for r in rows], [('cart', 1, 1)])
 
     async def test_is_test_excludes_from_analytics_preserves_history_and_snapshots(self):
         await self.db.register(1001, 'real', 'Real', via_start=True)

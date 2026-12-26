@@ -2641,7 +2641,8 @@ async def tariff_screen(target: Message | CallbackQuery, tariff: dict, *, notice
         (cb('✏️ Название', f'adm:tf:{tid}:title'), cb('📝 Описание', f'adm:tf:{tid}:description')),
         (cb('⭐ Цена в Stars', f'adm:tf:{tid}:stars'), cb('₽ Цена в рублях', f'adm:tf:{tid}:rub')),
         (cb('🕓 Срок', f'adm:tf:{tid}:duration_days'), cb('🕘 Версии и цены', f'adm:tver:{tid}:0')),
-        (cb('🔄 Привязать новый канал', f'adm:dreplace:{tid}', style='primary'),),
+        (cb('🔄 Привязать новый канал', f'adm:dreplace:{tid}', style='primary'),
+         cb('🔗 Ссылка покупателю', f'adm:tf:{tid}:buyer_link')),
         (cb('👁 Что получит покупатель', f'adm:dpreview:{tid}'), cb('🔑 Настроить выдачу', f'adm:tf:{tid}:delivery')),
         (cb('🖼 Медиа карточки', f'adm:tm:{tid}'), cb('👀 Что внутри?', f'adm:tinside:{tid}')),
         (cb('🎬 Медиа «Что внутри?»', f'adm:tpm:{tid}'), cb('🛍 Как выглядит на витрине', f'adm:tpreview:{tid}')),
@@ -2901,6 +2902,28 @@ def save_product_channel_links(con, links: dict[int, str]):
                             (order['purchase_id'], order['user_id'], channel))
 
 
+def _save_delivery_bindings(con, tid: int, bound_ids: list[int], shared: dict[int, str]):
+    for chat_id in bound_ids:
+        retired = con.execute("""DELETE FROM tariff_channel_links
+            WHERE tariff_id=? AND chat_id=? AND retired_at IS NOT NULL RETURNING retired_at""",
+            (tid, chat_id)).fetchone()
+        if retired:
+            # Binding by ID is for new purchases. Preserve the retirement of
+            # historical grants that were skipped during a previous rotation.
+            con.execute("""UPDATE grants SET superseded_at=? WHERE chat_id=? AND superseded_at IS NULL
+                AND purchase_id IN (SELECT id FROM purchases WHERE tariff_id=?)""",
+                (retired['retired_at'], chat_id, tid))
+    save_product_channel_links(con, shared)
+    for chat_id in shared:
+        previous = con.execute("""DELETE FROM tariff_channel_links
+            WHERE tariff_id=? AND chat_id=? RETURNING url""", (tid, chat_id)).fetchone()
+        if previous and previous['url']:
+            # Mirrored links should follow the new shared URL. Independent
+            # overrides, retired channels and individual corrections stay intact.
+            con.execute("""DELETE FROM tariff_channel_links
+                WHERE chat_id=? AND url=? AND retired_at IS NULL""", (chat_id, previous['url']))
+
+
 @router.callback_query(F.data.regexp(r'^adm:tf:[0-9]{1,16}:[a-z_]+$'))
 async def edit_field_start(call: CallbackQuery, state: FSMContext, shop: Shop):
     _, _, tid, field = call.data.split(':', 3)
@@ -2925,7 +2948,7 @@ async def edit_field_start(call: CallbackQuery, state: FSMContext, shop: Shop):
                 prompt += '\n\nПосле ссылки перешлите пост из нужного канала товара.'
             if ids:
                 prompt += '\n\nОтправьте «-», чтобы бот сам создавал приглашения для канала.'
-            prompt += '\n\nСсылка действует для всех товаров с этим каналом.'
+            prompt += '\n\nСсылка действует для всех товаров с этим каналом, кроме товаров с отдельной ссылкой.'
         else:
             prompt = DELIVERY_HINT + '\n\nПересланный пост добавит канал к уже привязанным.'
             prompt += ' Чтобы заменить выдачу и перенести действующие доступы, откройте «Привязать новый канал».'
@@ -2975,7 +2998,7 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
             if field == 'buyer_link':
                 channels = channels_of(tariff['channel_ids'])
                 if not channels and len(json.loads(tariff['delivery_urls'])) > 1:
-                    raise ShopError('У товара несколько готовых ссылок. Настройте их в разделе «Привязка канала».')
+                    raise ShopError('У товара несколько готовых ссылок. Откройте «Настроить выдачу».')
                 pending_link = data.get('pending_buyer_link')
                 if pending_link:
                     if not isinstance(origin, MessageOriginChannel):
@@ -3010,9 +3033,7 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
                     (ids, urls, allow_no_channel, tid, tariff['active'], tariff['duration_days'],
                      tariff['channel_ids'], tariff['delivery_urls'], tariff['allow_no_channel'])).rowcount
                 if updated:
-                    save_product_channel_links(con, shared)
-                    con.executemany('DELETE FROM tariff_channel_links WHERE tariff_id=? AND chat_id=?',
-                                    [(tid, chat_id) for chat_id in shared])
+                    _save_delivery_bindings(con, tid, bound_ids, shared)
                 return updated
             async with shop.delivery_lock, shop.entitlement_lock:
                 changed = await db.atomic(save)
@@ -3030,7 +3051,7 @@ async def edit_field_save(message: Message, state: FSMContext, db: Database, bot
     except ValueError as exc:
         return await message.answer(esc(exc))
     await record_tariff_version(db, tid, changed_by=message.from_user.id)
-    if field == 'title':
+    if field in ('title', 'rub', 'stars'):
         await sync_catalog_version_positions(db, changed_by=message.from_user.id)
     await db.audit(message.from_user.id, 'tariff_edit', f'{tid}:{field}')
     await state.clear()
@@ -3799,7 +3820,10 @@ async def settings(call: CallbackQuery, db: Database):
     show_reviews = await reviews_visible(db)
     show_help = await help_visible(db)
     purchase_alerts = (await db.setting('purchase_alerts_enabled') or {}).get('value', '1') == '1'
-    rows = [[cb(name, f'adm:setting:{field}')] for field, name in SETTING_LABELS.items()]
+    rows = [[cb(name, f'adm:setting:{field}')] for field, name in SETTING_LABELS.items()
+            if field not in ('upgrade_fixed_rub', 'upgrade_credit_pct')]
+    rows.append([cb('💳 Доплата за комплект', 'adm:setting:upgrade_fixed_rub'),
+                 cb('📊 Процент зачёта', 'adm:setting:upgrade_credit_pct')])
     rows.append([
         cb('👁 Скрыть контакты' if visible else '👁 Показать контакты', f'adm:contacts:{int(not visible)}'),
         cb('👁 Скрыть отзывы' if show_reviews else '👁 Показать отзывы', f'adm:reviews:{int(not show_reviews)}'),
@@ -4051,7 +4075,7 @@ async def order_details(target: Message | CallbackQuery, db: Database, order: di
         if order['external_id'] and (order['status'] != 'paid' or order['refund_requested_at']):
             rows.append((cb('🔄 Сверить платёж', f'adm:recheck:{order_id}', style='primary'),))
     if order.get('is_test'):
-        text = f"<b>🧪 ТЕСТОВЫЙ ЗАКАЗ</b>\n" + text
+        text = "<b>🧪 ТЕСТОВЫЙ ЗАКАЗ</b>\n" + text
     rows.append((cb('✅ Снять «тестовый»', f'adm:otest:{order_id}:0') if order.get('is_test')
                  else cb('🧪 Пометить тестовым', f'adm:otest:{order_id}:1'),))
     rows.extend((links, (cb('◀️ Заказы', 'adm:orders'), cb('⚠️ Что проверить', 'adm:issues'))))

@@ -389,7 +389,7 @@ async def campaign_summary(db: Database, days: int | None):
     net_expr = net_revenue_sql('o')
     return await db.read(f"""WITH touches AS (
         SELECT *, datetime(sent_at, :window) AS attribution_deadline
-        FROM campaign_touches WHERE sent_at>=:cutoff AND {non_test_user_exists_sql('user_id')}
+        FROM campaign_touches ct WHERE ct.sent_at>=:cutoff AND {non_test_user_exists_sql('ct.user_id')}
     )
         SELECT c.campaign,
         COUNT(DISTINCT c.user_id) AS sent,
@@ -870,13 +870,13 @@ def _duration_metrics(deltas: list[int]) -> tuple[int, int | None, int | None]:
 async def record_screen_view(db: Database, user_id: int | None, screen_key: str, tariff_id: int = 0, *,
                              order_id: str = '', provider: str = '', page: int = 0,
                              rub: int | None = None, stars: int | None = None,
-                             journey_screen: str | None = None, journey_only: bool = False) -> None:
-    """Record or update a unique per-user screen view while preserving first_viewed_at."""
+                             journey_screen: str | None = None, journey_only: bool = False) -> bool:
+    """Return whether a new observation was recorded, excluding retries and skipped views."""
     if not user_id or isinstance(user_id, bool) or user_id <= 0 or screen_key not in TRACKED_SCREENS + JOURNEY_ONLY_SCREENS or not hasattr(db, 'execute'):
-        return
+        return False
     tid = int(tariff_id or 0)
     if tid < 0:
-        return
+        return False
     timestamp = now()
     layout = storefront_layout_for(user_id) or POST_LAYOUT
     sql = """INSERT INTO screen_views(user_id, screen_key, tariff_id, first_viewed_at, last_viewed_at, views_count)
@@ -890,7 +890,7 @@ async def record_screen_view(db: Database, user_id: int | None, screen_key: str,
 
     from .journey import insert_event, stamp, tracking_enabled, interaction_ref
     if not tracking_enabled.get():
-        return
+        return False
     observed_at = stamp()
     ref = interaction_ref.get()
     dedup = f'view:{user_id}:{ref}:{screen_key}:{tid}:{page}:{journey_screen or ""}' if ref else None
@@ -898,12 +898,12 @@ async def record_screen_view(db: Database, user_id: int | None, screen_key: str,
     def txn(con):
         # Telegram can retry a delivered update. Do not inflate either report.
         if dedup and con.execute('SELECT 1 FROM journey_events WHERE dedup_key=?',(dedup,)).fetchone():
-            return
+            return False
         if journey_only or screen_key in JOURNEY_ONLY_SCREENS:
             insert_event(con, user_id, 'view', screen_key, tariff_id=tid, order_id=order_id,
                          provider=provider, page=page, layout=layout, rub=rub, stars=stars,
                          occurred_at=observed_at, dedup=dedup)
-            return
+            return True
         con.execute(sql, params)
         attribution = latest_greeting_touch(con, user_id) if screen_key == 'tariff' else None
         view = con.execute('''INSERT INTO storefront_events(user_id,screen_key,tariff_id,viewed_at,greeting_event_id)
@@ -912,7 +912,7 @@ async def record_screen_view(db: Database, user_id: int | None, screen_key: str,
                      provider=provider, page=page, layout=layout, rub=rub, stars=stars,
                      occurred_at=observed_at, view_id=view.lastrowid, dedup=dedup)
         if not storefront:
-            return
+            return True
         if experiment_id is not None:
             exposure_con(con, experiment_id, user_id, timestamp)
         con.execute(
@@ -924,8 +924,9 @@ async def record_screen_view(db: Database, user_id: int | None, screen_key: str,
                      ELSE MAX(COALESCE(storefront_views.last_checkout_at, ''), excluded.last_checkout_at) END""",
             (layout, int(user_id), timestamp, timestamp if screen_key == 'checkout' else None),
         )
+        return True
 
-    await db.atomic(txn)
+    return await db.atomic(txn)
 
 
 async def record_invoice_failure(db: Database, order_id: str, kind: str) -> None:
